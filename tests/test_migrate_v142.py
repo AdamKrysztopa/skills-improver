@@ -85,9 +85,11 @@ class UpgradeFromV142(MigrationBase):
     def test_failed_installed_verification_rolls_back_the_staged_baseline(self):
         before = snapshot(self.root)
 
-        def fail(*args, **kwargs):
-            self.assertTrue((self.root / BASELINE).is_file())
-            self.assertTrue((self.root / FORMAT).is_file())
+        def fail(preview, *args, **kwargs):
+            self.assertTrue((preview.root / BASELINE).is_file())
+            self.assertEqual(json.loads((preview.root / FORMAT).read_bytes())["archive_format"], "native")
+            self.assertFalse((self.root / BASELINE).exists())
+            self.assertFalse((self.root / FORMAT).exists())
             return ["forced verification failure"]
 
         with mock.patch.object(S, "verify", side_effect=fail):
@@ -162,7 +164,9 @@ class UpgradeFromV142(MigrationBase):
         mtime = (self.root / BASELINE).stat().st_mtime_ns
         rc, out = self.run_installer("--upgrade")
         self.assertEqual(rc, 0, out)
-        self.assertEqual(json.loads((self.root / FORMAT).read_bytes()), {"archive_format": "native", "extra": True})
+        config = json.loads((self.root / FORMAT).read_bytes())
+        self.assertEqual((config["archive_format"], config["extra"]), ("native", True))
+        self.assertIn(CHECKER, config["components"])
         self.assertEqual((self.root / BASELINE).read_bytes(), before)
         self.assertEqual((self.root / BASELINE).stat().st_mtime_ns, mtime)
         self.assert_ledger_intact()

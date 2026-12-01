@@ -115,6 +115,7 @@ class UpgradeReview(MigrationBase):
 
     def test_project_paragraph_and_checker_addition_merge_and_cut_over(self):
         self.seed_old()
+        self.record_installed_base(DRAIN, CHECKER)
         skill = self.change(DRAIN, lambda text: text + "\n## Local gate\n\nRun the billing smoke suite.\n")
         checker = self.change(CHECKER, lambda text: text + "\n# Local checker constraint.\n")
         status, out = self.run_installer("--upgrade")
@@ -126,6 +127,7 @@ class UpgradeReview(MigrationBase):
 
     def test_project_change_after_merge_planning_is_preserved(self):
         self.seed_old()
+        self.record_installed_base(DRAIN)
         skill = self.change(DRAIN, lambda text: text + "\nRun the billing smoke suite.\n")
         first = skill.read_bytes()
         plan = S.plan_merge
@@ -141,10 +143,11 @@ class UpgradeReview(MigrationBase):
         self.assertEqual(status, 1, out)
         self.assertIn("changed after merge planning", out)
         self.assertEqual(skill.read_bytes(), first + b"Also run the receipt smoke suite.\n")
-        self.assertFalse((self.root / FORMAT).exists())
+        self.assertEqual(archive.archive_format(self.root), "legacy")
 
     def test_conflict_staged_and_agent_can_resume_without_losing_live_file(self):
         self.seed_old()
+        self.record_installed_base(DRAIN)
         path = self.change(DRAIN, lambda text: text.replace("Route every open entry", "For billing, route each open entry"))
         old = path.read_bytes()
         before = snapshot(self.root)
@@ -154,12 +157,12 @@ class UpgradeReview(MigrationBase):
         self.assertIn("conflict", out.lower())
         status, out = self.run_installer("--upgrade")
         self.assertEqual(status, 0, out)
-        staged = self.root / ".claude/lessons-merge" / DRAIN
-        self.assertIn("<<<<<<<", staged.read_text())
+        staged = self.root / ".claude/lessons-merge/implement-ll"
+        self.assertIn("<<<<<<< ours", (staged / "proposed").read_text())
         self.assertIn("--resolve-merge", out)
         self.assertEqual(path.read_bytes(), old)
         self.assertEqual(json.loads((self.root / FORMAT).read_text())["archive_format"], "legacy")
-        staged.write_text((ASSETS / "skills/implement-ll/SKILL.md").read_text() + "\nFor billing, run the billing smoke suite.\n")
+        (staged / "resolved").write_text((ASSETS / "skills/implement-ll/SKILL.md").read_text() + "\nFor billing, run the billing smoke suite.\n")
         status, out = self.run_installer("--upgrade", "--resolve-merge")
         self.assertEqual(status, 0, out)
         self.assertIn("Active archive format: native", out)
@@ -178,7 +181,7 @@ class UpgradeReview(MigrationBase):
                     path.write_text(path.read_text() + "\nLocal content.\n")
         status, out = self.run_installer("--upgrade", "--dry-run")
         self.assertEqual(status, 0, out)
-        self.assertIn("no exact shipped base", out)
+        self.assertIn("unknown base", out)
         self.assertIn("held in legacy mode", out)
 
     def test_queue_permissions_and_environment_on_real_native_verification(self):

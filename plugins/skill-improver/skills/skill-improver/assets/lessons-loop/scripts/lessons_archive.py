@@ -390,7 +390,7 @@ def _check_edges(decision, prior, sequence, assessments, migrated, *, corrected=
         if (kind, target) in seen:
             raise ArchiveError(f"{key} has a duplicate {kind} edge to {target}")
         seen.add((kind, target))
-        if not migrated and decision["disposition"] == "declined" and kind in RETIREMENTS:
+        if (not migrated or corrected) and decision["disposition"] == "declined" and kind in RETIREMENTS:
             raise ArchiveError("a declined decision cannot retire a rule")
         if migrated and (not target.startswith("legacy-") or not ID_RE.fullmatch(target[7:])):
             raise ArchiveError("a migrated edge must use a legacy rule key")
@@ -709,10 +709,13 @@ TABLE_SEPARATOR = re.compile(r":?-{3,}:?")
 ROW_MARKER = re.compile(r"^\s*(?:\|\s*L\d|(?:[-*+]\s+|#{1,6}\s+)(?:\*\*|`)?L\d+(?:\.\d+|[-–]\d+)(?:[:|]|`|\*\*|\s+[—–]))")
 FORMAT_SECTIONS = {"Row format", "Edge vocabulary", "The oscillation rule", "Native JSONL archive (schema 1)"}
 LEGACY_BULLET = re.compile(r"^\s*(?:[-*+]\s+|\d+\.\s+)")
+DRAIN_NUMBER = re.compile(r"\bdrain\s+(\d+)\b", re.I)
+NUMBERED_NOTE = re.compile(r"^\s*[-*+]\s+(L\d+\.\d+):")
 
 
 def _legacy_rows(text):
     sections = []
+    numbered_notes = []
     fence = None
     section = None
     state = "outside"
@@ -732,6 +735,11 @@ def _legacy_rows(text):
         if heading:
             if sections and heading.group(1) > sections[-1]["date"]:
                 raise ArchiveError(f"line {lineno}: shipped table drains must be newest first")
+            if sections and heading.group(1) == sections[-1]["date"]:
+                prior = DRAIN_NUMBER.search(sections[-1]["heading"])
+                number = DRAIN_NUMBER.search(line)
+                if not prior or not number or int(prior[1]) <= int(number[1]):
+                    raise ArchiveError(f"line {lineno}: same-day drains need descending drain numbers")
             format_section = False
             section = {"date": heading.group(1), "line": lineno, "heading": line, "rows": []}
             sections.append(section)
@@ -760,8 +768,10 @@ def _legacy_rows(text):
         if state in ("separator", "rows") and line.strip():
             state = "after"
         marked = ROW_MARKER.match(line)
-        if marked and section is not None and section["rows"] and re.match(r"^\s*[-*+]\s+L\d+\.\d+:", line):
-            marked = None
+        note = NUMBERED_NOTE.match(line) if marked and section is not None and section["rows"] else None
+        if note:
+            numbered_notes.append((lineno, note[1]))
+            continue
         if marked or (section is not None and line.lstrip().startswith("|")):
             raise ArchiveError(f"line {lineno}: unaccounted row outside the shipped table format")
         if not line.strip() and state == "rows":
@@ -773,6 +783,10 @@ def _legacy_rows(text):
     for section in sections:
         if not section["rows"]:
             raise ArchiveError(f"line {section['line']}: dated section has no rows in the shipped table format")
+    known = {_clean(cells[0]) for section in sections for _, cells in section["rows"]}
+    for lineno, key in numbered_notes:
+        if key not in known:
+            raise ArchiveError(f"line {lineno}: unimported lesson {key} outside the shipped table format")
     return sections
 
 
@@ -949,12 +963,35 @@ def queue_lock(path):
         yield
 
 
+def shared_archive_mode(mode, owner, group, queue):
+    if owner != queue.st_uid and not queue.st_mode & stat.S_IROTH:
+        raise ArchiveError("cannot publish a private queue to an archive with a different owner")
+    mask = 0o666 if group == queue.st_gid else 0o600
+    return stat.S_IMODE(mode) & stat.S_IMODE(queue.st_mode) & mask
+
+
+def preserve_ownership(fd, owner, group, mode):
+    temp = os.fstat(fd)
+    if (temp.st_uid, temp.st_gid) == (owner, group):
+        return mode
+    try:
+        os.fchown(fd, owner if temp.st_uid != owner else -1, group)
+    except PermissionError:
+        if temp.st_uid != owner:
+            raise
+        return mode & 0o700
+    return mode
+
+
 def replace_bytes(path, data, *, maximum_mode=0o777):
     path = path.resolve()
-    mode = (stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o600) & maximum_mode
+    original = path.stat() if path.exists() else None
+    mode = (stat.S_IMODE(original.st_mode) if original else 0o600) & maximum_mode
     fd, temp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as handle:
+            if original:
+                mode = preserve_ownership(handle.fileno(), original.st_uid, original.st_gid, mode)
             os.fchmod(handle.fileno(), mode)
             handle.write(data)
             handle.flush()
@@ -1164,6 +1201,8 @@ def publish(queue, archive_path, candidate, workflow_version):
         new_chains = [chain for chain in find_oscillations(published.entries()) if tuple(chain) not in previous]
         if new_chains:
             raise ArchiveError("publication would introduce an oscillation: " + " reverses ".join(new_chains[0]))
-        replace_bytes(archive_path, published.data, maximum_mode=stat.S_IMODE(queue.stat().st_mode))
+        existing = archive_path.stat()
+        mode = shared_archive_mode(existing.st_mode, existing.st_uid, existing.st_gid, queue.stat())
+        replace_bytes(archive_path, published.data, maximum_mode=mode)
         _cleanup_queue(queue, text, entries, {i["queue_id"] for i in incidents})
         return published, record, False

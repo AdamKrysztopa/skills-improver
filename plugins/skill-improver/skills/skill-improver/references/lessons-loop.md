@@ -66,9 +66,8 @@ Compatible upgrades activate the native reader after checking the migrated basel
 ### Upgrading a project seeded by an older version
 
 A project seeded by v1.2 and then upgraded at the plugin level still has the v1.2 machinery and no
-Jev. `--dry-run` reports `EXISTING LOOP DETECTED`, how many generated files are stale (it compares
-each against what this plugin would write — the artefacts are the version record, nothing extra is
-stored) and what Jev is doing. Then `--upgrade [--jev-provider ...]`.
+Jev. `--dry-run` reports `EXISTING LOOP DETECTED`, compares the installed files to the
+shipped assets, and shows what Jev is doing. Then run `--upgrade [--jev-provider ...]`.
 
 - **Preserved:** `lessons.md` and `LESSONS-ARCHIVE.md` (never opened for writing), the existing
   SessionStart registration (even a hand-edited command), every other hook, permission and setting.
@@ -89,18 +88,18 @@ stored) and what Jev is doing. Then `--upgrade [--jev-provider ...]`.
   each registered SessionStart script that mentions the ledger during an actual upgrade, and it counts only if what it
   injects names the archive's path or cites a rule the archive holds — a comment, a queue counter
   or an archive validator does not. The generated hook is then neither installed nor registered.
-- **Refreshed:** only files that differ. A second run writes nothing. A `.bak` is never overwritten —
-  a later upgrade adds `.bak.1`, so a hand-edited hook stays recoverable. A Python file that differs
-  from a shipped version only in formatting (same syntax tree and comments) counts as that version,
-  so a project formatter does not freeze it.
+- **Refreshed:** exact older files and verified merges. A later upgrade adds `.bak.1` when needed,
+  so a hand-edited hook stays recoverable. A formatting change without a recorded base
+  requires review just like any other change.
 - **The suite tests only what the plugin installed.** The checker, the hook or a skill kept as the
   project's own is listed in the suite's `PROJECT_OWNED`, and its checks are skipped and say so, so an
   edited hook no longer holds the suite at an older version. With both the checker and the hook the
   project's own, the suite is not installed. Importing the suite runs nothing; a project's pytest
   collects it as `test_lessons_loop`.
-- **All or nothing:** files are written through a journal; a write error, or a failure of the
-  upgraded machinery's own checks, restores every file and prints `rolled back` with the cause.
-  Findings the checker reports in the project's real archive are shown (capped) and never fail it.
+- **All or nothing:** merge staging leaves the live installation in place. If compatibility
+  checks fail, the installer rolls back its changes and prints the cause. Rollback preserves
+  native archives that gained a publication. Checker findings in the project archive are
+  displayed and kept for the next drain.
 - **Jev is a separate, explicit answer.** No flag leaves it exactly as found (`enabled (provider)`,
   `installed but not registered`, or `not enabled`); only `--jev-provider` changes it, and it never
   switches provider on its own. "Never chosen" and "chosen Off" leave identical artefacts and are
@@ -112,12 +111,14 @@ code, and a green test suite is not a working binary. Pass it along to the user.
 
 ## Resolving an upgrade merge conflict
 
-The installer uses an exact shipped version found in the project's file history
-or installed suite as the merge base. A clean merge keeps local changes and the
-incoming workflow. A conflict stays staged under `.claude/lessons-merge/` while
-the active file stays in place. Resolve the markers in the printed file, then
-re-run the installer with `--upgrade --resolve-merge`. It runs the installed
-suite against the results before enabling native mode.
+Starting with v1.5, track `.claude/lessons-loop.json` with the installed workflow.
+Its component hashes and versions identify the shipped files used as merge bases.
+The installer refreshes exact matches and merges independent edits to known bases.
+If a base is unknown or edits overlap, the installer stages `ours` and `proposed`
+under `.claude/lessons-merge/` and leaves the live installation in place. Save the
+reviewed file beside them as `resolved`, then run `--upgrade --resolve-merge`.
+The installer checks the proposed native workflow and the registered SessionStart
+command in a disposable checkout before activating JSONL.
 
 ## `--seed-from-session` — the high-value form
 

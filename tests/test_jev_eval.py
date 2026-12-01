@@ -150,7 +150,7 @@ class EvalLogTests(unittest.TestCase):
         project.mkdir()
         queue = project / "lessons.md"
         queue.write_text("## Open\n", encoding="utf-8")
-        archive = project / "archive.jsonl"
+        archive = project / "LESSONS-ARCHIVE.jsonl"
         archive.touch()
         assets = SKILL / "assets/lessons-loop"
         checker = assets / "scripts/lessons_graph.py"
@@ -186,6 +186,20 @@ class EvalLogTests(unittest.TestCase):
         summary = E.summarise([{"e": "nudge", "s": "s1"}, *records], queue)
         self.assertEqual(summary["followed_entries_waiting"], 1)
         self.assertEqual(summary["followed_entries_drained"], 0)
+        archive.write_text("{truncated native archive")
+        unknown = E.summarise([{"e": "nudge", "s": "s1"}, *records], queue)
+        self.assertIsNone(unknown["followed_entries_waiting"])
+        self.assertIsNone(unknown["followed_entries_drained"])
+        self.assertIn("Waiting and drained counts unavailable", E.render(unknown))
+
+    def test_module_capture_and_valid_unrecognized_receipt_stay_out_of_jev(self):
+        body = "private candidate body"
+        payload = fail(f"python3 -m lessons_graph --entry - capture <<EOF\n{body}\nEOF", body)
+        self.assertIsNone(D.normalize("PostToolUseFailure", payload))
+        self.assertIsNone(D.normalize("PostToolUse", payload))
+        receipt = {"stdout": "LESSONS_CAPTURE_V1 q-" + "0" * 32 + ' "Probe"\n'}
+        wrapper = {**fail("project_capture_wrapper", body), "tool_response": receipt}
+        self.assertIsNone(D.normalize("PostToolUse", wrapper))
 
 
 class ReportTests(unittest.TestCase):

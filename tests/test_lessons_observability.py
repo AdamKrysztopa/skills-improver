@@ -150,6 +150,24 @@ class ObservationTests(unittest.TestCase):
         self.assertIn("historical capture and drain-entry totals unknown", report)
         self.assertIn("Coverage unknown", report)
 
+    def test_old_carried_capture_does_not_expand_a_later_drain_window(self):
+        native = self.drains[1]
+        records = []
+        for sequence, capture_day, drain_day in ((1, 2, 3), (2, 4, 5), (3, 1, 7)):
+            key = f"incident-{sequence}"
+            records.append({
+                **native, "drain_seq": sequence, "drained_at": f"2026-03-0{drain_day}T00:00:00Z",
+                "incidents": [{**native["incidents"][0], "queue_id": key,
+                               "captured_at": f"2026-03-0{capture_day}T00:00:00Z", "observed_at": None,
+                               "assessment": {"status": "none_found", "targets": []}}],
+                "decisions": [{**native["decisions"][0], "id": f"L{sequence}.1",
+                               "rule_key": f"guard-{sequence}", "edges": [], "queue_ids": [key]}],
+            })
+        self.write_archive(records)
+        result = self.command("report", "--since", "3")
+        self.assertIn("0 recorded captures", result)
+        self.assertIn("1 drained entry", result)
+
     def test_export_excludes_private_canaries_and_verification_outcomes(self):
         self.append_events(self.event("clear"), self.event("blocked", mode="verification", id_="e5" * 16))
         self.command("export", "--output", str(self.output), "--include-catches")

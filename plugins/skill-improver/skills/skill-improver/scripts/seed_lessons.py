@@ -25,6 +25,7 @@ from collections import Counter
 import hashlib
 import shlex
 import ast
+from copy import copy
 import functools
 import importlib.util
 import inspect
@@ -365,6 +366,16 @@ def strip_example(text: str) -> str:
 
 # --- journal ----------------------------------------------------------------
 
+UNPLANNED = object()
+
+
+def existing_bytes(path):
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
 class Journal:
     """Every file the installer touches goes through here, so a failed run can be undone exactly.
 
@@ -373,8 +384,10 @@ class Journal:
     """
 
     def __init__(self):
-        self._undo: list[tuple[Path, bytes | None, int, Path | None]] = []
+        self._undo: list[tuple[Path, bytes | None, int, Path | None, bytes]] = []
         self._dirs: list[Path] = []
+        self._archives = {}
+        self._modes = {}
 
     def _backup_for(self, path: Path, prior: bytes) -> Path | None:
         n = 0
@@ -396,8 +409,10 @@ class Journal:
             self._dirs.append(d)
 
     def write(self, path: Path, text: str, *, backup: bool = True, mode: int | None = None,
-              create_only: bool = False) -> None:
-        prior = path.read_bytes() if path.exists() else None
+              create_only: bool = False, expected=UNPLANNED) -> None:
+        prior = existing_bytes(path)
+        if expected is not UNPLANNED and prior != expected:
+            raise OSError(f"{path} changed after merge planning; re-run the upgrade")
         if create_only and prior is not None:
             raise FileExistsError(f"destination appeared after preflight: {path}")
         prior_mode = stat.S_IMODE(path.stat().st_mode) if prior is not None else 0o644
@@ -405,29 +420,67 @@ class Journal:
         bak = self._backup_for(path, prior) if prior is not None and backup else None
         if bak:
             _create_new(bak, prior)
+        written = text.encode("utf-8")
         try:
-            _replace_with(path, text.encode("utf-8"), mode if mode is not None else prior_mode,
+            _replace_with(path, written, mode if mode is not None else prior_mode,
                           create_only=create_only)
         except BaseException:
             if bak:
                 bak.unlink(missing_ok=True)
             raise
-        self._undo.append((path, prior, prior_mode, bak))
+        self._undo.append((path, prior, prior_mode, bak, written))
+
+    def protect_archive(self, path, data, reader):
+        self._archives[path] = data, reader
+
+    def restrict_archive(self, path, mode):
+        prior = stat.S_IMODE(path.stat().st_mode)
+        if prior != mode:
+            os.chmod(path, mode)
+            self._modes[path] = prior
 
     def rollback(self) -> None:
-        for path, prior, mode, bak in reversed(self._undo):
+        for path, prior, mode, bak, written in reversed(self._undo):
+            if path in self._archives:
+                data, reader = self._archives[path]
+                try:
+                    with reader.queue_lock(path):
+                        if existing_bytes(path) == data and prior is None:
+                            path.unlink(missing_ok=True)
+                        else:
+                            print(f"Preserved changed native archive during rollback: {path}. Review it before retrying.")
+                except OSError as exc:
+                    print(f"Preserved native archive during rollback: {path} ({exc}).")
+                continue
+            try:
+                concurrent = existing_bytes(path) != written
+            except OSError:
+                concurrent = True
+            if concurrent:
+                print(f"Preserved concurrent edit during rollback: {path}.")
+                continue
             if prior is None:
                 path.unlink(missing_ok=True)
             else:
                 _replace_with(path, prior, mode)
             if bak:
                 bak.unlink(missing_ok=True)
+        for path, mode in self._modes.items():
+            data, reader = self._archives[path]
+            try:
+                with reader.queue_lock(path):
+                    if existing_bytes(path) == data:
+                        os.chmod(path, mode)
+                    else:
+                        print(f"Preserved changed native archive during rollback: {path}. Review it before retrying.")
+            except OSError as exc:
+                print(f"Preserved native archive during rollback: {path} ({exc}).")
         for directory in reversed(self._dirs):
             try:
                 directory.rmdir()
             except OSError:
                 pass
-        self._undo, self._dirs = [], []
+        self._undo, self._dirs, self._modes, self._archives = [], [], {}, {}
 
 
 def _create_new(path: Path, data: bytes) -> None:
@@ -442,6 +495,16 @@ def _replace_with(path: Path, data: bytes, mode: int, *, create_only: bool = Fal
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
     try:
         with os.fdopen(fd, "wb") as handle:
+            if not create_only and path.exists():
+                prior, current = path.stat(), os.fstat(handle.fileno())
+                if (prior.st_uid, prior.st_gid) != (current.st_uid, current.st_gid):
+                    try:
+                        os.fchown(handle.fileno(), prior.st_uid if prior.st_uid != current.st_uid else -1,
+                                  prior.st_gid)
+                    except PermissionError:
+                        if prior.st_uid != current.st_uid:
+                            raise
+                        mode &= 0o700
             handle.write(data)
         os.chmod(tmp, mode)
         if create_only:
@@ -476,56 +539,124 @@ def check_hooks_shape(settings: object) -> None:
                 raise ValueError(f'"hooks.{event}[{i}]" is not a hook group')
 
 
-def project_lessons_hook(lay: Layout, *, probe: bool = True) -> str | None:
-    """A registered SessionStart script of the project's own that is shown to inject this ledger.
+def start_commands(settings):
+    for group in settings.get("hooks", {}).get("SessionStart", ()):
+        for hook in group.get("hooks", ()):
+            if hook.get("type", "command") == "command" and isinstance(hook.get("command"), str):
+                yield hook["command"]
 
-    Mentioning a ledger file is not enough: a comment, a queue counter or an archive validator
-    names it too. The script is run as Claude Code runs it at session start, and counts only if
-    what it injects names the archive or cites a rule the archive holds.
-    """
+
+def read_hook_settings(lay, rel):
+    try:
+        settings = json.loads((lay.root / rel).read_text(encoding="utf-8"))
+        check_hooks_shape(settings)
+        return settings
+    except (OSError, ValueError):
+        return {}
+
+
+def python_hook(lay, command):
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return None
+    if words and words[0] == "env":
+        words.pop(0)
+    assignments = {}
+    while words and re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*=.*", words[0]):
+        name, _, value = words.pop(0).partition("=")
+        assignments[name] = value
+    if not words or not re.fullmatch(r"python(?:[0-9.]+)?", Path(words[0]).name):
+        return None
+    index = 1
+    while index < len(words) and words[index] in ("-I", "-B", "-E", "-s", "-S", "-u"):
+        index += 1
+    if index == len(words) or not words[index].endswith(".py"):
+        return None
+    if any(word in (";", "&", "&&", "|", "||", ">", ">>", "<") for word in words):
+        return None
+    path = words[index].replace("${CLAUDE_PROJECT_DIR}", str(lay.root)).replace("$CLAUDE_PROJECT_DIR", str(lay.root))
+    script = (lay.root / path).resolve()
+    words[index] = str(script)
+    return script, words, assignments
+
+
+def canonical_hook(lay, command):
+    parsed = python_hook(lay, command)
+    return parsed is not None and parsed[0] == (lay.root / lay.hook).resolve()
+
+
+def project_lessons_hook(lay: Layout, *, probe: bool = True) -> str | None:
     names = (posixpath.basename(lay.archive).lower(), posixpath.basename(lay.queue).lower())
     for rel in (".claude/settings.json", LOCAL_SETTINGS):
-        try:
-            settings = json.loads((lay.root / rel).read_text(encoding="utf-8"))
-            check_hooks_shape(settings)
-        except (OSError, ValueError):
-            continue
-        for group in settings.get("hooks", {}).get("SessionStart", []):
-            for h in group.get("hooks", []):
-                command = str(h.get("command", ""))
-                if "session_start_lessons.py" in command:
-                    continue
-                for script in re.findall(r"[\w./-]+\.py", command):
-                    script = script.split("CLAUDE_PROJECT_DIR/", 1)[-1]
-                    try:
-                        body = (lay.root / script).read_text(encoding="utf-8", errors="replace").lower()
-                    except OSError:
-                        continue
-                    if any(name in body for name in names) and (not probe or injects_archive(lay, script)):
-                        return script
+        for command in start_commands(read_hook_settings(lay, rel)):
+            if canonical_hook(lay, command):
+                continue
+            parsed = python_hook(lay, command)
+            if parsed is None:
+                if "session_start_lessons.py" in command or any(name in command.lower() for name in names):
+                    return f"{rel} SessionStart command ({command})"
+                continue
+            script = parsed[0]
+            label = str(script.relative_to(lay.root)) if script.is_relative_to(lay.root) else str(script)
+            if script.name == Path(lay.hook).name:
+                return label
+            try:
+                body = script.read_text(encoding="utf-8", errors="replace").lower()
+            except OSError:
+                continue
+            if any(name in body for name in names):
+                if not probe:
+                    return label
+                result = injects_archive(lay, command)
+                if result is None:
+                    return f"{label} (SessionStart could not be verified)"
+                if result:
+                    return label
     return None
 
 
-def injects_archive(lay: Layout, script: str) -> bool:
+def hook_context(output):
+    if not output.strip():
+        return ""
+    data = json.loads(output)
+    if not isinstance(data, dict):
+        raise ValueError(f"expected a SessionStart object, got {type(data).__name__}")
+    specific = data.get("hookSpecificOutput")
+    context = specific.get("additionalContext") if isinstance(specific, dict) else None
+    if not isinstance(context, str):
+        raise ValueError("additionalContext must be text")
+    return context
+
+
+def run_start_hook(lay, command):
+    parsed = python_hook(lay, command)
+    if parsed is None:
+        raise ValueError("cannot verify the registered SessionStart command")
+    _, argv, assignments = parsed
+    env = {**verification_env(lay), **settings_env(lay.root), **assignments,
+           "CLAUDE_PROJECT_DIR": str(lay.root), "LESSONS_LOOP_VERIFY": "1", "PYTHONDONTWRITEBYTECODE": "1"}
+    for key in ("LESSONS_ARCHIVE", "LESSONS_QUEUE"):
+        if key in env:
+            env[key] = env[key].replace("${CLAUDE_PROJECT_DIR}", str(lay.root)).replace("$CLAUDE_PROJECT_DIR", str(lay.root))
+    return subprocess.run(argv, cwd=lay.root, capture_output=True, text=True, timeout=10,
+                          input=json.dumps({"hook_event_name": "SessionStart", "source": "startup"}), env=env)
+
+
+def injects_archive(lay: Layout, command: str) -> bool | None:
     try:
-        proc = subprocess.run(
-            [sys.executable, str(lay.root / script)], cwd=str(lay.root), capture_output=True, text=True,
-            input=json.dumps({"hook_event_name": "SessionStart", "source": "startup"}), timeout=10,
-            env={**os.environ, "CLAUDE_PROJECT_DIR": str(lay.root), "PYTHONDONTWRITEBYTECODE": "1", "LESSONS_LOOP_VERIFY": "1"})
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    if proc.returncode != 0:
-        return False
-    try:
-        context = str(json.loads(proc.stdout)["hookSpecificOutput"]["additionalContext"])
-    except (ValueError, KeyError, TypeError):
-        context = proc.stdout
+        proc = run_start_hook(lay, command)
+        if proc.returncode != 0:
+            return None
+        context = hook_context(proc.stdout)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
     if lay.archive.lower() in context.lower():
         return True
     try:
         archive = (lay.root / lay.archive).read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return False
+        return None
     held = set(re.findall(r"^\|\s*(L\d+\.\d+)\s*\|", archive, re.M))
     return bool(held & set(re.findall(r"\bL\d+\.\d+\b", context)))
 
@@ -540,10 +671,9 @@ def settings_action(lay: Layout, superseded_by: str | None = None) -> tuple[str,
         return (f"UNPARSEABLE ({exc}) — register the hook by hand", {})
 
     starts = settings.setdefault("hooks", {}).setdefault("SessionStart", [])
-    for group in starts:
-        for h in group.get("hooks", []):
-            if "session_start_lessons.py" in str(h.get("command", "")):
-                return ("already registered", settings)
+    for source in (settings, read_hook_settings(lay, LOCAL_SETTINGS)):
+        if any(canonical_hook(lay, command) for command in start_commands(source)):
+            return ("already registered", settings)
     if superseded_by:
         return ("unchanged (project's own hook)", {})
     starts.append({
@@ -556,23 +686,20 @@ def settings_action(lay: Layout, superseded_by: str | None = None) -> tuple[str,
 
 def registered(lay: Layout) -> bool:
     """True when .claude/settings.json actually registers this loop's SessionStart hook."""
-    try:
-        settings = json.loads((lay.root / ".claude" / "settings.json").read_text(encoding="utf-8"))
-        check_hooks_shape(settings)
-    except (OSError, ValueError):
-        return False
-    return any("session_start_lessons.py" in str(h.get("command", ""))
-               for g in settings.get("hooks", {}).get("SessionStart", []) for h in g.get("hooks", []))
+    return any(canonical_hook(lay, command)
+               for rel in (".claude/settings.json", LOCAL_SETTINGS)
+               for command in start_commands(read_hook_settings(lay, rel)))
 
 
-def write_settings(path: Path, merged: dict, journal: Journal, *, private: bool = False) -> None:
+def write_settings(path: Path, merged: dict, journal: Journal, *, private: bool = False,
+                   expected=UNPLANNED) -> None:
     """Write a settings file through the journal.
 
     Settings that hold an `env` block may hold credentials, and a `.bak` beside them is an
     untracked copy that is one `git add .` from a commit — so those are not backed up.
     """
     journal.write(path, json.dumps(merged, indent=2) + "\n", backup=not private and "env" not in merged,
-                  mode=0o600 if private and not path.exists() else None)
+                  mode=0o600 if private and not path.exists() else None, expected=expected)
 
 
 # --- Jev-assisted lesson detection -------------------------------------------
@@ -713,9 +840,9 @@ def report_jev_state(lay: Layout) -> None:
     print(f"  Enable it explicitly with --jev-provider openrouter|typesafe ({'; '.join(keys)}).")
 
 
-def _git(root: Path, *args: str, text=True) -> subprocess.CompletedProcess | None:
+def _git(root: Path, *args: str) -> subprocess.CompletedProcess | None:
     try:
-        return subprocess.run(["git", *args], cwd=root, capture_output=True, text=text)
+        return subprocess.run(["git", *args], cwd=root, capture_output=True, text=True)
     except OSError:
         return None
 
@@ -736,10 +863,13 @@ def ensure_local_exclude(root: Path, rel: str) -> None:
     where = _git(root, "rev-parse", "--git-path", "info/exclude")
     if where is None or where.returncode != 0:
         return
+    prefix = _git(root, "rev-parse", "--show-prefix")
+    if prefix is None or prefix.returncode != 0:
+        return
     exclude = root / where.stdout.strip()
     exclude.parent.mkdir(parents=True, exist_ok=True)
     with exclude.open("a", encoding="utf-8") as handle:
-        handle.write(rel + "\n")
+        handle.write("/" + prefix.stdout.rstrip("\n") + rel + "\n")
 
 
 def dotenv_unignored(root: Path) -> bool:
@@ -839,15 +969,21 @@ def file_state(lay: Layout, f: dict) -> str:
     customised (anything else: the project's own edit, which the drain makes on purpose).
     """
     dest = lay.root / f["dest"]
-    if not dest.exists():
+    if f.get("planned_bytes", b"") is None or not dest.exists():
         return "create"
     if f["kind"] == "data":
         return "data"
     try:
-        found = dest.read_text(encoding="utf-8")
+        found = f["planned_bytes"].decode("utf-8") if "planned_bytes" in f else dest.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return "customised"
     rendered = render(lay, f)
+    if f.get("part"):
+        if content_hash(found) == content_hash(rendered):
+            return "current"
+        if any(content_hash(found) == content_hash(render(lay, f, old)) for old in f.get("legacy", ())):
+            return "outdated"
+        return "customised"
     if same_content(found, rendered, f["dest"]):
         return "current"
     pinned = with_constants(found, f.get("constants"))
@@ -890,50 +1026,37 @@ def code_fingerprint(text: str) -> tuple[str, list[str]] | None:
 
 
 MERGE_DIR = ".claude/lessons-merge"
-RELEASE_NUMBER = re.compile(r"\.v(\d+)\.(\d+)\.(\d+)\.")
+INSTALL_VERSION = "1.5.0"
+CONFLICT_LABELS = ("<<<<<<< ours", "||||||| base", ">>>>>>> theirs")
 
 
-def release_number(path):
-    match = RELEASE_NUMBER.search(path)
-    return tuple(map(int, match.groups())) if match else ()
+def content_hash(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def exact_base(lay, file, files):
-    versions = {old: render(lay, file, old) for old in file.get("legacy", ())}
-    if not versions:
+def exact_base(lay, file, manifest):
+    installed = manifest.get(file["dest"])
+    if not isinstance(installed, dict):
         return None
-    expected = {value.encode("utf-8"): value for value in versions.values()}
-    history = _git(lay.root, "log", "-64", "--format=%H", "--", file["dest"])
-    if history is not None and history.returncode == 0:
-        for commit in history.stdout.splitlines():
-            prior = _git(lay.root, "show", f"{commit}:{file['dest']}", text=False)
-            if prior is not None and prior.returncode == 0 and prior.stdout in expected:
-                return expected[prior.stdout]
-    suite = next(f for f in files if f.get("suite") and f["dest"].endswith("/test_lessons_loop.py"))
-    try:
-        witness = (lay.root / suite["dest"]).read_bytes()
-    except OSError:
-        return None
-    versions_seen = {release_number(old) for old in suite.get("legacy", ())
-                     if render(lay, suite, old).encode("utf-8") == witness}
-    if len(versions_seen) != 1:
-        return None
-    version = versions_seen.pop()
-    unchanged = {
-        "scripts/lessons_graph.py": ((1, 2, 0), (1, 4, 2)),
-        "skills/implement-ll/SKILL.md": ((1, 2, 0), (1, 4, 2)),
-        "hooks/session_start_lessons.py": ((1, 4, 1), (1, 4, 2)),
-        "hooks/lesson_detect.py": ((1, 4, 0), (1, 4, 2)),
-        "skills/lessons/SKILL.md": ((1, 3, 1), (1, 4, 2)),
-    }
-    interval = unchanged.get(file["src"])
-    if interval and interval[0] <= version <= interval[1]:
-        version = interval[1]
-    exact = [text for old, text in versions.items() if release_number(old) == version]
-    return exact[0] if len(set(exact)) == 1 else None
+    expected = installed.get("sha256")
+    for source in (file["src"], *file.get("legacy", ())):
+        candidate = render(lay, file, source)
+        if content_hash(candidate) == expected:
+            return candidate
+    return None
+
+
+def conflict_block(ours, base, theirs):
+    def line_end(text):
+        return text + ("\n" if text and not text.endswith("\n") else "")
+    opening, middle, closing = CONFLICT_LABELS
+    return (opening + "\n" + line_end(ours) + middle + "\n" + line_end(base)
+            + "=======\n" + line_end(theirs) + closing + "\n")
 
 
 def merge_lines(base, ours, theirs):
+    newline = "\r\n" if "\r\n" in ours else "\n"
+    base, ours, theirs = (text.replace("\r\n", "\n") for text in (base, ours, theirs))
     original = base.splitlines(keepends=True)
     changes = []
     for side, text in enumerate((ours, theirs)):
@@ -943,16 +1066,17 @@ def merge_lines(base, ours, theirs):
                 changes.append((start, end, side, other[first:last]))
     changes.sort(key=lambda edit: edit[:3])
     output = []
-    cursor = 0
+    cursor = index = 0
     conflicts = False
-    while changes:
-        start, end, _, _ = changes[0]
-        group = [changes.pop(0)]
-        while changes and (changes[0][0] < end or
-                           (end == start and changes[0][0] == start and changes[0][1] == start)):
-            edit = changes.pop(0)
+    while index < len(changes):
+        start, end, _, _ = changes[index]
+        group = [changes[index]]
+        index += 1
+        while index < len(changes) and changes[index][0] <= end:
+            edit = changes[index]
             end = max(end, edit[1])
             group.append(edit)
+            index += 1
         output.extend(original[cursor:start])
         sides = []
         for side in (0, 1):
@@ -966,119 +1090,162 @@ def merge_lines(base, ours, theirs):
             sides.append("".join(chunk + original[offset:end]))
         old = "".join(original[start:end])
         local, incoming = sides
-        if local == incoming or incoming == old:
-            output.append(local)
-        elif local == old:
-            output.append(incoming)
-        else:
+        if {edit[2] for edit in group} == {0, 1}:
             conflicts = True
-            def block(text):
-                return text + ("\n" if text and not text.endswith("\n") else "")
-            output.append("<<<<<<< project\n" + block(local) + "||||||| shipped base\n" + block(old)
-                          + "=======\n" + block(incoming) + ">>>>>>> v1.5\n")
+            output.append(conflict_block(local, old, incoming))
+        else:
+            output.append(incoming if group[0][2] else local)
         cursor = end
-    return "".join(output + original[cursor:]), conflicts
-
-
-def content_hash(text):
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+    return "".join(output + original[cursor:]).replace("\n", newline), conflicts
 
 
 def read_merge_metadata(path):
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return {}
 
 
 def marker_present(text):
-    return re.search(r"(?m)^(?:<{7} |\|{7} |={7}$|>{7} )", text) is not None
+    return any(line in CONFLICT_LABELS for line in text.splitlines())
 
 
-def merge_problem(file, text):
+def merge_problem(lay, file, text):
+    if marker_present(text):
+        return "the proposed file still contains conflict markers"
     part = file.get("part")
     if file["dest"].endswith(".py"):
         try:
+            compile(text, file["dest"], "exec")
             tree = ast.parse(text)
         except SyntaxError as exc:
-            return f"merged Python does not parse ({exc.msg})"
-        if part == "hook" and not any(isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
-                                     and node.id == "build_context" for node in ast.walk(tree)):
+            return f"merged Python does not compile ({exc.msg})"
+        names = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)}
+        if part == "hook" and "build_context" not in names:
             return "the SessionStart hook bypasses the shared archive context"
-    required = {"lessons": ("archive_format", "capture --entry"),
-                "implement-ll": ("archive_format", " pending", "publish --drain")}
-    if not all(token in text for token in required.get(part, ())):
-        return "the merged skill lacks native workflow commands"
+        if part == "detector":
+            exports = {node.name for node in tree.body if isinstance(node, ast.FunctionDef)}
+            if not {"is_capture_command", "capture_receipt"} <= exports:
+                return "the detector lacks native capture suppression or receipts"
+    commands = {"lessons": {"capture": "--entry"}, "implement-ll": {"pending": None, "publish": "--drain"}}
+    required = commands.get(part, {})
+    if not required:
+        return None
+    if "archive_format" not in text:
+        return "the skill lacks the archive_format switch"
+    found = set()
+    for line in text.splitlines():
+        match = re.search(r"""python3\s+("[^"]+"|'[^']+'|[^\s`]+)\s+(capture|pending|publish)\b(.*)""", line)
+        if not match or match[2] not in required:
+            continue
+        script, command, rest = match.groups()
+        path, = shlex.split(script)
+        if (lay.root / path).resolve() != (lay.root / lay.checker).resolve():
+            return f"invalid {command} command: {script} is not the installed checker"
+        arguments = shlex.split(rest.split("`", 1)[0].split(">", 1)[0])
+        flag = required[command]
+        if flag and len(arguments) == 1 and arguments[0].startswith(flag + "="):
+            arguments = arguments[0].split("=", 1)
+        if (flag is None and arguments) or (flag is not None and
+                (len(arguments) != 2 or arguments[0] != flag or arguments[1].startswith("-") and arguments[1] != "-")):
+            return f"invalid {command} command: {command}{rest}"
+        found.add(command)
+    missing = required.keys() - found
+    if missing:
+        return "the skill lacks a runnable " + ", ".join(sorted(missing)) + " command"
     return None
 
 
-def plan_merge(lay, file, files, resolve):
+def stage_merge(lay, file, ours, proposed, reason):
+    inputs = {"project": content_hash(ours), "incoming": content_hash(render(lay, file)),
+              "base": file.get("base_sha256")}
+    root = lay.root
+    stage = root / MERGE_DIR / file["part"]
+    for index in range(1000):
+        candidate = stage if not index else stage / f"revision-{index}"
+        contained(root, candidate.relative_to(root).as_posix(), "merge staging directory")
+        if not os.path.lexists(candidate):
+            break
+        contained(root, (candidate / "inputs.json").relative_to(root).as_posix(), "merge staging inputs")
+        if candidate.is_dir() and read_merge_metadata(candidate / "inputs.json").get("inputs") == inputs:
+            break
+    else:
+        raise LayoutError(f"no unused staging directory for {file['dest']}")
+    for name in ("ours", "proposed", "resolved", "inputs.json"):
+        contained(root, (candidate / name).relative_to(root).as_posix(), "merge staging file")
+    file.update(merge_stage=candidate, merge_inputs=inputs, merge_note=reason,
+                ours=ours, proposed=proposed)
+
+
+def plan_merge(lay, file, manifest, resolve):
     rel = file["dest"]
     try:
-        ours = (lay.root / rel).read_bytes().decode("utf-8")
+        ours = file.get("planned_bytes")
+        if ours is None:
+            raise OSError("the live file could not be read")
+        ours = ours.decode("utf-8")
         theirs = render(lay, file)
-        stage = f"{MERGE_DIR}/{rel}"
-        accepted_path = stage + ".accepted.json"
-        inputs = {"project": content_hash(ours), "incoming": content_hash(theirs)}
-        contained(lay.root, accepted_path, "verified merge metadata")
-        if read_merge_metadata(lay.root / accepted_path) == inputs:
-            return "merged-current"
-        contained(lay.root, stage, "merge staging file")
-        contained(lay.root, stage + ".json", "merge metadata")
-        metadata = read_merge_metadata(lay.root / (stage + ".json"))
-        if metadata.get("inputs") != inputs and (os.path.lexists(lay.root / stage) or
-                                                 os.path.lexists(lay.root / (stage + ".json"))):
-            stage += "." + inputs["project"][:12] + "-" + inputs["incoming"][:12]
-            contained(lay.root, stage, "merge staging file")
-            contained(lay.root, stage + ".json", "merge metadata")
-            metadata = read_merge_metadata(lay.root / (stage + ".json"))
-            if metadata.get("inputs") != inputs and (os.path.lexists(lay.root / stage) or
-                                                     os.path.lexists(lay.root / (stage + ".json"))):
-                file["merge_note"] = f"move the unrelated staging file and metadata at {stage} aside"
-                return "customised"
-        if metadata.get("inputs") == inputs:
-            resolved = (lay.root / stage).read_bytes().decode("utf-8")
-            if resolve and not marker_present(resolved):
-                problem = merge_problem(file, resolved)
+        base = exact_base(lay, file, manifest)
+        file["base_sha256"] = content_hash(base) if base is not None else None
+        stage_merge(lay, file, ours, theirs, "unknown base (no exact shipped content hash)")
+        stage = file["merge_stage"]
+        if stage.is_dir():
+            saved = read_merge_metadata(stage / "inputs.json")
+            file["merge_note"] = saved.get("reason", file["merge_note"])
+            if resolve and (stage / "resolved").is_file():
+                resolved = (stage / "resolved").read_bytes().decode("utf-8")
+                problem = merge_problem(lay, file, resolved)
                 if not problem:
-                    file.update(merged_text=resolved, accepted_path=accepted_path, merge_inputs=inputs)
-                    return "merged"
-                file["merge_note"] = problem
-            file["merge_stage"] = stage
-            return "conflict"
-        base = exact_base(lay, file, files)
-        if base is None:
-            file["merge_note"] = "no exact shipped base in project history or the installed suite"
-            return "customised"
-        text, conflict = merge_lines(base, ours, theirs)
-        problem = merge_problem(file, text) if not conflict else None
-        if conflict or problem:
-            if not marker_present(text):
-                text = f"<<<<<<< project\n{ours}\n||||||| shipped base\n{base}\n=======\n{theirs}\n>>>>>>> v1.5\n"
-            file.update(conflict_text=text, merge_stage=stage, merge_inputs=inputs)
-            if problem:
+                    file["reviewed"] = True
+                    return set_merged(file, resolved, ours, theirs)
                 file["merge_note"] = problem
             return "conflict"
-        file.update(merged_text=text, accepted_path=accepted_path, merge_inputs=inputs)
-        return "merged"
-    except (OSError, ValueError, LayoutError, SyntaxError) as exc:
+        if base is not None:
+            text, conflict = merge_lines(base, ours, theirs)
+            problem = merge_problem(lay, file, text) if not conflict else "overlapping or adjacent edits"
+            if not problem:
+                return "merged-current" if text == ours else set_merged(file, text, ours, theirs)
+            file.update(proposed=text, merge_note=problem)
+        return "conflict"
+    except (OSError, ValueError, LayoutError) as exc:
         file["merge_note"] = f"merge needs review ({exc})"
-        return "customised"
+        return "blocked"
+
+
+def set_merged(file, text, ours, theirs):
+    file.update(merged_text=text, merge_inputs={"project": content_hash(ours), "incoming": content_hash(theirs)})
+    return "merged"
+
+
+def install_manifest(lay, files, states, prior):
+    result = dict(prior)
+    for file in files:
+        dest = file["dest"]
+        if file.get("kind") == "code" and states[dest] in ("create", "outdated", "current", "merged", "merged-current"):
+            result[dest] = {"sha256": content_hash(render(lay, file)), "version": INSTALL_VERSION}
+    return result
 
 
 def plan_states(lay: Layout, files: list[dict], superseded_by: str | None,
-                *, merge=False, resolve=False) -> dict[str, str]:
+                *, manifest=None, merge=False, resolve=False) -> dict[str, str]:
+    for file in files:
+        try:
+            file["planned_bytes"] = (lay.root / file["dest"]).read_bytes()
+        except FileNotFoundError:
+            file["planned_bytes"] = None
+        except OSError:
+            pass
     states = {f["dest"]: file_state(lay, f) for f in files if not f.get("suite")}
     if superseded_by:
         states[lay.hook] = "superseded"
     if merge:
         for f in files:
-            if f.get("part") and f.get("legacy") and states.get(f["dest"]) == "customised":
-                states[f["dest"]] = plan_merge(lay, f, files, resolve)
-    if states[lay.reader] == "customised":
+            if f.get("part") and states.get(f["dest"]) == "customised":
+                states[f["dest"]] = plan_merge(lay, f, manifest or {}, resolve)
+    if states[lay.reader] in ("customised", "conflict", "blocked"):
         for path in (lay.checker, lay.hook):
-            if states[path] not in ("customised", "superseded", "conflict"):
+            if states[path] not in ("customised", "superseded", "conflict", "blocked"):
                 states[path] = "dependency-held"
 
     owned = sorted(f["part"] for f in files if f.get("part")
@@ -1089,6 +1256,8 @@ def plan_states(lay: Layout, files: list[dict], superseded_by: str | None,
             if "PROJECT_OWNED" in f.get("constants", {}):
                 f["constants"]["PROJECT_OWNED"] = " ".join(owned)
             states[f["dest"]] = file_state(lay, f) if needed else "not needed"
+    if resolve and any(f.get("reviewed") for f in files):
+        return states
     return hold_coupled(files, states)
 
 
@@ -1097,7 +1266,7 @@ def hold_coupled(files: list[dict], states: dict[str, str]) -> dict[str, str]:
     held = dict(states)
     for f in files:
         partner = f.get("couples")
-        if states[f["dest"]] in ("outdated", "merged") and partner and states.get(partner) == "customised":
+        if states[f["dest"]] in ("outdated", "merged", "merged-current") and partner and states.get(partner) == "customised":
             held[f["dest"]] = "held"
     return held
 
@@ -1112,25 +1281,36 @@ def install(lay: Layout, files: list[dict], upgrade: bool, journal: Journal,
     for f, text in todo:
         dest = lay.root / f["dest"]
         existed = dest.exists()
-        if states[f["dest"]] == "merged" and hashlib.sha256(dest.read_bytes()).hexdigest() != f["merge_inputs"]["project"]:
-            raise OSError(f"{f['dest']} changed after merge planning; re-run the upgrade")
-        journal.write(dest, text, mode=0o755 if f["src"].endswith(".py") else None)
-        if states[f["dest"]] == "merged":
-            metadata = lay.root / f["accepted_path"]
-            accepted = {"project": content_hash(text), "incoming": f["merge_inputs"]["incoming"]}
-            journal.write(metadata, json.dumps(accepted) + "\n", mode=0o600)
+        journal.write(dest, text, mode=0o755 if not existed and f["src"].endswith(".py") else None,
+                      create_only=not existed, expected=f.get("planned_bytes"))
         written.append(f["dest"] + (" (previous version kept as .bak)" if existed else ""))
-    for f in files:
-        if states[f["dest"]] == "conflict" and "conflict_text" in f:
-            stage = lay.root / f["merge_stage"]
-            meta = stage.with_name(stage.name + ".json")
-            if os.path.lexists(stage) or os.path.lexists(meta):
-                continue
-            journal.write(stage, f["conflict_text"], mode=0o600, create_only=True)
-            journal.write(meta, json.dumps({"inputs": f["merge_inputs"]}) + "\n",
-                          mode=0o600, create_only=True)
-            written.append(f["merge_stage"])
     return written
+
+
+def write_stages(lay, files):
+    journal = Journal()
+    try:
+        for file in files:
+            stage = file["merge_stage"]
+            if stage.exists():
+                continue
+            journal.write(stage / "ours", file["ours"], mode=0o600, create_only=True)
+            journal.write(stage / "proposed", file["proposed"], mode=0o600, create_only=True)
+            journal.write(stage / "inputs.json",
+                          json.dumps({"inputs": file["merge_inputs"], "reason": file["merge_note"]}) + "\n",
+                          mode=0o600, create_only=True)
+    except OSError:
+        journal.rollback()
+        raise
+    ensure_local_exclude(lay.root, MERGE_DIR)
+
+
+def print_stage(lay, file):
+    stage = file["merge_stage"].relative_to(lay.root)
+    test = shlex.quote(f"{lay.tests}/test_lessons_loop.py")
+    print(f"  {file['dest']}: {file['merge_note']}.")
+    print(f"  Reconcile {stage}/ours and {stage}/proposed. Save the reviewed file as {stage}/resolved.")
+    print(f"  Run --upgrade --resolve-merge. It checks compatibility with python3 {test}.")
 
 
 def print_capped(text: str, rerun: str) -> None:
@@ -1149,7 +1329,7 @@ def verification_env(lay):
 
 
 def verify(lay: Layout, states: dict[str, str], *, superseded_by: str | None,
-           ledger_created: bool, suite_verified=False) -> list[str]:
+           ledger_created: bool, native=False, suite_verified=False) -> list[str]:
     """Run the machinery and show what it prints. A hook is code, not a claim.
 
     Returns:
@@ -1176,37 +1356,41 @@ def verify(lay: Layout, states: dict[str, str], *, superseded_by: str | None,
             causes.append(f"{lay.checker} exited {proc.returncode} on the seeded-defect fixture, not 1")
 
     print("\n--- the checker, against this project's real archive ---")
-    proc = subprocess.run([sys.executable, str(root / lay.checker)],
+    proc = subprocess.run([sys.executable, str(root / lay.checker)], cwd=root,
                           env=env, capture_output=True, text=True)
     print_capped(proc.stdout or proc.stderr, f"python3 {lay.checker}")
     print(f"[exit {proc.returncode}]" + (" — findings in this project's archive are the next drain's work, "
                                          "not an install failure" if proc.returncode == 1 else ""))
 
-    if states[lay.checker] not in ("customised", "conflict", "dependency-held") and proc.returncode == 2:
-        causes.append(f"{lay.checker} could not read the active archive")
+    if (native or states[lay.checker] not in ("customised", "conflict", "dependency-held")) and proc.returncode not in (0, 1):
+        causes.append(f"{lay.checker} exited {proc.returncode} on the active {'native ' if native else ''}archive")
 
     if superseded_by:
         print(f"\n--- the SessionStart hook: {superseded_by} is this project's own and already injects "
               "the ledger; not run here ---")
     else:
         print("\n--- the SessionStart hook, triggered (this is what lands in every session) ---")
-        proc = subprocess.run([sys.executable, str(root / lay.hook)],
-                              env=env, capture_output=True, text=True, cwd=str(root))
-        if proc.returncode != 0:
-            print(f"!! hook exited {proc.returncode}; it must always exit 0")
-            causes.append(f"{lay.hook} exited {proc.returncode}; a SessionStart hook must always exit 0")
-        if not proc.stdout.strip():
-            print("(no output — the ledger is empty, which is correct for a fresh install)" if ledger_created
-                  else f"(no output — the hook found no applied rule in {lay.archive} and nothing queued "
-                       f"in {lay.queue})")
-        else:
+        commands = [command for rel in (".claude/settings.json", LOCAL_SETTINGS)
+                    for command in start_commands(read_hook_settings(lay, rel)) if canonical_hook(lay, command)]
+        if not commands and native:
+            causes.append("the installed hook is not registered for SessionStart")
+        for command in commands or ([] if native else [hook_command(lay)]):
             try:
-                ctx = json.loads(proc.stdout)["hookSpecificOutput"]["additionalContext"]
-                print(ctx)
-            except (json.JSONDecodeError, KeyError) as exc:
-                print(f"!! hook emitted something that is not SessionStart context: {exc}")
-                print(proc.stdout)
-                causes.append(f"{lay.hook} printed something that is not SessionStart context ({exc})")
+                proc = run_start_hook(lay, command)
+                if proc.returncode:
+                    causes.append(f"{lay.hook} exited {proc.returncode}; a SessionStart hook must always exit 0")
+                    continue
+                context = hook_context(proc.stdout)
+                print(context or "(no SessionStart context)")
+                if native and not ledger_created:
+                    reader = load_archive_reader()
+                    ledger = reader.read_native(reader.native_path(root / lay.archive))
+                    live = reader.live_rules(ledger.entries())
+                    missing = [entry.id for entry in live if not re.search(rf"\b{re.escape(entry.id)}\b", context)]
+                    if missing:
+                        causes.append(f"registered SessionStart omitted native rules: {', '.join(missing)}")
+            except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                causes.append(f"registered SessionStart command returned invalid context: {exc}")
 
     if not suite_verified:
         causes.extend(verify_suite(lay, states))
@@ -1257,11 +1441,9 @@ def ledger_override(lay):
         for name in names:
             if isinstance(env, dict) and name in env:
                 return f"{rel} env.{name}"
-            for group in settings.get("hooks", {}).get("SessionStart", ()):
-                for hook in group["hooks"]:
-                    command = str(hook.get("command", ""))
-                    if "session_start_lessons.py" in command and name in command:
-                        return f"{rel} SessionStart command ({name})"
+            for command in start_commands(settings):
+                if canonical_hook(lay, command) and name in command:
+                    return f"{rel} SessionStart command ({name})"
     return None
 
 
@@ -1283,7 +1465,7 @@ def migration_preflight(lay, files, states, blocker, reader):
         print(f"Native migration held in legacy mode by {blocker}.")
         return None
     consumers = [f["dest"] for f in files if f.get("part")
-                 and states[f["dest"]] in ("customised", "held", "superseded", "conflict", "dependency-held")]
+                 and states[f["dest"]] in ("customised", "held", "superseded", "conflict", "blocked", "dependency-held")]
     if consumers:
         print("Native migration held in legacy mode by " + ", ".join(consumers) + ".")
         return None
@@ -1303,6 +1485,15 @@ def migration_preflight(lay, files, states, blocker, reader):
             print(f"  … {len(diagnostics) - REPORT_LINES} more migration diagnostic(s)")
         create = not os.path.lexists(baseline)
         if not create and (baseline.is_symlink() or baseline.read_bytes() != ledger.data):
+            if not baseline.is_symlink():
+                try:
+                    prior = reader.read_native(baseline)
+                    if any(drain["provenance"] == "native" for drain in prior.drains):
+                        print(f"Native migration held in legacy mode. {baseline.relative_to(lay.root)} "
+                              "contains published drains. Reconcile the archive and queue before retrying.")
+                        return None
+                except reader.ArchiveError:
+                    pass
             print(f"Native migration held in legacy mode. {baseline.relative_to(lay.root)} "
                   "differs from the baseline for the current Markdown archive. "
                   "Review and move the staged file aside before retrying.")
@@ -1315,20 +1506,78 @@ def migration_preflight(lay, files, states, blocker, reader):
     return baseline, ledger.data, original, create
 
 
-def verify_baseline(lay, staging, reader):
-    baseline, data, original, _ = staging
-    verify_queue_layout(reader.read_queue(lay.root / lay.queue), reader)
-    if (lay.root / lay.archive).read_bytes() != original or baseline.read_bytes() != data:
-        return ["the archive changed after migration preflight"]
+def verify_baseline(lay):
     proc = subprocess.run(
         [sys.executable, str(lay.root / lay.checker), "check", "--structure-only"],
-        env={**verification_env(lay), "LESSONS_ARCHIVE": str(baseline)}, capture_output=True, text=True,
+        cwd=lay.root, env=verification_env(lay), capture_output=True, text=True,
     )
     if proc.returncode:
-        return [f"staged archive failed its structure check (exit {proc.returncode}): {proc.stderr.strip()}"]
-    if (lay.root / lay.archive).read_bytes() != original or baseline.read_bytes() != data:
-        return ["the archive changed during cutover verification"]
+        details = (proc.stderr or proc.stdout).strip()
+        return [f"python3 {lay.checker} check --structure-only failed (exit {proc.returncode}): {details}"]
     return []
+
+
+def verify_detector(lay):
+    script = """
+import runpy
+import sys
+m = runpy.run_path(sys.argv[1])
+receipt = 'LESSONS_CAPTURE_V1 q-' + '0' * 32 + ' "Probe"'
+for command in ('python3 lessons_graph.py --entry - capture', 'python3 -m lessons_graph capture --entry -'):
+    payload = {'tool_name': 'Bash', 'tool_input': {'command': command}, 'tool_response': receipt, 'error': 'probe failed'}
+    assert m['is_capture_command'](payload)
+    assert m['capture_receipt'](payload) == ('q-' + '0' * 32, 'Probe')
+    assert m['normalize']('PostToolUse', payload) is None
+    assert m['normalize']('PostToolUseFailure', payload) is None
+"""
+    proc = subprocess.run([sys.executable, "-I", "-c", script, str(lay.root / lay.detector)],
+                          cwd=lay.root, env=verification_env(lay), capture_output=True, text=True, timeout=10)
+    if proc.returncode:
+        detail = (proc.stderr.strip().splitlines() or [f"exit {proc.returncode}"])[-1]
+        return [f"offline native capture check for {lay.detector} failed: {detail}"]
+    return []
+
+
+def verify_cutover(lay, files, states, staging, reader):
+    baseline, data, _, _ = staging
+    with tempfile.TemporaryDirectory(prefix="lessons-verify-") as directory:
+        preview = copy(lay)
+        preview.root = Path(directory).resolve()
+        for file in files:
+            path = lay.root / file["dest"]
+            if not path.is_file():
+                continue
+            dest = preview.root / file["dest"]
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(path.read_bytes())
+        for rel in (".claude/settings.json", LOCAL_SETTINGS):
+            settings = read_hook_settings(lay, rel)
+            if not settings:
+                continue
+            for group in settings.get("hooks", {}).get("SessionStart", ()):
+                for hook in group.get("hooks", ()):
+                    command = hook.get("command")
+                    if isinstance(command, str) and canonical_hook(lay, command):
+                        hook["command"] = command.replace(str(lay.root) + "/", str(preview.root) + "/")
+            dest = preview.root / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(json.dumps(settings), encoding="utf-8")
+        (preview.root / reader.FORMAT_REL).write_text('{"archive_format": "native"}\n', encoding="utf-8")
+        target = preview.root / baseline.relative_to(lay.root)
+        target.write_bytes(data)
+        causes = verify_baseline(preview)
+        if not causes:
+            causes = verify(preview, states, superseded_by=None, ledger_created=False, native=True, suite_verified=True)
+        if not causes and (preview.root / lay.detector).is_file():
+            causes = verify_detector(preview)
+        if not causes:
+            suite = next(file for file in files if file["src"] == "tests/test_lessons_loop.py")
+            if states[suite["dest"]] == "customised":
+                causes = verify_suite(preview, states)
+                (preview.root / suite["dest"]).write_text(render(preview, suite), encoding="utf-8")
+            if not causes:
+                causes = verify_suite(preview, states)
+        return causes
 
 
 # --- main -------------------------------------------------------------------
@@ -1370,7 +1619,7 @@ def main(argv: list[str]) -> int:
         return 1
 
     provider = args.jev_provider
-    wants_jev = provider in JEV_PROVIDERS or (args.upgrade and (lay.root / lay.detector).exists())
+    wants_jev = provider in JEV_PROVIDERS or ((args.upgrade or args.dry_run) and (lay.root / lay.detector).exists())
     files = planned_files(lay, empty_queue=True, with_jev=wants_jev)
     try:
         for f in files:
@@ -1381,9 +1630,22 @@ def main(argv: list[str]) -> int:
     present = [f for f in files if (lay.root / f["dest"]).exists()]
     installed_already = any(f["kind"] == "code" for f in present)
 
+    reader = load_archive_reader()
+    format_path = lay.root / reader.FORMAT_REL
+    try:
+        expected = {path: existing_bytes(lay.root / path)
+                    for path in (reader.FORMAT_REL, ".claude/settings.json", LOCAL_SETTINGS)}
+    except OSError as exc:
+        print(f"Cannot read the installed settings: {exc}")
+        return 1
+    config = read_merge_metadata(format_path)
+    manifest = config.get("components")
+    manifest = manifest if isinstance(manifest, dict) else {}
     superseded_by = None if registered(lay) else project_lessons_hook(lay, probe=not args.dry_run)
     states = plan_states(lay, files, superseded_by, merge=args.upgrade or args.dry_run,
-                         resolve=args.resolve_merge)
+                         resolve=args.resolve_merge, manifest=manifest)
+    conflicts = [f for f in files if states[f["dest"]] == "conflict"]
+    blocked = [f for f in files if states[f["dest"]] == "blocked"]
     outdated = [d for d, st in states.items() if st == "outdated"]
     customised = [d for d, st in states.items() if st == "customised"]
     held = {f["dest"]: f["couples"] for f in files if states[f["dest"]] == "held"}
@@ -1394,7 +1656,7 @@ def main(argv: list[str]) -> int:
           + (f"   (ledger found in {lay.docs}/)" if lay.located else ""))
     if installed_already:
         print(f"\nEXISTING LOOP DETECTED — {len(outdated)} generated file(s) are an older shipped version, "
-              f"{len(customised)} carry your own edits.")
+              f"{len(customised) + len(conflicts) + len(blocked)} carry your own edits.")
         print("  The queue and the archive are data and are never touched; this is an upgrade, not a seed.")
     print()
 
@@ -1416,6 +1678,8 @@ def main(argv: list[str]) -> int:
             verdict = "verified merge up to date"
         elif state == "conflict":
             verdict = "stage merge conflict"
+        elif state == "blocked":
+            verdict = "HOLD (merge staging unavailable)"
         elif state == "dependency-held":
             verdict = "HOLD (project owns archive helper)"
         elif state == "held":
@@ -1431,12 +1695,10 @@ def main(argv: list[str]) -> int:
         print(f"  {verdict:34} {f['dest']}")
         print(f"  {'':34} └─ " + (f"{superseded_by} already injects the ledger; no second hook is added"
                                        if state == "superseded" and not args.dry_run else f["role"]))
-        if state in ("customised", "conflict") and f.get("merge_note"):
+        if state in ("customised", "blocked") and f.get("merge_note"):
             print(f"  {f['dest']}: {f['merge_note']}.")
         if state == "conflict":
-            test = shlex.quote(f"{lay.tests}/test_lessons_loop.py")
-            print(f"  Resolve project/base/v1.5 markers in {f['merge_stage']} and retain the local changes.")
-            print(f"  Re-run the installer with --upgrade --resolve-merge. It verifies with python3 {test}.")
+            print_stage(lay, f)
     verdict, merged = settings_action(lay, superseded_by)
     print(f"  {verdict:34} {lay.hooks.rsplit('/', 1)[0]}/settings.json")
     print(f"  {'':34} └─ " + (f"SessionStart mentions the lessons ledger in {superseded_by}" if superseded_by and args.dry_run
@@ -1447,10 +1709,10 @@ def main(argv: list[str]) -> int:
     if args.dry_run and (superseded_by or also):
         print(f"  {superseded_by or also} mentions the lessons ledger. Upgrade will check whether it injects rules "
               "before choosing the archive format.")
-    elif also:
+    elif also and "could not be verified" not in also and not also.startswith(".claude/settings"):
         print(f"  !! {also} also injects the ledger at SessionStart, beside {lay.hook} — unregister one of them")
-    reader = load_archive_reader()
-    format_path = lay.root / reader.FORMAT_REL
+    elif also:
+        print(f"  !! {also}. Verify it before choosing the archive format.")
     staging = None
     archive_format = "legacy"
     try:
@@ -1496,70 +1758,107 @@ def main(argv: list[str]) -> int:
             print("Upgrade: --upgrade [--jev-provider openrouter|typesafe|off]")
         return 0
 
+    if conflicts or blocked:
+        try:
+            write_stages(lay, conflicts)
+        except OSError as exc:
+            print(f"Could not stage merge files: {exc}")
+            return 1
+        print("Review the staged files before the upgrade writes any live files.")
+        return int(bool(blocked))
+
     # --- write --------------------------------------------------------------
     journal = Journal()
+    checking = False
+    causes = []
     try:
         written = install(lay, files, upgrade=args.upgrade, journal=journal, states=states)
-        if record_format:
-            journal.write(format_path, '{"archive_format": "legacy"}\n', create_only=True)
-            written.append(reader.FORMAT_REL)
-        if staging:
-            baseline, data, _, create = staging
-            restrict = (stat.S_IMODE((lay.root / lay.archive).stat().st_mode) &
-                        stat.S_IMODE((lay.root / lay.queue).stat().st_mode) & 0o666)
-            if create:
-                journal.write(baseline, data.decode("utf-8"), mode=restrict, create_only=True)
-                written.append(str(baseline.relative_to(lay.root)))
-            else:
-                mode = stat.S_IMODE(baseline.stat().st_mode)
-                if restrict & mode != mode:
-                    journal.write(baseline, data.decode("utf-8"), mode=restrict & mode, backup=False)
-                    written.append(str(baseline.relative_to(lay.root)) + " (restricted permissions)")
         print("\nWROTE")
-        for w in written:
-            print(f"  {w}")
+        for path in written:
+            print(f"  {path}")
         if not written:
             print("  (nothing — every file was already current or preserved)")
         wrote_settings(lay, merged, verdict, provider, jev_merged if provider else None,
-                       jev_verdict if provider else "", journal)
-    except OSError as exc:
-        journal.rollback()
-        print(f"\n!! write failed ({exc}) — rolled back: every file is as it was before this run.")
-        return 1
-
-    try:
-        causes = []
+                       jev_verdict if provider else "", journal, expected)
+        checking = True
         if staging:
-            causes = verify_baseline(lay, staging, reader)
-            if not causes:
-                causes = verify_suite(lay, states)
-            if not causes:
-                config = reader._json(format_path.read_text(encoding="utf-8"))
-                config["archive_format"] = "native"
-                journal.write(format_path, json.dumps(config, indent=2) + "\n", backup=not record_format)
-                print(f"Wrote {reader.FORMAT_REL}. Active archive format: native.")
-        if not causes:
-            causes = verify(lay, states, superseded_by=superseded_by,
-                            ledger_created=all(states[f["dest"]] == "create" for f in files if f["kind"] == "data"),
-                            suite_verified=bool(staging))
-        if staging and not causes:
-            baseline, data, original, _ = staging
-            if (lay.root / lay.archive).read_bytes() != original or baseline.read_bytes() != data:
-                causes = ["the archive changed after migration preflight"]
-    except (OSError, ValueError, RecursionError) as exc:
-        causes = [f"verification failed: {exc}"]
+            checked = {path: existing_bytes(lay.root / path) for path in
+                       [f["dest"] for f in files if f["kind"] == "code"] + [".claude/settings.json", LOCAL_SETTINGS]}
+            causes = verify_cutover(lay, files, states, staging, reader)
+            for path, content in checked.items():
+                if existing_bytes(lay.root / path) != content:
+                    causes.append(f"{path} changed during native compatibility checks")
+        else:
+            causes = verify(lay, states, superseded_by=superseded_by, native=archive_format == "native",
+                            ledger_created=all(states[f["dest"]] == "create" for f in files if f["kind"] == "data"))
+            if not causes and archive_format == "native" and wants_jev:
+                causes = verify_detector(lay)
+    except (OSError, ValueError, RecursionError, subprocess.SubprocessError) as exc:
+        causes = [f"write or verification failed: {exc}"]
+
+    failed_compatibility = bool(causes) and checking
+    if not causes:
+        try:
+            next_mode = "native" if staging else archive_format
+            updated = {**config, "archive_format": next_mode,
+                       "components": install_manifest(lay, files, states, manifest)}
+            if staging:
+                baseline, data, original, create = staging
+                verify_queue_layout(reader.read_queue(lay.root / lay.queue), reader)
+                if (lay.root / lay.archive).read_bytes() != original:
+                    raise OSError("the Markdown archive changed after migration preflight")
+                if not create and baseline.read_bytes() != data:
+                    raise OSError("the native archive changed after migration preflight")
+                queue = (lay.root / lay.queue).stat()
+                source = (lay.root / lay.archive).stat()
+                ownership = baseline.stat() if not create else None
+                owner = ownership.st_uid if ownership else os.geteuid()
+                group = ownership.st_gid if ownership else os.getegid()
+                restrict = reader.shared_archive_mode(source.st_mode, owner, group, queue)
+                if create:
+                    restrict &= 0o600
+                journal.protect_archive(baseline, data, reader)
+                if create:
+                    journal.write(baseline, data.decode("utf-8"), mode=restrict, create_only=True)
+                else:
+                    with reader.queue_lock(baseline):
+                        if baseline.read_bytes() != data:
+                            raise OSError("the native archive changed before cutover")
+                        mode = stat.S_IMODE(baseline.stat().st_mode)
+                        journal.restrict_archive(baseline, restrict & mode)
+            if (record_format or config.get("archive_format") == archive_format) and updated != config:
+                journal.write(format_path, json.dumps(updated, indent=2, sort_keys=True) + "\n",
+                              backup=not record_format, create_only=record_format,
+                              expected=expected[reader.FORMAT_REL])
+        except (OSError, ValueError, RecursionError) as exc:
+            causes = [f"cutover failed: {exc}"]
     if causes:
         journal.rollback()
-        if args.upgrade:
-            print("\n!! the upgraded machinery failed its own checks — rolled back: every file is "
-                  "as it was before this run, and the previous loop is still in place.")
-        else:
-            print("\n!! the new machinery failed its own checks — rolled back: nothing this run "
-                  "created is left behind.")
+        print("\n!! the upgrade failed its checks and live changes were rolled back.")
         print("Cause:")
         for cause in causes:
             print(f"  - {cause}")
+        failed_merges = []
+        if failed_compatibility:
+            try:
+                for file in files:
+                    if states[file["dest"]] not in ("merged", "merged-current"):
+                        continue
+                    ours = file["planned_bytes"].decode("utf-8")
+                    stage_merge(lay, file, ours, file.get("merged_text", ours),
+                                "compatibility failed: " + causes[0])
+                    failed_merges.append(file)
+                if failed_merges:
+                    write_stages(lay, failed_merges)
+                    for file in failed_merges:
+                        print_stage(lay, file)
+            except (OSError, LayoutError) as exc:
+                print(f"Could not stage failed merges: {exc}")
         return 1
+    if staging:
+        print(f"Wrote {reader.FORMAT_REL}. Active archive format: native.")
+    if states[lay.checker] in ("create", "outdated", "current", "merged", "merged-current") and (staging or archive_format == "native"):
+        print(f"Report: python3 {shlex.quote(lay.checker)} report")
     local_paths = []
     if staging or archive_format == "native":
         local_paths.extend(reader.lock_path(path) for path in
@@ -1608,9 +1907,9 @@ under hooks.SessionStart. Add it by hand, then re-run --upgrade to confirm.""")
 
 
 def wrote_settings(lay: Layout, merged: dict, verdict: str, provider: str | None,
-                   jev_merged: dict | None, jev_verdict: str, journal: Journal) -> None:
+                   jev_merged: dict | None, jev_verdict: str, journal: Journal, expected) -> None:
     if merged and verdict != "already registered" and not verdict.startswith("UNPARSEABLE"):
-        write_settings(lay.root / ".claude" / "settings.json", merged, journal)
+        write_settings(lay.root / ".claude" / "settings.json", merged, journal, expected=expected[".claude/settings.json"])
         print(f"  .claude/settings.json ({verdict})")
     elif verdict.startswith("UNPARSEABLE"):
         print(f"  !! .claude/settings.json {verdict}")
@@ -1621,7 +1920,7 @@ def wrote_settings(lay: Layout, merged: dict, verdict: str, provider: str | None
     elif jev_verdict not in ("already registered", "not registered"):
         if provider != "off":
             ensure_local_exclude(lay.root, LOCAL_SETTINGS)
-        write_settings(lay.root / LOCAL_SETTINGS, jev_merged, journal, private=True)
+        write_settings(lay.root / LOCAL_SETTINGS, jev_merged, journal, private=True, expected=expected[LOCAL_SETTINGS])
         print(f"  {LOCAL_SETTINGS} ({jev_verdict})")
 
 

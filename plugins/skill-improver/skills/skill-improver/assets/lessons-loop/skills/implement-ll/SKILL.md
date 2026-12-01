@@ -52,10 +52,13 @@ In native mode take a snapshot before routing.
 ```sh
 umask 077
 drain_dir="$(mktemp -d)" || exit 1
+drain_dir="$(cd "$drain_dir" && pwd -P)" || exit 1
 python3 "scripts/lessons_graph.py" pending > "$drain_dir/pending.json" || exit 1
+printf '%s\n' "$drain_dir"
 ```
 
-Keep this private directory, including the snapshot and candidate, through integration.
+Use the printed absolute directory for each subsequent read, write, and publish
+command. Keep the snapshot and candidate in that private directory through integration.
 Read every entry in the snapshot. Entries from the old queue receive IDs on the first
 snapshot and retain unknown observation and capture times. In legacy mode read the
 whole `## Open` section of `docs/lessons.md`.
@@ -163,6 +166,7 @@ Before publishing a `reverses` edge, inspect its target. If the target already r
 take the chain to the project's decision process before publishing.
 
 ```sh
+drain_dir='/absolute/directory/printed/in/step/2'
 python3 "scripts/lessons_graph.py" publish --drain "$drain_dir/drain.json"
 ```
 

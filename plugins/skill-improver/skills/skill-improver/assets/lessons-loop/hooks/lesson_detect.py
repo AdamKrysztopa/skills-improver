@@ -104,7 +104,7 @@ def _tool_key(tool: str, tool_input: dict, cwd: object) -> tuple[str, str]:
     return redact(f"{tool}:{target}", 200), target
 
 
-_GRAPH_INVOCATION = re.compile(r"""(?:^|[\s/'"])lessons_graph\.py['"]?(?=\s|$)([^;&|\n]*)""")
+_GRAPH_INVOCATION = re.compile(r"""(?:^|[\s/'"])(?:lessons_graph\.py|-[IBESsu]*m\s+['"]?lessons_graph)['"]?(?=\s|$)([^;&|\n]*)""")
 _CAPTURE_ARGUMENT = re.compile(r"""(?:^|\s)['"]?(?:capture|--entry)['"]?(?=\s|=|$)""")
 _CAPTURE_RECEIPT = re.compile(r"LESSONS_CAPTURE_V1 (q-[0-9a-f]{32}) (.{2,962})")
 
@@ -140,6 +140,11 @@ def capture_receipt(payload):
     return None
 
 
+def is_capture_event(event, payload):
+    return is_capture_command(payload) or (event == "PostToolUse" and payload.get("tool_name") == "Bash"
+                                           and capture_receipt(payload) is not None)
+
+
 def normalize(event: str, payload: dict) -> dict | None:
     """Reduce a hook payload to the compact event Jev sees, or None to skip it.
 
@@ -157,7 +162,7 @@ def normalize(event: str, payload: dict) -> dict | None:
             return None
         return {"k": "prompt", "text": redact(prompt.strip(), 300)}
 
-    if is_capture_command(payload):
+    if is_capture_event(event, payload):
         return None
     tool = payload.get("tool_name")
     tool_input = payload.get("tool_input")
@@ -596,7 +601,7 @@ def run(event: str, payload: dict, provider: str, *, env: dict, project_dir: Pat
         the caps cannot be enforced, so the detector stays inactive rather than call unbounded.
     """
     session = re.sub(r"[^\w.-]", "_", str(payload.get("session_id") or "nosession"))[:64]
-    if is_capture_command(payload):
+    if is_capture_event(event, payload):
         if event == "PostToolUse" and env.get(EVAL_ENV):
             receipt = capture_receipt(payload)
             if receipt:

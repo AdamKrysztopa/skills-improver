@@ -73,12 +73,7 @@ def drain_time(drain):
 
 
 def _capture_start(drains, index):
-    if not index:
-        return None
-    prior = drain_time(drains[index - 1])
-    dated = [_utc(incident["captured_at"], "capture time") for incident in drains[index]["incidents"]
-             if incident["captured_at"] is not None]
-    return min([prior, *dated])
+    return drain_time(drains[index - 1]) if index else None
 
 
 def _activity_window(drains, since):

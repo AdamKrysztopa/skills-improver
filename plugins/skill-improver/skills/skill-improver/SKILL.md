@@ -227,7 +227,7 @@ python3 <skill-dir>/scripts/seed_lessons.py --upgrade --jev-provider openrouter|
 
 Ask which one, unless the user already said:
 
-- **`--seed`** — install with the files empty and a short worked example in each.
+- **`--seed`** — install an empty queue and an empty native archive. The Markdown guide contains example rows.
 - **`--seed-from-session`** — install, then populate the queue from mistakes
   visible in *this* session's transcript. **Recommend this one.** The loop
   arrives already carrying evidence, which is what makes the first drain worth

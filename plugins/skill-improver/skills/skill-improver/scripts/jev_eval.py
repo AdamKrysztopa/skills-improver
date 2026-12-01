@@ -49,14 +49,15 @@ def native_queue_ids(queue):
         if ledger_file is not None:
             ledger, text, problem = archive.native_snapshot(ledger_file, queue)
             if problem:
-                return set()
+                return None
             consumed = archive.consumed_queue_ids(ledger)
         else:
             text, consumed = archive.read_queue(queue), set()
         _, entries = archive.parse_native_queue(text)
-        return {entry.incident["queue_id"] for entry in entries if "queue_id" in entry.incident} - consumed
+        pending = {entry.incident["queue_id"] for entry in entries if "queue_id" in entry.incident}
+        return pending - consumed, consumed
     except (OSError, ValueError, RecursionError):
-        return set()
+        return None
 
 
 def summarise(records: list[dict], queue: Path | None = None) -> dict:
@@ -99,10 +100,14 @@ def summarise(records: list[dict], queue: Path | None = None) -> dict:
     out["ignored"] = out["nudges"] - out["followed"]
     if queue is not None:
         still = queued_titles(queue)
-        ids = native_queue_ids(queue) if any(queue_id for queue_id, _ in followed) else set()
-        out["followed_entries_waiting"] = sum(queue_id in ids if queue_id else title in still
-                                             for queue_id, title in followed)
-        out["followed_entries_drained"] = len(followed) - out["followed_entries_waiting"]
+        followed_ids = {queue_id for queue_id, _ in followed if queue_id}
+        evidence = native_queue_ids(queue) if followed_ids else (set(), set())
+        if evidence is not None and followed_ids <= evidence[0] | evidence[1]:
+            out["followed_entries_waiting"] = sum(queue_id in evidence[0] if queue_id else title in still
+                                                 for queue_id, title in followed)
+            out["followed_entries_drained"] = len(followed) - out["followed_entries_waiting"]
+        else:
+            out["followed_entries_waiting"] = out["followed_entries_drained"] = None
     return out
 
 
@@ -116,7 +121,9 @@ def render(summary: dict) -> str:
         f"  ignored              : {summary['ignored']}",
         f"Queue writes with no nudge before them (Claude's own captures): {summary['organic']}",
     ]
-    if "followed_entries_waiting" in summary:
+    if "followed_entries_waiting" in summary and summary["followed_entries_waiting"] is None:
+        lines.append("Waiting and drained counts unavailable. The native archive or queue could not confirm the capture IDs.")
+    elif "followed_entries_waiting" in summary:
         lines.append(f"Entries written after a nudge: {summary['followed_entries_waiting']} still in the queue, "
                      f"{summary['followed_entries_drained']} no longer there (drained — accepted or declined; "
                      "native decisions link queue IDs to dispositions. Older records use titles and imported "

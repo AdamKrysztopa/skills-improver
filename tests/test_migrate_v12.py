@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -96,6 +97,20 @@ class MigrationBase(unittest.TestCase):
                                *(args or ("--seed",))],
                               env=self.env(), capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def record_installed_base(self, *files, version="1.4.2"):
+        path = self.root / ".claude/lessons-loop.json"
+        config = json.loads(path.read_bytes()) if path.exists() else {"archive_format": "legacy"}
+        installed = config.setdefault("components", {})
+        for item in files:
+            dest = Path(item)
+            if dest.is_absolute():
+                dest = dest.relative_to(self.root)
+            installed[dest.as_posix()] = {
+                "sha256": hashlib.sha256((self.root / dest).read_bytes()).hexdigest(),
+                "version": version,
+            }
+        path.write_text(json.dumps(config), encoding="utf-8")
 
     def seed_fresh(self, root: Path, *args):
         with mock.patch.dict(os.environ, self.env()), contextlib.redirect_stdout(io.StringIO()):
@@ -329,6 +344,7 @@ class UpgradeFromV12(MigrationBase):
     def test_amended_files_merge_once_when_their_base_is_identified(self):
         implement = self.root / ".claude/skills/implement-ll/SKILL.md"
         hook = self.root / ".claude/hooks/session_start_lessons.py"
+        self.record_installed_base(implement, hook, version="1.2.0")
         implement.write_text(implement.read_text() + "\n- Learned rule: always rerun the nightly job twice.\n")
         hook.write_text(hook.read_text() + "\n# MY LOCAL TWEAK\n")
         edited = {path: path.read_bytes() for path in (implement, hook)}
@@ -361,6 +377,7 @@ class UpgradeFromV12(MigrationBase):
 
     def test_an_amended_checker_merges_the_shipped_commands_and_local_edit(self):
         checker = self.root / "scripts/lessons_graph.py"
+        self.record_installed_base(checker, version="1.2.0")
         checker.write_text(checker.read_text() + "\n# MY LOCAL TWEAK\n")
         edited = checker.read_bytes()
         rc, out = self.run_installer("--upgrade")

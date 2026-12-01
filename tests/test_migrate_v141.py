@@ -66,6 +66,7 @@ class UpgradeFromV141(MigrationBase):
     def test_an_edited_v141_hook_is_merged_and_verified(self):
         self.make_old_project("--seed")
         hook, loop_test = self.root / HOOK, self.root / LOOP_TEST
+        self.record_installed_base(hook, version="1.4.1")
         hook.write_text(hook.read_text() + "\n# MY LOCAL RULE\n")
         edited = hook.read_bytes()
         rc, out = self.run_installer("--upgrade")

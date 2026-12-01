@@ -185,10 +185,10 @@ project learn from it".
 
 Update the plugin, then run `/skill-improver:seed-lessons --upgrade` in each project.
 The installer preserves existing queue and archive files and migrates supported tables into JSONL.
-It merges project edits to the installed workflow when it can identify the shipped base.
-Resolve any conflicts in the staged files the installer names, then rerun the installer with
-`--upgrade --resolve-merge` so it can verify the result.
-Run `python3 scripts/lessons_graph.py report` to see the report.
+The installer merges edits when the shipped base is known and stages files it needs you to review.
+Save each reviewed file as `resolved` in the named staging directory, then run
+`--upgrade --resolve-merge`. The current workflow stays active during review.
+After native cutover, use the installer's printed `report` command.
 
 ## Standalone (no plugin)
 

@@ -5,17 +5,20 @@ on:
   pull_request:
 jobs:
   test:
+    name: test (${{ matrix.os }}, ${{ matrix.python }})
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
         python: ["3.9", "3.13"]
         include:
+          # ubuntu-latest (26.04) has no Python 3.9 build; keep the required check name, run it on 24.04.
+          - {os: ubuntu-latest, python: "3.9", runner: ubuntu-24.04}
           - {os: ubuntu-latest, python: "3.10"}
           - {os: ubuntu-latest, python: "3.11"}
           - {os: ubuntu-latest, python: "3.12"}
           - {os: ubuntu-latest, python: "3.14"}
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.runner || matrix.os }}
     steps:
       - uses: actions/checkout@v4
         with:

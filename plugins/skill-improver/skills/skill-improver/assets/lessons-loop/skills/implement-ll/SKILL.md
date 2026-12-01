@@ -24,7 +24,7 @@ could this have been caught, and what was running at that moment?"**
 ## Step 1 — Graph check first, before reading the queue
 
 ```sh
-python3 scripts/lessons_graph.py     # exits 1 on a finding
+python3 "scripts/lessons_graph.py"     # exits 1 on a finding
 ```
 
 Run this *before* routing anything, not after — its two findings change what you should **do**,
@@ -36,11 +36,11 @@ project uses for deliberate decisions and settle it — usually by naming the co
 both sides are correct. A third rule continues the loop. Reversed entries are never deleted: the
 chain is the argument.
 
-**RECURRENCE at 2+** means MOVE IT. The rule was right; it was applied and did not bite, so it is
-in the wrong artefact. Record a `moves` edge and say in the report which home failed. Restating it
-in the same artefact guarantees a third occurrence.
+**RECURRENCE at 2+** means review the live rule. If this snapshot contains a supporting
+incident, link the failure move to that incident. Otherwise report the prior finding and leave
+the repair open. Historical incident IDs belong to the drains that already consumed them.
 
-Run `python3 scripts/lessons_graph.py render` in native mode and read **the
+Run `python3 "scripts/lessons_graph.py" render` in native mode and read **the
 archive's existing entries for this drain's subject matter**. Use
 `--list` with the checker or read the original Markdown in legacy mode. Half of what a queue
 proposes has been proposed before, and the archive is the only place that says so.
@@ -50,9 +50,12 @@ proposes has been proposed before, and the archive is the only place that says s
 In native mode take a snapshot before routing.
 
 ```sh
-python3 scripts/lessons_graph.py pending > pending.json
+umask 077
+drain_dir="$(mktemp -d)" || exit 1
+python3 "scripts/lessons_graph.py" pending > "$drain_dir/pending.json" || exit 1
 ```
 
+Keep this private directory, including the snapshot and candidate, through integration.
 Read every entry in the snapshot. Entries from the old queue receive IDs on the first
 snapshot and retain unknown observation and capture times. In legacy mode read the
 whole `## Open` section of `docs/lessons.md`.
@@ -105,7 +108,14 @@ reads as settled. Search the target for the belief you are overturning and fix i
 
 ## Step 4 — Apply, then verify each change binds
 
-Real edits, not descriptions of edits. Then:
+For a participating check, choose its stable rule key before implementation. Add the
+installed scripts directory to its Python import path and call
+`lessons_catch.record(rule_key, outcome, source)` once per eligible result. Use
+`blocked`, `warned`, or `clear` and the check's source kind. Keep the safeguard's result
+independent of logging. On an opted-in host, run the deliberate failure with
+`LESSONS_LOOP_VERIFY=1` and confirm that the recorded event has verification mode.
+
+Apply and verify each change.
 
 - **A new assertion or check: make it fail on purpose, once.** An assertion that has never fired is
   indistinguishable from one that checks nothing. Fire it, read the message, then restore.
@@ -122,7 +132,7 @@ checks record these outcomes as verification.
 
 ### Native mode
 
-Build `drain.json` with `schema_version: 1`, the snapshot's `preconditions`, the
+Build `"$drain_dir/drain.json"` with `schema_version: 1`, the snapshot's `preconditions`, the
 selected `incidents`, and the ordered `decisions`. Set `model` to an object with
 `name` and `source` when known, or `null`.
 
@@ -149,12 +159,17 @@ selected `incidents`, and the ordered `decisions`. Set `model` to an object with
   that remain pending. A capture after the snapshot remains available for the
   next drain.
 
+Before publishing a `reverses` edge, inspect its target. If the target already reverses a rule,
+take the chain to the project's decision process before publishing.
+
 ```sh
-python3 scripts/lessons_graph.py publish --drain drain.json
+python3 "scripts/lessons_graph.py" publish --drain "$drain_dir/drain.json"
 ```
 
 Publish assigns display IDs and publication metadata, appends the drain, and
 removes its consumed entries. If interrupted, retry with the same candidate.
+If the retry reports an edited residual entry, review it and capture any follow-up
+under a fresh ID before removing the residual stanza.
 If the archive prefix or a selected entry changed, refresh with `pending`,
 revalidate the decisions against the updated state, and replay with the same
 stable keys. Keep the candidate and original queue stanzas until integration.
@@ -189,10 +204,11 @@ Then: `docs/lessons.md` ends **empty**. Declined entries are archived with their
 behind. **Nothing is carried across two drains** — an entry that survives one is an entry nobody
 intends to implement.
 
-One commit, naming the lesson ids and what each became. Re-run `python3 scripts/lessons_graph.py`
-to confirm the archive still parses and no new oscillation was introduced.
+## Step 6 — Check and report
 
-## Step 6 — Report, and answer the loop's fitness check
+After publication in either mode, run `python3 "scripts/lessons_graph.py" check`.
+Include any findings in the drain report. Name the lesson IDs and their outcomes
+in the drain commit.
 
 One table of what landed where. Then say plainly what was escalated and which home failed it, what
 was declined and why, and any oscillation surfaced as a decision to settle rather than a rule that
@@ -204,8 +220,8 @@ For legacy drains, put the answer to this question in the drain section.
 > **Which of this cycle's defects would a rule already in the archive have caught?**
 
 - *"One, and it was in the queue"* → drain more often.
-- *"One, and it was applied"* → the rule is in the wrong artefact. **Re-route it in this same
-  drain** with a `moves` edge, rather than logging a new entry about it.
+- *"One, and it was applied"* → record the supporting recurrence and move the rule when the
+  evidence supports a change of home.
 - *"None"* → say so. That is the healthy answer and it is worth being able to see over time.
 
 ## When not to use this

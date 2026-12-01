@@ -16,9 +16,11 @@ suite was written against, so its checks are skipped and the skip is printed.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -229,7 +231,25 @@ def native_incident(queue_id, *targets):
 
 
 def write_jsonl(path, *records):
-    path.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+    path.write_text("".join(json.dumps(record) + "\n" for record in signed_records(records)), encoding="utf-8")
+
+
+def signed_records(records):
+    ids = {}
+    for record in records:
+        if record.get("provenance") == "native":
+            fields = ("schema_version", "model", "incidents", "related_queue_ids")
+            candidate = {key: record[key] for key in fields if key in record}
+            candidate["decisions"] = [{k: v for k, v in d.items() if k != "id"} for d in record["decisions"]]
+            canonical = json.dumps(candidate, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n"
+            identifier = hashlib.sha256(canonical.encode()).hexdigest()
+            ids[record["drain_id"]] = identifier
+            yield {**record, "drain_id": identifier}
+        elif record["type"] == "correction":
+            target = record["target_drain_id"]
+            yield {**record, "target_drain_id": ids.get(target, target)}
+        else:
+            yield record
 
 
 def native_checker_checks():
@@ -347,7 +367,7 @@ def native_observation_checks():
             check("SessionStart announces an opt-in with a live count and report pointer",
                   opt_in.returncode == 0 and proc.returncode == 0
                   and sum("Catch logging enabled" in line for line in ctx.splitlines()) == 1
-                  and "1 live rules" in ctx and "lessons_graph.py report" in ctx, opt_in.stderr + ctx)
+                  and "1 live rules" in ctx and f"{shlex.quote(CHECKER_REL)} report" in ctx, opt_in.stderr + ctx)
             recorder = f"from lessons_catch import record; assert record({rule_key!r}, %r, 'test', 'work')"
             verify = cli("-c", recorder % "blocked")
             graph = str(bin_dir / "lessons_graph.py")

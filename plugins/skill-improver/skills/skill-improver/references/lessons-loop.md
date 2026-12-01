@@ -110,6 +110,15 @@ The installer ends by *running* the checker against a deliberately broken fixtur
 hook and printing what it injects, and running the loop's test suite. Read that output — a hook is
 code, and a green test suite is not a working binary. Pass it along to the user.
 
+## Resolving an upgrade merge conflict
+
+The installer uses an exact shipped version found in the project's file history
+or installed suite as the merge base. A clean merge keeps local changes and the
+incoming workflow. A conflict stays staged under `.claude/lessons-merge/` while
+the active file stays in place. Resolve the markers in the printed file, then
+re-run the installer with `--upgrade --resolve-merge`. It runs the installed
+suite against the results before enabling native mode.
+
 ## `--seed-from-session` — the high-value form
 
 The loop arrives already carrying evidence, which is what makes the first drain worth running
@@ -184,8 +193,9 @@ python3 <skill-dir>/scripts/jev_eval.py "$SKILL_IMPROVER_JEV_EVAL" --queue docs/
 reports calls, positives, nudges, nudges **followed** (an entry written to the queue after the
 nudge, same session) vs **ignored**, entries Claude wrote on its own, and whether the followed
 entries are still queued or drained. A skill invocation that ends in "routine, no entry" counts as
-ignored, which is the right reading. The accepted/declined split at drain is not recoverable from
-the archive, which does not link a row to its entry; the drain report carries it.
+ignored. Native receipts match pending entries by queue ID and native decisions record those
+IDs and their dispositions. Older evaluation records match titles. Imported Markdown decisions
+lack the queue-to-decision link.
 
 `tests/dogfood_nudge.py` measures the same thing with real `claude -p` sessions and a fixed nudge,
 without Jev. Measured at v1.3.1 (sonnet, 3-9 runs per cell; indicative, not statistical): with the
@@ -317,8 +327,9 @@ built.
   bundled one has no dependencies and reads one file, so there is rarely a reason to rewrite it.
 - **No hook mechanism** — inject via whatever file is loaded unconditionally at session start, and
   say plainly in the report that this is a weaker substitute that will decay.
-- **Monorepos** — one queue per team boundary, one shared archive. Recurrence across teams, once
-  declared as a `recurs` edge, is the most valuable signal the graph produces.
+- **Monorepos** — teams can share an archive across queues. Use `publish` and
+  `correct --record` for all archive changes so they share the archive lock.
+  A stale candidate must be refreshed against the current prefix.
 - **An existing retro process** — wire into it rather than replacing it. The queue is the artefact
   that matters; the ceremony around it can be whatever already exists.
 

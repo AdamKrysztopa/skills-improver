@@ -119,6 +119,17 @@ class PublishTests(unittest.TestCase):
             process.kill()
         process.wait(timeout=10)
 
+    def _correction(self, rule_key, **fields):
+        first = json.loads(self.archive.read_text().splitlines()[0])
+        return {"type": "correction", "schema_version": 1, "correction_id": "c" * 64,
+                "target_drain_id": first["drain_id"], "corrected_at": first["drained_at"],
+                "reason": "clarify", "changes": [{"type": "decision", "target": rule_key, "set": fields}]}
+
+    def _correct(self, record, code=0):
+        file = self.root / "correction.json"
+        file.write_text(json.dumps(record), encoding="utf-8")
+        return self.command("correct", "--record", str(file), code=code)
+
     def _paused_publication(self, candidate):
         self.batch.write_text(json.dumps(candidate), encoding="utf-8")
         wrapper = """
@@ -155,9 +166,9 @@ sys.exit(lessons_graph.main(["publish", "--drain", sys.argv[2]]))
         self.capture("Captured during recovery")
         self.queue.write_bytes(self.queue.read_bytes().replace(b"Selected title", b"Selected title with a typo fixed"))
         self.assertEqual([i["title"] for i in self.pending()["incidents"]], ["Captured during recovery"])
-        self.assertIn("already published", self.publish(candidate))
+        self.assertIn("changed afterward", self.publish(candidate, code=2))
         self.assertEqual(self.archive.read_bytes(), committed)
-        self.assertNotIn(b"Selected title", self.queue.read_bytes())
+        self.assertIn(b"Selected title with a typo fixed", self.queue.read_bytes())
         self.assertIn(b"Captured during recovery", self.queue.read_bytes())
 
     def test_capture_waits_for_publication_cleanup(self):
@@ -236,13 +247,102 @@ sys.exit(lessons_graph.main(["capture", "--entry", sys.argv[2]]))
         self.assertIn("1 retain prose", summary[2])
         self.assertIn("1 of 1 decisions recorded a recurrence", summary[3])
         self.assertIn("1 live rules · run python3 lessons_graph.py report", summary[4])
+        last = json.loads(self.archive.read_bytes().splitlines()[-1])
+        correction = {"type": "correction", "schema_version": 1, "correction_id": "d" * 64,
+                      "target_drain_id": last["drain_id"], "corrected_at": last["drained_at"],
+                      "reason": "correct placements", "changes": [
+                          {"type": "decision", "target": "repair-rule",
+                           "set": {"homes": [{"kind": "instruction", "path": "CLAUDE.md"}]}}]}
+        self._correct(correction)
+        retry = self.publish(candidate)
+        self.assertIn("already published", retry)
+        self.assertIn("0 rules moved", retry)
+
 
     def test_changed_prefix_at_the_same_sequence_is_rejected(self):
         self.capture("First")
         self.publish(self.candidate())
         self.capture("Second")
         candidate = self.candidate("second")
-        self.archive.write_bytes(self.archive.read_bytes().replace(b"Include the mtime.", b"Include the inode."))
+        original = json.loads(self.archive.read_bytes())
+        correction = {"type": "correction", "schema_version": 1, "correction_id": "c" * 64,
+                      "target_drain_id": original["drain_id"], "corrected_at": original["drained_at"],
+                      "reason": "clarify", "changes": [{"type": "decision", "target": "cache-rule",
+                                                       "set": {"rule": "Include the inode."}}]}
+        file = self.root / "correction.json"
+        file.write_text(json.dumps(correction), encoding="utf-8")
+        self.command("correct", "--record", str(file))
         before = self.archive.read_bytes(), self.queue.read_bytes()
         self.assertIn("prefix changed", self.publish(candidate, code=2))
         self.assertEqual((self.archive.read_bytes(), self.queue.read_bytes()), before)
+
+
+    def test_archive_lock_covers_publishers_from_two_queues_and_corrections(self):
+        import fcntl
+
+        self.capture("First queue")
+        candidate = self.candidate()
+        alternate = self.root / "team-two.md"
+        alternate.write_text("## Open\n", encoding="utf-8")
+        self.env["LESSONS_QUEUE"] = str(alternate)
+        self.capture("Second queue")
+        second = self.candidate("other")
+        self.env["LESSONS_QUEUE"] = str(self.queue)
+        process = self._paused_publication(candidate)
+        lock = self.archive.with_name(f".{self.archive.name}.lock")
+        with lock.open("rb") as handle:
+            with self.assertRaises(BlockingIOError):
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        (self.root / "finish-cleanup").touch()
+        self.assertEqual(process.wait(timeout=10), 0)
+        self.env["LESSONS_QUEUE"] = str(alternate)
+        self.assertIn("sequence collision", self.publish(second, code=2))
+        self._correct(self._correction("cache-rule", rule="Correction survives."))
+        second["preconditions"] = self.pending()["preconditions"]
+        self.publish(second)
+        self.assertEqual(len(self.archive.read_bytes().splitlines()), 3)
+        self.assertIn("Correction survives.", self.command("render"))
+        self.assertEqual(self.pending()["incidents"], [])
+
+    def test_replay_rejects_an_id_retained_after_a_rule_edit(self):
+        self.capture()
+        before = self.queue.read_bytes()
+        candidate = self.candidate()
+        self.publish(candidate)
+        self.queue.write_bytes(before)
+        self.archive.write_bytes(self.archive.read_bytes().replace(b"Include the mtime.", b"Include the inode."))
+        self.assertIn("drain ID does not match", self.command("check", "--structure-only", code=2))
+        self.assertIn("drain ID does not match", self.publish(candidate, code=2))
+        self.assertEqual(self.queue.read_bytes(), before)
+
+    def test_publish_narrows_mode_before_copying_a_private_incident(self):
+        self.queue.chmod(0o600)
+        self.archive.chmod(0o644)
+        self.capture()
+        self.publish(self.candidate())
+        self.assertEqual(self.archive.stat().st_mode & 0o777, 0o600)
+
+    def test_correction_cannot_precede_its_target_and_replay_uses_the_projection(self):
+        self.capture()
+        candidate = self.candidate()
+        self.publish(candidate)
+        original = self.archive.read_bytes()
+        correction = self._correction("cache-rule", rule="Clarified rule.")
+        self.assertIn("correction timestamp", self._correct({**correction, "corrected_at": "1999-01-01T00:00:00Z"}, code=2))
+        self.assertEqual(self.archive.read_bytes(), original)
+        self._correct(correction)
+        self.assertIn("Clarified rule.", self.command("render"))
+        self.assertIn("already published", self.publish(candidate))
+
+    def test_publish_holds_a_proposed_oscillation(self):
+        for title, key, target in (("First", "first", None), ("Second", "second", "first"), ("Third", "third", "second")):
+            self.capture(title)
+            candidate = self.candidate(key)
+            if target:
+                candidate["decisions"][0]["edges"] = [{"kind": "reverses", "target": target}]
+            if key == "third":
+                before = self.archive.read_bytes(), self.queue.read_bytes()
+                self.assertIn("would introduce an oscillation", self.publish(candidate, code=2))
+                self.assertEqual((self.archive.read_bytes(), self.queue.read_bytes()), before)
+            else:
+                self.publish(candidate)

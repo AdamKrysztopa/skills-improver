@@ -44,10 +44,13 @@ def _location(root):
     if not state.is_absolute():
         state = Path.home() / ".local" / "state"
     state = state.resolve()
-    if state.is_relative_to(root):
-        raise ValueError("catch state must be outside the checkout")
     key = hashlib.sha256(os.fsencode(root)).hexdigest()[:16]
-    return state, state / "lessons-loop" / key
+    directory = state / "lessons-loop" / key
+    if (state.is_relative_to(root) or directory.resolve().is_relative_to(root)
+            or (directory / "catches").resolve().is_relative_to(root)
+            or (directory / "config.json").resolve().is_relative_to(root)):
+        raise ValueError("catch state must be outside the checkout")
+    return state, directory
 
 
 def config_path(root=None):
@@ -85,13 +88,25 @@ def _open_private(path, flags):
         raise
 
 
-def enabled(root=None):
+def _configured(root=None):
     try:
         path = _directories(root) / "config.json"
         with os.fdopen(_open_private(path, os.O_RDONLY), encoding="utf-8") as handle:
-            config = _json(handle.read(4096))
-        return isinstance(config, dict) and config.get("catches") is True
-    except (OSError, ValueError, RecursionError):
+            raw = handle.read(4097)
+        if len(raw) > 4096:
+            raise ValueError("catch config is too large")
+        config = _json(raw)
+        if not isinstance(config, dict) or type(config.get("catches")) is not bool:
+            raise ValueError("catch config requires a boolean catches field")
+        return config["catches"]
+    except FileNotFoundError:
+        return False
+
+
+def enabled(root=None):
+    try:
+        return _configured(root)
+    except Exception:
         return False
 
 
@@ -150,7 +165,7 @@ def record(rule_key, outcome, source, mode="work", *, root=None):
             except OSError:
                 pass
         return written == len(line)
-    except (OSError, ValueError, RecursionError):
+    except Exception:
         return False
 
 
@@ -178,7 +193,7 @@ def read_events(root=None):
         paths = sorted(_directories(root, catches=True).iterdir())
     except FileNotFoundError:
         return [], 0
-    except (OSError, ValueError):
+    except Exception:
         return [], 1
     seen = {}
     invalid = 0
@@ -221,14 +236,14 @@ def main(argv):
             if os.path.lexists(path):
                 os.close(_open_private(path, os.O_RDONLY))
             replace_bytes(path, (json.dumps({"catches": args.enable}) + "\n").encode("utf-8"))
-        print(f"Catch logging {'enabled' if enabled() else 'disabled'} for this checkout")
+        print(f"Catch logging {'enabled' if _configured() else 'disabled'} for this checkout")
         print(f"Personal config at {path}")
         if not args.enable and not args.disable:
             _, invalid = read_events()
             if invalid:
                 print(f"{invalid} catch segment(s) could not be read completely")
         return 0
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RuntimeError, AttributeError) as exc:
         print(f"lessons_catch: {exc}", file=sys.stderr)
         return 2
 

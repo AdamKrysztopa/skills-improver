@@ -118,3 +118,16 @@ class CatchTests(unittest.TestCase):
         self.assertTrue(self.catch.record("check-1", "clear", "ci", "work"))
         self.assertFalse(expired.exists())
         self.assertEqual(notes.read_text(), "keep this")
+
+
+    def test_status_distinguishes_invalid_config_from_opt_out(self):
+        self.enable()
+        config = self.checkout_state / "config.json"
+        script = str(SCRIPTS / "lessons_catch.py")
+        for broken, mode in (("{broken", 0o600), ('{"catches":true}', 0o644)):
+            with self.subTest(mode=mode):
+                config.write_text(broken)
+                config.chmod(mode)
+                proc = subprocess.run([sys.executable, script], env=os.environ.copy(), capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                self.assertIn("lessons_catch:", proc.stderr)

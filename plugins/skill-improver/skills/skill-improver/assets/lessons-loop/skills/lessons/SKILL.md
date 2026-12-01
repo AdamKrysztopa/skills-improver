@@ -31,7 +31,7 @@ file with a short `title`, a Markdown `body` containing the three bullets below,
 and a UTC `observed_at` if you know it. Use `null` or omit it when unknown.
 
 ```sh
-python3 scripts/lessons_graph.py capture --entry FILE.json
+python3 "scripts/lessons_graph.py" capture --entry FILE.json
 ```
 
 A successful run prints a receipt. The command assigns the queue ID and capture time.

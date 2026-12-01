@@ -323,9 +323,10 @@ def _row(*values):
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("check", "render", "capture", "pending", "publish", "report", "export"), default="check", nargs="?")
+    parser.add_argument("command", choices=("check", "render", "capture", "pending", "publish", "report", "export", "correct"), default="check", nargs="?")
     parser.add_argument("--entry", help="capture JSON file, or - for stdin")
     parser.add_argument("--drain", help="drain candidate JSON file")
+    parser.add_argument("--record", type=Path, help="append a typed correction in native mode")
     parser.add_argument("--rule", help="render one native decision by display ID or stable key prefix")
     parser.add_argument("--list", action="store_true", help="list parsed decisions")
     parser.add_argument("--structure-only", action="store_true", help="check the archive without failing on findings")
@@ -351,20 +352,32 @@ def main(argv: list[str]) -> int:
         parser.error("export requires --output FILE")
     if args.include_catches and args.command != "export":
         parser.error("--include-catches requires export")
+    if (args.record is not None) != (args.command == "correct"):
+        parser.error("correct requires --record FILE")
     try:
         root = project_root()
         path, mode = archive.select_archive(root, root / ARCHIVE_REL)
+        if args.command == "correct":
+            if mode != "native":
+                raise archive.ArchiveError("correct requires a native archive")
+            archive.append_correction(path, archive._json(args.record.read_text(encoding="utf-8")))
+            return 0
         if args.command in ("report", "export"):
-            ledger = (archive.read_native(path) if mode == "native"
-                      else archive.migrate_table(path.read_bytes()))
             if args.command == "report":
                 from lessons_report import report
 
-                _, queue = archive.parse_native_queue(archive.read_queue(queue_path()))
+                if mode == "native":
+                    ledger, text, problem = archive.native_snapshot(path, queue_path())
+                    if problem:
+                        raise problem
+                else:
+                    ledger, text = archive.migrate_table(path.read_bytes()), archive.read_queue(queue_path())
+                _, queue = archive.parse_native_queue(text)
                 print(report(ledger, queue, root, since=args.since, format=args.format or "text"))
             else:
                 from lessons_export import export
 
+                ledger = (archive.read_native(path) if mode == "native" else archive.migrate_table(path.read_bytes()))
                 export(ledger, root, args.output, include_catches=args.include_catches)
             return 0
         if args.command in ("capture", "pending", "publish"):
@@ -403,7 +416,13 @@ def main(argv: list[str]) -> int:
             render(ledger.entries(), ledger, rule)
             return 0
         if args.list:
-            return legacy_check(path, ledger.entries(), list_entries=True)
+            decisions = {d["id"]: d for drain in ledger.drains for d in drain["decisions"]}
+            for entry in ledger.entries():
+                kinds = {home["kind"] or "unknown" for home in decisions[entry.id]["homes"]}
+                status = "declined" if entry.declined else ",".join(sorted(kinds)) or "unknown"
+                print(f"{entry.id}\t{entry.drain}\t{status}\t{entry.home or '—'}\t{entry.rule}")
+            print(f"({len(decisions)} entries from {path})")
+            return 0
         if args.base is not None:
             check_base(path, ledger.data, args.base)
         else:

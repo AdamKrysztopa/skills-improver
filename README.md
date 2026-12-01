@@ -80,7 +80,7 @@ Here is a synthetic report from a project with an imported drain and one native 
 ```text
 Lessons Loop report
 
-Latest five drains · 2 selected · activity starts 2026-03-01T00:00:00+00:00
+Latest five drains · 2 selected
 
 Captured and drained
   2 recorded captures in the activity window
@@ -93,6 +93,7 @@ Homes and moves
   1 live rule by home · instruction 1, test 1
   Migrated 2026-03-01 · 0 moves from prose to a hook, test, or CI check
   Native drain 2 · 2026-03-03 · 1 move from prose to a hook, test, or CI check (1 retained prose)
+  L1.1 → L2.1 · test · retains prose
 
 Recurrence
   Migrated 2026-03-01 · 0 of 1 decisions recorded a recurrence
@@ -179,6 +180,15 @@ Restart Claude Code, then:
 Or just ask in plain language: "check my skills for updates", "make my
 deck-builder skill best-in-class", "we keep making the same mistake — make this
 project learn from it".
+
+## Upgrading to 1.5
+
+Update the plugin, then run `/skill-improver:seed-lessons --upgrade` in each project.
+The installer preserves existing queue and archive files and migrates supported tables into JSONL.
+It merges project edits to the installed workflow when it can identify the shipped base.
+Resolve any conflicts in the staged files the installer names, then rerun the installer with
+`--upgrade --resolve-merge` so it can verify the result.
+Run `python3 scripts/lessons_graph.py report` to see the report.
 
 ## Standalone (no plugin)
 

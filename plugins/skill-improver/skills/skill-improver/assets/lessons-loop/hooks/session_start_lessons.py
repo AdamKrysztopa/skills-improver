@@ -70,20 +70,15 @@ def project_root() -> Path:
     return here.parent.parent.parent
 
 
-def native_queue_titles(root, archive, ledger=None):
-    queue = Path(os.environ.get("LESSONS_QUEUE") or root / QUEUE_REL)
-    try:
-        return archive.pending_titles(queue, ledger) if ledger else archive.parse_legacy_queue(queue)
-    except (ValueError, RecursionError):
-        return []
-
-
 def build_context() -> str:
     root = project_root()
     sys.path.insert(0, str(root / SCRIPTS_REL))
     import lessons_archive as archive
 
+    checker = shlex.quote(f"{SCRIPTS_REL}/lessons_graph.py")
     repair = None
+    queue_repair = None
+    queue = Path(os.environ.get("LESSONS_QUEUE") or root / QUEUE_REL)
     findings = 0
     ledger_label = ARCHIVE_REL
     titles = []
@@ -91,12 +86,19 @@ def build_context() -> str:
         path, mode = archive.select_archive(root, root / ARCHIVE_REL)
         if mode == "native":
             ledger_label = str(archive.native_path(Path(ARCHIVE_REL)))
-            ledger = archive.read_native(path)
+            ledger, queue_text, problem = archive.native_snapshot(path, queue)
             entries = ledger.entries()
             findings = len(archive.find_oscillations(entries)) + sum(
                 len(incidents) >= 2 for _, incidents, _ in ledger.recurrences()
             )
-            titles = native_queue_titles(root, archive, ledger)
+            try:
+                if problem:
+                    raise problem
+                _, pending = archive.parse_native_queue(queue_text)
+                consumed = archive.consumed_queue_ids(ledger)
+                titles = [entry.incident["title"] for entry in pending if entry.incident.get("queue_id") not in consumed]
+            except (ValueError, RecursionError):
+                queue_repair = f"Lessons queue needs repair. Run `python3 {checker} pending` for details."
         else:
             import lessons_graph as lg
 
@@ -110,9 +112,11 @@ def build_context() -> str:
                 pass
     except archive.ArchiveError:
         entries = []
-        titles = native_queue_titles(root, archive)
-        repair = (f"Lessons archive needs repair. Run `python3 {SCRIPTS_REL}/lessons_graph.py check` "
-                  "for details.")
+        try:
+            titles = archive.parse_legacy_queue(queue)
+        except (ValueError, RecursionError):
+            pass
+        repair = f"Lessons archive needs repair. Run `python3 {checker} check` for details."
     live = archive.live_rules(entries)
 
     gated = {e.id for e in live if enforced(e.home, root)}
@@ -125,19 +129,20 @@ def build_context() -> str:
             from lessons_catch import enabled
 
             logging_enabled = enabled(root)
-        except (ImportError, AttributeError, OSError, ValueError):
+        except Exception:
             pass
 
-    if not live and not titles and not repair and not logging_enabled:
+    if not live and not titles and not repair and not queue_repair and not logging_enabled:
         return ""
 
     out: list[str] = ["## Lessons this project has already learned", ""]
 
     if logging_enabled:
-        checker = shlex.quote(f"{SCRIPTS_REL}/lessons_graph.py")
         out.extend((f"Catch logging enabled · {len(live)} live rules · run `python3 {checker} report`", ""))
     if repair:
         out.extend((repair, ""))
+    if queue_repair:
+        out.extend((queue_repair, ""))
     if advisory:
         out.append(
             f"These are applied rules from `{ledger_label}`. They are doctrine here — "

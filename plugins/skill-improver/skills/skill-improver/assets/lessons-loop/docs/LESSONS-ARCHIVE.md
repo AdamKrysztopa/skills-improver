@@ -1,5 +1,11 @@
 # Lessons — archive
 
+Check `archive_format` in `.claude/lessons-loop.json`. In native mode, use
+`python3 "scripts/lessons_graph.py" publish --drain FILE.json` to write the archive
+and `python3 "scripts/lessons_graph.py" render` to read it. The table instructions
+below apply to legacy mode.
+
+
 Where drained queue entries land. **One dated section per drain, newest first.** One row per entry.
 
 This file is the entire memory of the loop: a SessionStart hook injects every applied rule below
@@ -144,7 +150,9 @@ retire the target in the live projection. `refines` leaves the target live.
 
 ### Corrections and history checks
 
-Append a `correction` record with a unique `correction_id` (64 lowercase hexadecimal
+Write the `correction` JSON record to a private file and run
+`python3 "scripts/lessons_graph.py" correct --record FILE.json`. Publication and
+correction use the same archive lock. Give the record a unique `correction_id` (64 lowercase hexadecimal
 characters), an earlier `target_drain_id`, UTC `corrected_at`, a `reason` and a nonempty
 `changes` list. Each change has a `type`, a `target` and a nonempty `set` object.
 
@@ -204,8 +212,9 @@ For `publish --drain FILE.json`, use the candidate fields in the installed
 `preconditions` omitted, object keys sorted, compact JSON separators, Unicode
 characters preserved and a final line feed. Publication assigns the display
 IDs, sequence, timestamp and workflow version. If an interruption occurs after
-the append, retrying the same candidate removes any remaining consumed entries by
-ID. Pending reads already hide those entries.
+the append, retrying the same candidate removes remaining consumed entries whose
+content matches the original publication. An edited residual entry stays in
+Markdown for review. Pending reads exclude already consumed IDs.
 
 Keep the candidate and the original selected queue stanzas locally until an
 unmerged drain is integrated. If sequences collide, run `check --base REF` against

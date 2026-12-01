@@ -158,12 +158,13 @@ class EvalLogTests(unittest.TestCase):
         env = {**os.environ, "CLAUDE_PROJECT_DIR": str(project), "LESSONS_ARCHIVE": str(archive),
                "LESSONS_QUEUE": str(queue), D.EVAL_ENV: "eval.jsonl", "TMPDIR": str(self.tmp)}
         cmd = [sys.executable, str(checker), "capture", "--entry", "-"]
-        ok = subprocess.run(cmd, input='{"title":"Cache key","body":"private candidate body"}',
+        title = "Cache key " + "x" * 85
+        ok = subprocess.run(cmd, input=json.dumps({"title": title, "body": "private candidate body"}),
                             cwd=project, env=env, capture_output=True, text=True, check=True)
         invalid = subprocess.run(cmd, input="broken JSON", cwd=project, env=env, capture_output=True, text=True)
         self.assertEqual(invalid.returncode, 2)
         payload = {"session_id": "s1", "tool_name": "Bash",
-                   "tool_input": {"command": 'python3 "scripts/lessons_graph.py" capture --entry - <<EOF\nprivate candidate body\nEOF'},
+                   "tool_input": {"command": 'python3 "scripts/lessons_graph.py" --entry - capture <<EOF\nprivate candidate body\nEOF'},
                    "tool_response": {"stdout": ok.stdout, "stderr": "", "interrupted": False}}
 
         def send(event, **changes):
@@ -178,7 +179,8 @@ class EvalLogTests(unittest.TestCase):
         self.assertFalse((project / "eval.jsonl").exists())
         send("PostToolUse")
         records = self.records()
-        self.assertEqual([(r["e"], r["titles"]) for r in records], [("queue_write", ["Cache key"])])
+        self.assertEqual([(r["e"], r["titles"]) for r in records], [("queue_write", ["Cache key [redacted]"])])
+        self.assertIn(records[0]["queue_id"], ok.stdout)
         self.assertIsNone(D.normalize("PostToolUse", payload))
         self.assertIsNone(D.normalize("PostToolUseFailure", {**payload, "error": invalid.stderr}))
         summary = E.summarise([{"e": "nudge", "s": "s1"}, *records], queue)

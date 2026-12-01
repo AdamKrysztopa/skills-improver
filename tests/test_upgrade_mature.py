@@ -175,6 +175,11 @@ class UpgradeFromV141WithAnEditedHook(MigrationBase):
         self.assertEqual(hook.read_bytes(), edited)
         self.assertIn('PROJECT_OWNED = "hook"', (self.root / SUITE).read_text())
         self.assertIn("skipped as this project's own: hook", out)
+        self.assertIn("bypasses the shared archive context", out)
+        self.assertIn("held in legacy mode", out)
+        staged = self.root / ".claude/lessons-merge" / HOOK
+        self.assertIn("Read docs/LESSONS-ARCHIVE.md before committing.", staged.read_text())
+        self.assertIn("<<<<<<< project", staged.read_text())
         self.assertNotIn("held at its previous version", out)
         self.assert_ledger_intact()
 

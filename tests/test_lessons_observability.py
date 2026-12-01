@@ -85,7 +85,20 @@ class ObservationTests(unittest.TestCase):
         self.write_archive(self.drains)
 
     def write_archive(self, records):
-        self.archive.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+        ids = {}
+        output = []
+        for record in records:
+            if record.get("provenance") == "native":
+                candidate = {key: record[key] for key in ("schema_version", "model", "incidents")}
+                candidate["decisions"] = [{k: v for k, v in d.items() if k != "id"} for d in record["decisions"]]
+                canonical = json.dumps(candidate, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n"
+                identifier = hashlib.sha256(canonical.encode()).hexdigest()
+                ids[record["drain_id"]] = identifier
+                record = {**record, "drain_id": identifier}
+            elif record["type"] == "correction":
+                record = {**record, "target_drain_id": ids.get(record["target_drain_id"], record["target_drain_id"])}
+            output.append(record)
+        self.archive.write_text("".join(json.dumps(record) + "\n" for record in output), encoding="utf-8")
 
     def command(self, *args, script="lessons_graph.py", code=0):
         proc = subprocess.run([sys.executable, str(SCRIPTS / script), *args], env=self.env, cwd=self.root,
@@ -123,7 +136,7 @@ class ObservationTests(unittest.TestCase):
         self.assertIn("1 recorded capture", report)
         scoped = self.command("report", "--since", "2", "--format", "md")
         self.assertIn("## Check catches", scoped)
-        self.assertIn("0 recorded captures", scoped)
+        self.assertIn("1 recorded capture", scoped)
         self.assertIn("1 drained entry", scoped)
         self.assertNotIn(f"Migrated {self.migrated_date}", scoped)
         self.assertEqual(self.queue.read_bytes(), before)

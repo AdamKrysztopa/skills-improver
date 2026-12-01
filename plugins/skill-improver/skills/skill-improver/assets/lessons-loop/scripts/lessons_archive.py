@@ -118,6 +118,10 @@ def parse_legacy_queue(path: Path) -> list[str]:
     except OSError:
         return []
 
+    return legacy_queue_titles(text)
+
+
+def legacy_queue_titles(text):
     titles: list[str] = []
     in_fence = False
     fence_marker = ""
@@ -286,8 +290,9 @@ def _positive(value, name):
 
 def _utc(value, name):
     _text(value, name, pattern=UTC_RE)
+    normalized = re.sub(r"\.([0-9]+)", lambda match: "." + match[1].ljust(6, "0"), value)
     try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return datetime.fromisoformat(normalized.replace("Z", "+00:00"))
     except ValueError as exc:
         raise ArchiveError(f"invalid {name}") from exc
 
@@ -369,7 +374,7 @@ def _legacy_edge_pairs(raw):
     return list(dict.fromkeys(EDGE_RE.findall(raw)))
 
 
-def _check_edges(decision, prior, sequence, assessments, migrated):
+def _check_edges(decision, prior, sequence, assessments, migrated, *, corrected=False):
     key = decision["rule_key"]
     consumed = set(decision["queue_ids"])
     seen = set()
@@ -385,12 +390,16 @@ def _check_edges(decision, prior, sequence, assessments, migrated):
         if (kind, target) in seen:
             raise ArchiveError(f"{key} has a duplicate {kind} edge to {target}")
         seen.add((kind, target))
-        if migrated:
-            if not target.startswith("legacy-") or not ID_RE.fullmatch(target[7:]):
-                raise ArchiveError("a migrated edge must use a legacy rule key")
+        if not migrated and decision["disposition"] == "declined" and kind in RETIREMENTS:
+            raise ArchiveError("a declined decision cannot retire a rule")
+        if migrated and (not target.startswith("legacy-") or not ID_RE.fullmatch(target[7:])):
+            raise ArchiveError("a migrated edge must use a legacy rule key")
+        if migrated and not corrected:
             continue
         if target == key or target not in prior:
             raise ArchiveError(f"{key} has a self, forward, or unresolved {kind} target {target}")
+        if migrated:
+            continue
         if kind == "moves":
             if edge.get("reason") == "failure":
                 _fields(edge, ("kind", "target", "reason"))
@@ -418,7 +427,8 @@ def _check_edges(decision, prior, sequence, assessments, migrated):
 
 
 class _Validation:
-    def __init__(self):
+    def __init__(self, corrected_edges=()):
+        self.corrected_edges = set(corrected_edges)
         self.decisions = {}
         self.display_ids = set()
         self.queue_ids = set()
@@ -426,11 +436,15 @@ class _Validation:
         self.last_publication = None
         self.last_source_line = None
         self.source_hash = None
+        self.last_source_date = None
 
     def _migrated(self, drain):
         source = drain["source"]
         _fields(source, ("date", "heading", "line", "archive_sha256"))
         _date(source["date"])
+        if self.last_source_date is not None and source["date"] < self.last_source_date:
+            raise ArchiveError("migrated drain source dates are out of order")
+        self.last_source_date = source["date"]
         _text(source["heading"], "source heading")
         heading = DRAIN_RE.match(source["heading"])
         if not heading or heading.group(1) != source["date"]:
@@ -513,7 +527,8 @@ class _Validation:
         assigned = _ids(decision["queue_ids"], "consumed queue_id")
         if assigned & consumed or not assigned <= assessments.keys():
             raise ArchiveError(f"{display} repeats or names an unknown consumed queue_id")
-        _check_edges(decision, self.decisions, sequence, assessments, migrated)
+        _check_edges(decision, self.decisions, sequence, assessments, migrated,
+                     corrected=key in self.corrected_edges)
         consumed.update(assigned)
         self.display_ids.add(display)
         self.decisions[key] = sequence, decision["disposition"] == "applied"
@@ -565,7 +580,7 @@ class NativeArchive:
         for drain in reversed(self.drains):
             timestamp = drain["source"]["date"] if drain["provenance"] == "migrated" else drain["drained_at"]
             for d in drain["decisions"]:
-                edges = [(e["kind"], ids.get(e["target"], e["target"].removeprefix("legacy-"))) for e in d["edges"]]
+                edges = [(e["kind"], ids.get(e["target"], e["target"])) for e in d["edges"]]
                 rule = d["rule"] or f"declined: {d['reason']}"
                 entry = Entry(d["id"], rule, ", ".join(h["path"] for h in d["homes"]),
                               d["implementation_revision"] or "", edges, timestamp)
@@ -601,7 +616,7 @@ class NativeArchive:
                         group[1].add(decision["id"])
                     else:
                         group[0].update(edge["queue_ids"])
-                prior[decision["rule_key"]] = decision
+            prior.update((decision["rule_key"], decision) for decision in drain["decisions"])
         return [(live[key], incidents, migrated) for key, (incidents, migrated) in sorted(groups.items())]
 
     def diagnostics(self):
@@ -630,6 +645,8 @@ def validate_native(data: bytes) -> NativeArchive:
     records, drains = [], {}
     record_ids = set()
     validation = _Validation()
+    corrected_edges = set()
+    last_correction = None
     for lineno, line in enumerate(data.split(b"\n")[:-1], 1):
         try:
             record = _json(line.decode("utf-8"))
@@ -639,6 +656,8 @@ def validate_native(data: bytes) -> NativeArchive:
                 if key in record_ids:
                     raise ArchiveError(f"duplicate record ID {key}")
                 validation.drain(record)
+                if record["provenance"] == "native" and key != native_drain_id(record):
+                    raise ArchiveError("drain ID does not match the published candidate")
                 drains[key] = record
             elif record.get("type") == "correction":
                 _fields(record, ("schema_version", "type", "correction_id", "target_drain_id",
@@ -646,15 +665,22 @@ def validate_native(data: bytes) -> NativeArchive:
                 key = _text(record["correction_id"], "correction_id", pattern=SHA_RE)
                 if key in record_ids:
                     raise ArchiveError(f"duplicate record ID {key}")
-                _utc(record["corrected_at"], "corrected_at")
+                corrected_at = _utc(record["corrected_at"], "corrected_at")
                 _text(record["reason"], "correction reason")
                 target = _text(record["target_drain_id"], "target_drain_id", pattern=SHA_RE)
                 if target not in drains:
                     raise ArchiveError("a correction must target an earlier drain")
                 corrected = copy.deepcopy(drains[target])
+                boundary = (_utc(corrected["drained_at"], "drained_at") if corrected["provenance"] == "native"
+                            else datetime.fromisoformat(corrected["source"]["date"] + "T00:00:00+00:00"))
+                if corrected_at < boundary or (last_correction is not None and corrected_at < last_correction):
+                    raise ArchiveError("correction timestamp precedes its target or a preceding correction")
+                last_correction = corrected_at
                 _correct(corrected, record)
+                corrected_edges.update(change["target"] for change in record["changes"]
+                                       if change["type"] == "decision" and "edges" in change["set"])
                 drains[target] = corrected
-                validation = _Validation()
+                validation = _Validation(corrected_edges)
                 for drain in drains.values():
                     validation.drain(drain)
             else:
@@ -680,7 +706,9 @@ def encode_record(record) -> bytes:
 
 LEGACY_HEADER = ["id", "rule", "home", "commit", "edges"]
 TABLE_SEPARATOR = re.compile(r":?-{3,}:?")
-ROW_MARKER = re.compile(r"^\s*(?:\|\s*|[-*+]\s+|#{1,6}\s+)?[\s*`]*L(?:\d|[-–]\d)", re.I)
+ROW_MARKER = re.compile(r"^\s*(?:\|\s*L\d|(?:[-*+]\s+|#{1,6}\s+)(?:\*\*|`)?L\d+(?:\.\d+|[-–]\d+)(?:[:|]|`|\*\*|\s+[—–]))")
+FORMAT_SECTIONS = {"Row format", "Edge vocabulary", "The oscillation rule", "Native JSONL archive (schema 1)"}
+LEGACY_BULLET = re.compile(r"^\s*(?:[-*+]\s+|\d+\.\s+)")
 
 
 def _legacy_rows(text):
@@ -688,6 +716,7 @@ def _legacy_rows(text):
     fence = None
     section = None
     state = "outside"
+    format_section = False
     for lineno, line in enumerate(text.splitlines(), 1):
         fenced = FENCE_RE.match(line)
         if fenced:
@@ -701,6 +730,9 @@ def _legacy_rows(text):
             continue
         heading = DRAIN_RE.match(line)
         if heading:
+            if sections and heading.group(1) > sections[-1]["date"]:
+                raise ArchiveError(f"line {lineno}: shipped table drains must be newest first")
+            format_section = False
             section = {"date": heading.group(1), "line": lineno, "heading": line, "rows": []}
             sections.append(section)
             state = "before"
@@ -708,6 +740,12 @@ def _legacy_rows(text):
         if line.startswith("## "):
             section = None
             state = "outside"
+            title = line[3:].strip()
+            format_section = title in FORMAT_SECTIONS
+            if not format_section and title != "Applied":
+                raise ArchiveError(f"line {lineno}: unrecognized section outside the shipped table format")
+        if section is None and not format_section and LEGACY_BULLET.match(line):
+            raise ArchiveError(f"line {lineno}: unaccounted lesson outside the shipped table format")
         if line.lstrip().startswith("|"):
             cells = _cells(line)
             if state == "before" and [c.lower() for c in cells] == LEGACY_HEADER:
@@ -721,12 +759,17 @@ def _legacy_rows(text):
                 continue
         if state in ("separator", "rows") and line.strip():
             state = "after"
-        if ROW_MARKER.match(line) or (section is not None and line.lstrip().startswith("|")):
+        marked = ROW_MARKER.match(line)
+        if marked and section is not None and section["rows"] and re.match(r"^\s*[-*+]\s+L\d+\.\d+:", line):
+            marked = None
+        if marked or (section is not None and line.lstrip().startswith("|")):
             raise ArchiveError(f"line {lineno}: unaccounted row outside the shipped table format")
         if not line.strip() and state == "rows":
             state = "after"
     if fence is not None:
         raise ArchiveError("unclosed fenced block in the legacy archive")
+    if not sections and text.strip() and not re.search(r"(?m)^_No drains yet\._\s*$", text):
+        raise ArchiveError("no shipped table drains or empty archive marker found")
     for section in sections:
         if not section["rows"]:
             raise ArchiveError(f"line {section['line']}: dated section has no rows in the shipped table format")
@@ -889,23 +932,26 @@ def read_queue(path):
         raise ArchiveError(f"{path}: {exc}") from exc
 
 
+def lock_path(path):
+    path = path.resolve()
+    return path.with_name(f".{path.name}.lock")
+
+
 @contextmanager
 def queue_lock(path):
     try:
         import fcntl
     except ImportError as exc:
         raise ArchiveError("native queue writes require file locking") from exc
-    path = path.resolve()
-    lock = path.with_name(f".{path.name}.lock")
-    fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    fd = os.open(lock_path(path), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "rb") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
         yield
 
 
-def replace_bytes(path, data):
+def replace_bytes(path, data, *, maximum_mode=0o777):
     path = path.resolve()
-    mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o600
+    mode = (stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o600) & maximum_mode
     fd, temp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as handle:
@@ -964,6 +1010,44 @@ def capture(queue, payload):
 
 def consumed_queue_ids(ledger):
     return {i["queue_id"] for drain in ledger.drains for i in drain["incidents"]}
+
+
+def native_snapshot(path, queue):
+    for _ in range(4):
+        ledger = read_native(path)
+        try:
+            text, problem = read_queue(queue), None
+        except ArchiveError as exc:
+            text, problem = "", exc
+        try:
+            current = path.read_bytes()
+        except OSError as exc:
+            raise ArchiveError(f"{path}: {exc}") from exc
+        if current == ledger.data:
+            return ledger, text, problem
+    raise ArchiveError("archive changed during the queue read; retry")
+
+
+def published_candidate(record):
+    identity = {field: record[field] for field in ("schema_version", "model", "incidents")}
+    identity["decisions"] = [{k: v for k, v in decision.items() if k != "id"}
+                             for decision in record["decisions"]]
+    if "related_queue_ids" in record:
+        identity["related_queue_ids"] = record["related_queue_ids"]
+    return identity
+
+
+def native_drain_id(record):
+    return sha256(encode_record(published_candidate(record)))
+
+
+def append_correction(path, record):
+    if not isinstance(record, dict) or record.get("type") != "correction":
+        raise ArchiveError("correct requires a typed correction record")
+    with queue_lock(path):
+        data = read_native(path).data + encode_record(record)
+        validate_native(data)
+        replace_bytes(path, data)
 
 
 def pending_titles(queue, ledger):
@@ -1038,14 +1122,23 @@ def publish(queue, archive_path, candidate, workflow_version):
             ("related_queue_ids",))
     identity = {k: v for k, v in candidate.items() if k != "preconditions"}
     drain_id = sha256(encode_record(identity))
-    with queue_lock(queue):
+    with queue_lock(archive_path), queue_lock(queue):
         ledger = read_native(archive_path)
         text = read_queue(queue)
         _, entries = parse_native_queue(text)
         existing = next((r for r in ledger.records if r.get("drain_id") == drain_id), None)
         if existing is not None:
-            _cleanup_queue(queue, text, entries, {i["queue_id"] for i in existing["incidents"]})
-            return ledger, existing, True
+            archived = {incident["queue_id"]: {k: v for k, v in incident.items() if k != "assessment"}
+                        for incident in existing["incidents"]}
+            changed = {entry.incident["queue_id"] for entry in entries
+                       if entry.incident.get("queue_id") in archived
+                       and entry.incident != archived[entry.incident["queue_id"]]}
+            _cleanup_queue(queue, text, entries, archived.keys() - changed)
+            if changed:
+                raise ArchiveError(f"drain {existing['drain_seq']} was published; queue entries changed afterward "
+                                   f"and need review: {', '.join(sorted(changed))}")
+            projected = next(drain for drain in ledger.drains if drain["drain_id"] == drain_id)
+            return ledger, projected, True
 
         consumed = consumed_queue_ids(ledger)
         by_id = {e.incident["queue_id"]: e for e in entries
@@ -1067,6 +1160,10 @@ def publish(queue, archive_path, candidate, workflow_version):
             "drain_id": drain_id, "drain_seq": sequence, "drained_at": utc_now(), "workflow_version": workflow_version,
         }
         published = validate_native(ledger.data + encode_record(record))
-        replace_bytes(archive_path, published.data)
+        previous = {tuple(chain) for chain in find_oscillations(ledger.entries())}
+        new_chains = [chain for chain in find_oscillations(published.entries()) if tuple(chain) not in previous]
+        if new_chains:
+            raise ArchiveError("publication would introduce an oscillation: " + " reverses ".join(new_chains[0]))
+        replace_bytes(archive_path, published.data, maximum_mode=stat.S_IMODE(queue.stat().st_mode))
         _cleanup_queue(queue, text, entries, {i["queue_id"] for i in incidents})
         return published, record, False

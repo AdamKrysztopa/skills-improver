@@ -18,14 +18,14 @@ def drain_counts(ledger, drain):
         prior.update({decision["rule_key"]: decision for decision in previous["decisions"]})
 
     move_targets = dict(prior)
-    moved = set()
-    mixed = set()
+    moved = {}
     recurring = 0
     applied = 0
     for decision in drain["decisions"]:
         applied += decision["disposition"] == "applied"
         destinations = {home["kind"] for home in decision["homes"]}
         recurring += any(edge["kind"] == "recurs" and edge["target"] in prior
+                         and prior[edge["target"]]["disposition"] == "applied"
                          for edge in decision["edges"])
         for edge in decision["edges"]:
             source = move_targets.get(edge["target"])
@@ -33,17 +33,17 @@ def drain_counts(ledger, drain):
                 continue
             origins = {home["kind"] for home in source["homes"]}
             if origins and origins <= PROSE:
-                pair = decision["rule_key"], edge["target"]
-                moved.add(pair)
-                if destinations & PROSE:
-                    mixed.add(pair)
+                moved[decision["rule_key"], edge["target"]] = (
+                    source["id"], decision["id"], tuple(sorted(destinations & CHECKS)), bool(destinations & PROSE)
+                )
         move_targets[decision["rule_key"]] = decision
 
     decisions = len(drain["decisions"])
     return {
         "drained": len(drain["incidents"]) if drain["provenance"] == "native" else None,
         "decisions": decisions, "applied": applied, "declined": decisions - applied,
-        "moves_to_checks": len(moved), "moves_with_prose": len(mixed), "recurring": recurring,
+        "moves_to_checks": len(moved), "moves_with_prose": sum(move[3] for move in moved.values()),
+        "move_details": list(moved.values()), "recurring": recurring,
     }
 
 
@@ -72,15 +72,24 @@ def drain_time(drain):
     return _utc_day(date.fromisoformat(drain["source"]["date"]))
 
 
+def _capture_start(drains, index):
+    if not index:
+        return None
+    prior = drain_time(drains[index - 1])
+    dated = [_utc(incident["captured_at"], "capture time") for incident in drains[index]["incidents"]
+             if incident["captured_at"] is not None]
+    return min([prior, *dated])
+
+
 def _activity_window(drains, since):
     if since is None:
         selected = drains[-5:]
-        return selected, drain_time(selected[0]) if selected else None, "Latest five drains"
+        return selected, _capture_start(drains, len(drains) - len(selected)), "Latest five drains"
     if re.fullmatch(r"[0-9]+", since):
         sequence = int(since)
         for index, drain in enumerate(drains):
             if drain["drain_seq"] == sequence:
-                return drains[index:], drain_time(drain), f"From drain {sequence}"
+                return drains[index:], _capture_start(drains, index), f"From drain {sequence}"
         raise ArchiveError(f"unknown native drain sequence {sequence}")
     if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", since):
         raise ArchiveError("--since expects a native drain sequence or YYYY-MM-DD")
@@ -203,6 +212,9 @@ def report(ledger, queue, root, *, since=None, format="text"):
         moves = _number(summary["moves_to_checks"], "move")
         mixed = f" ({summary['moves_with_prose']} retained prose)" if summary["moves_with_prose"] else ""
         homes.append(f"{label_row} · {moves} from prose to a hook, test, or CI check{mixed}")
+        for source, target, kinds, retains in summary["move_details"]:
+            companion = " · retains prose" if retains else ""
+            homes.append(f"{source} → {target} · {', '.join(kinds)}{companion}")
         recurrence.append(f"{label_row} · {summary['recurring']} of {summary['decisions']} decisions recorded a recurrence")
     current = []
     for rule, incidents, migrated in ledger.recurrences():

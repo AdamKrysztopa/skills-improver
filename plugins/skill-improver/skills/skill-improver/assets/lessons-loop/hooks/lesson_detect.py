@@ -104,8 +104,9 @@ def _tool_key(tool: str, tool_input: dict, cwd: object) -> tuple[str, str]:
     return redact(f"{tool}:{target}", 200), target
 
 
-_CAPTURE_COMMAND = re.compile(r"""(?:^|[\s/'"])lessons_graph\.py['"]?\s+capture(?:\s|$)""")
-_CAPTURE_RECEIPT = re.compile(r"LESSONS_CAPTURE_V1 q-[0-9a-f]{32} (.{2,962})")
+_GRAPH_INVOCATION = re.compile(r"""(?:^|[\s/'"])lessons_graph\.py['"]?(?=\s|$)([^;&|\n]*)""")
+_CAPTURE_ARGUMENT = re.compile(r"""(?:^|\s)['"]?(?:capture|--entry)['"]?(?=\s|=|$)""")
+_CAPTURE_RECEIPT = re.compile(r"LESSONS_CAPTURE_V1 (q-[0-9a-f]{32}) (.{2,962})")
 
 
 def is_capture_command(payload):
@@ -113,10 +114,13 @@ def is_capture_command(payload):
     if payload.get("tool_name") != "Bash" or not isinstance(tool_input, dict):
         return False
     command = tool_input.get("command")
-    return isinstance(command, str) and _CAPTURE_COMMAND.search(command) is not None
+    if not isinstance(command, str):
+        return False
+    command = command.replace(chr(92) + chr(10), "")
+    return any(_CAPTURE_ARGUMENT.search(match[1]) for match in _GRAPH_INVOCATION.finditer(command))
 
 
-def capture_title(payload):
+def capture_receipt(payload):
     result = payload.get("tool_response")
     if isinstance(result, dict):
         if result.get("interrupted") or result.get("exitCode", 0) != 0:
@@ -128,11 +132,11 @@ def capture_title(payload):
     if not match:
         return None
     try:
-        title = json.loads(match[1])
+        title = json.loads(match[2])
     except ValueError:
         return None
     if isinstance(title, str) and 1 <= len(title) <= 160 and len(title.splitlines()) == 1:
-        return title
+        return match[1], title
     return None
 
 
@@ -594,9 +598,12 @@ def run(event: str, payload: dict, provider: str, *, env: dict, project_dir: Pat
     session = re.sub(r"[^\w.-]", "_", str(payload.get("session_id") or "nosession"))[:64]
     if is_capture_command(payload):
         if event == "PostToolUse" and env.get(EVAL_ENV):
-            title = capture_title(payload)
-            if title:
-                eval_logger(env, project_dir, session[:36], now)({"e": "queue_write", "titles": [redact(title, 80)]})
+            receipt = capture_receipt(payload)
+            if receipt:
+                queue_id, title = receipt
+                eval_logger(env, project_dir, session[:36], now)(
+                    {"e": "queue_write", "queue_id": queue_id, "titles": [redact(title, 80)]}
+                )
         return None
 
     key = find_key(provider, env, project_dir)

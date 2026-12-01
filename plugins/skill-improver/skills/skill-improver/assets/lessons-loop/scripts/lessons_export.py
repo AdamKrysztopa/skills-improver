@@ -1,6 +1,7 @@
 """Build and validate a shareable Lessons Loop snapshot."""
 
 from collections import Counter
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -40,6 +41,7 @@ EXPORT_SHAPE = {
 CATCH_SHAPE = {
     "coverage": {"observed", "unknown"},
     "window": ({"first_week": int, "last_week": int}, type(None)),
+    "cutoff_week": NULLABLE_WEEK,
     "outcomes": [{"rule_id": RULE_ID, "week": int, "source": set(SOURCES),
                   "blocked": int, "warned": int, "clear": int}],
 }
@@ -93,7 +95,10 @@ def _snapshot(ledger, work):
     incident_ids = {incident["queue_id"]: _opaque("i") for drain in ledger.drains for incident in drain["incidents"]}
     unresolved = {}
     drains = []
+    native_sequence = 0
     for drain in ledger.drains:
+        native = drain["provenance"] == "native"
+        native_sequence += native
         incidents = []
         for incident in drain["incidents"]:
             assessment = incident["assessment"]
@@ -125,7 +130,7 @@ def _snapshot(ledger, work):
             })
         version = drain["workflow_version"]
         drains.append({
-            "id": drain_ids[drain["drain_id"]], "provenance": drain["provenance"], "sequence": drain["drain_seq"],
+            "id": drain_ids[drain["drain_id"]], "provenance": drain["provenance"], "sequence": native_sequence if native else None,
             "week": week(drain_time(drain)), "workflow_version": version if version in WORKFLOW_VERSIONS else None,
             "decisions": decisions, "incidents": incidents,
         })
@@ -148,14 +153,20 @@ def _snapshot(ledger, work):
              "warned": count["warned"], "clear": count["clear"]}
             for (rule_id, bucket, source), count in sorted(counts.items())
         ]
-        weeks = [row["week"] for row in outcomes]
+        weeks = [time_bucket(event["at"]) for event in work] if anchor is not None else []
         payload["catches"] = {"coverage": "observed" if outcomes else "unknown", "outcomes": outcomes,
+                              "cutoff_week": week(datetime.now(timezone.utc)) if anchor is not None else None,
                               "window": {"first_week": min(weeks), "last_week": max(weeks)} if weeks else None}
     return payload
 
 
 def export(ledger, root, output, *, include_catches=False):
-    work = work_events(root)[0] if include_catches else None
+    work = None
+    if include_catches:
+        work, invalid = work_events(root)
+        if invalid:
+            raise ArchiveError(f"{invalid} catch segment(s) could not be read completely. "
+                               "Repair them or export without --include-catches.")
     payload = _snapshot(ledger, work)
     shape = {**EXPORT_SHAPE, "catches": CATCH_SHAPE} if include_catches else EXPORT_SHAPE
     if not _matches(payload, shape):

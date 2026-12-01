@@ -188,7 +188,7 @@ class UpgradeRoundTwo(MigrationBase):
         self.assertIn("contains published drains", preview)
 
     def test_native_verification_rejects_bad_registered_hook_json_and_checker_status(self):
-        self.make_old_project()
+        original_root = self.root
         hook = ".claude/hooks/session_start_lessons.py"
         captures = [
             ("hook", hook, "hooks/session_start_lessons.py", "def main() -> int:\n",
@@ -203,6 +203,9 @@ class UpgradeRoundTwo(MigrationBase):
         ]
         for component, rel, src, signature, body, diagnostic in captures:
             with self.subTest(component=component):
+                self.root = original_root / component
+                self.root.mkdir()
+                self.make_old_project()
                 path = self.root / rel
                 original = path.read_bytes()
                 path.write_bytes(original + b"\n# Local behavior.\n")
@@ -213,7 +216,6 @@ class UpgradeRoundTwo(MigrationBase):
                 self.assertEqual(status, 1, out)
                 self.assertIn(diagnostic, out)
                 self.assertEqual(self.live_snapshot(), before)
-                path.write_bytes(original)
 
     def test_incompatible_clean_merge_stages_a_proposal_and_can_resume(self):
         self.seed_old()

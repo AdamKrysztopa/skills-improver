@@ -370,10 +370,12 @@ def main(argv: list[str]) -> int:
                     ledger, text, problem = archive.native_snapshot(path, queue_path())
                     if problem:
                         raise problem
+                    _, entries = archive.parse_native_queue(text)
+                    pending = [entry.incident for entry in entries]
                 else:
                     ledger, text = archive.migrate_table(path.read_bytes()), archive.read_queue(queue_path())
-                _, queue = archive.parse_native_queue(text)
-                print(report(ledger, queue, root, since=args.since, format=args.format or "text"))
+                    pending = [{"title": title} for title in archive.legacy_queue_titles(text)]
+                print(report(ledger, pending, root, since=args.since, format=args.format or "text"))
             else:
                 from lessons_export import export
 

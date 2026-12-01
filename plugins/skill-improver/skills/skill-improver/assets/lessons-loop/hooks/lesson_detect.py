@@ -51,7 +51,7 @@ LOCK_TIMEOUT_S = 1.0
 STALE_S = 10
 STATE_TTL_S = 86400
 PAUSE_S = 1800
-STATE_VERSION = 1
+STATE_VERSION = 2
 EVAL_ENV = "SKILL_IMPROVER_JEV_EVAL"
 EVENTS = (("PostToolUse", "Bash|Edit|Write|MultiEdit"), ("PostToolUseFailure", None), ("UserPromptSubmit", None))
 PROJECT_SETTINGS = (".claude/settings.json", ".claude/settings.local.json")
@@ -109,15 +109,17 @@ _CAPTURE_ARGUMENT = re.compile(r"""(?:^|\s)['"]?(?:capture|--entry)['"]?(?=\s|=|
 _CAPTURE_RECEIPT = re.compile(r"LESSONS_CAPTURE_V1 (q-[0-9a-f]{32}) (.{2,962})")
 
 
-def is_capture_command(payload):
-    tool_input = payload.get("tool_input")
-    if payload.get("tool_name") != "Bash" or not isinstance(tool_input, dict):
-        return False
-    command = tool_input.get("command")
+def capture_invocation(command):
     if not isinstance(command, str):
         return False
     command = command.replace(chr(92) + chr(10), "")
     return any(_CAPTURE_ARGUMENT.search(match[1]) for match in _GRAPH_INVOCATION.finditer(command))
+
+
+def is_capture_command(payload):
+    tool_input = payload.get("tool_input")
+    return (payload.get("tool_name") == "Bash" and isinstance(tool_input, dict)
+            and capture_invocation(tool_input.get("command")))
 
 
 def capture_receipt(payload):
@@ -198,7 +200,7 @@ def build_body(model: str, window: list[dict], trigger: str) -> dict:
     """The Jev request body: one compact window, one yes/no question."""
     return {
         "model": model,
-        "state": {"trigger": trigger, "events": window},
+        "state": {"trigger": trigger, "events": [ev for ev in window if not capture_invocation(ev.get("cmd"))]},
         "questions": {"worthy": {"type": "noul", "instructions": QUESTION}},
     }
 
@@ -366,14 +368,18 @@ def new_state() -> dict:
 
 
 def load_state(path: Path, *, now: float) -> dict:
-    """Load a session's state; missing, stale, corrupt or foreign-version files give a fresh one."""
+    """Load session state, discarding event text saved before capture suppression."""
     try:
         if now - path.stat().st_mtime > STATE_TTL_S:
             return new_state()
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return new_state()
-    if not isinstance(data, dict) or data.get("v") != STATE_VERSION:
+    if not isinstance(data, dict):
+        return new_state()
+    if data.get("v") == 1:
+        return {**new_state(), **data, "v": STATE_VERSION, "window": []}
+    if data.get("v") != STATE_VERSION:
         return new_state()
     return {**new_state(), **data}
 

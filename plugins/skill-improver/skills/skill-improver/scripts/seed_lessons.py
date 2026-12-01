@@ -26,6 +26,7 @@ import hashlib
 import shlex
 import ast
 from copy import copy
+import fcntl
 import functools
 import importlib.util
 import inspect
@@ -34,6 +35,7 @@ import json
 import os
 import posixpath
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -423,7 +425,7 @@ class Journal:
         written = text.encode("utf-8")
         try:
             _replace_with(path, written, mode if mode is not None else prior_mode,
-                          create_only=create_only)
+                          create_only=create_only or prior is None, expected=prior)
         except BaseException:
             if bak:
                 bak.unlink(missing_ok=True)
@@ -459,10 +461,14 @@ class Journal:
             if concurrent:
                 print(f"Preserved concurrent edit during rollback: {path}.")
                 continue
-            if prior is None:
-                path.unlink(missing_ok=True)
-            else:
-                _replace_with(path, prior, mode)
+            try:
+                if prior is None:
+                    replace_checked(path, written)
+                else:
+                    _replace_with(path, prior, mode, expected=written)
+            except OSError as exc:
+                print(f"Could not restore {path} during rollback: {exc}")
+                continue
             if bak:
                 bak.unlink(missing_ok=True)
         for path, mode in self._modes.items():
@@ -490,8 +496,28 @@ def _create_new(path: Path, data: bytes) -> None:
         handle.write(data)
 
 
-def _replace_with(path: Path, data: bytes, mode: int, *, create_only: bool = False) -> None:
-    """Atomically replace `path` via a randomly named sibling that no pre-existing link can occupy."""
+def replace_checked(path, expected, replacement=None):
+    with tempfile.TemporaryDirectory(prefix=f".{path.name}.", dir=path.parent) as directory:
+        original = Path(directory) / "original"
+        # Inspect the file we actually displaced, after any edit finished at the old name.
+        os.rename(path, original)
+        try:
+            if original.read_bytes() != expected:
+                raise OSError(f"{path} changed before replacement; re-run the upgrade")
+            if replacement is not None:
+                os.link(replacement, path)
+        except BaseException:
+            try:
+                os.link(original, path, follow_symlinks=False)
+            except OSError:
+                recovery = Path(tempfile.mkdtemp(prefix=f".{path.name}.recovery-", dir=path.parent)) / path.name
+                os.replace(original, recovery)
+                print(f"Preserved the displaced file at {recovery}.")
+            raise
+
+
+def _replace_with(path: Path, data: bytes, mode: int, *, create_only: bool = False,
+                  expected=UNPLANNED) -> None:
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
     try:
         with os.fdopen(fd, "wb") as handle:
@@ -509,6 +535,9 @@ def _replace_with(path: Path, data: bytes, mode: int, *, create_only: bool = Fal
         os.chmod(tmp, mode)
         if create_only:
             os.link(tmp, path)
+            Path(tmp).unlink()
+        elif expected is not UNPLANNED:
+            replace_checked(path, expected, tmp)
             Path(tmp).unlink()
         else:
             os.replace(tmp, path)
@@ -601,18 +630,19 @@ def project_lessons_hook(lay: Layout, *, probe: bool = True) -> str | None:
             label = str(script.relative_to(lay.root)) if script.is_relative_to(lay.root) else str(script)
             if script.name == Path(lay.hook).name:
                 return label
-            try:
-                body = script.read_text(encoding="utf-8", errors="replace").lower()
-            except OSError:
-                continue
-            if any(name in body for name in names):
-                if not probe:
-                    return label
+            if probe:
                 result = injects_archive(lay, command)
                 if result is None:
                     return f"{label} (SessionStart could not be verified)"
                 if result:
                     return label
+                continue
+            try:
+                body = script.read_text(encoding="utf-8", errors="replace").lower()
+            except OSError:
+                continue
+            if any(name in body for name in names):
+                return label
     return None
 
 
@@ -640,7 +670,8 @@ def run_start_hook(lay, command):
         if key in env:
             env[key] = env[key].replace("${CLAUDE_PROJECT_DIR}", str(lay.root)).replace("$CLAUDE_PROJECT_DIR", str(lay.root))
     return subprocess.run(argv, cwd=lay.root, capture_output=True, text=True, timeout=10,
-                          input=json.dumps({"hook_event_name": "SessionStart", "source": "startup"}), env=env)
+                          input=json.dumps({"hook_event_name": "SessionStart", "source": "startup",
+                                            "cwd": str(lay.root)}), env=env)
 
 
 def injects_archive(lay: Layout, command: str) -> bool | None:
@@ -742,6 +773,29 @@ def jev_command(lay: Layout, provider: str) -> str:
 
 def _ours(hook: dict) -> bool:
     return "lesson_detect.py" in str(hook.get("command", ""))
+
+
+def jev_registration_blocker(lay, local_settings=None):
+    for rel in (USER_CLAUDE_DIR / "settings.json", ".claude/settings.json", LOCAL_SETTINGS):
+        settings = (local_settings if rel == LOCAL_SETTINGS and local_settings is not None
+                    else read_hook_settings(lay, rel))
+        for groups in settings.get("hooks", {}).values():
+            for group in groups:
+                for hook in group.get("hooks", ()):
+                    if not _ours(hook):
+                        continue
+                    command = hook.get("command")
+                    if not isinstance(command, str):
+                        return f"unverified Jev detector command in {rel}"
+                    command = re.sub(r"\s*\|\|\s*true\s*$", "", command)
+                    parsed = python_hook(lay, command)
+                    if parsed is None:
+                        return f"unverified Jev detector command in {rel}"
+                    script = parsed[0]
+                    if script != (lay.root / lay.detector).resolve():
+                        label = script.relative_to(lay.root) if script.is_relative_to(lay.root) else script
+                        return f"Jev detector {label} registered in {rel}"
+    return None
 
 
 def _strip_detector(hooks: dict) -> None:
@@ -1028,6 +1082,7 @@ def code_fingerprint(text: str) -> tuple[str, list[str]] | None:
 MERGE_DIR = ".claude/lessons-merge"
 INSTALL_VERSION = "1.5.0"
 CONFLICT_LABELS = ("<<<<<<< ours", "||||||| base", ">>>>>>> theirs")
+GIT_CONFLICT_MARKER = re.compile(r"(?:<{7,}|>{7,}|\|{7,})(?: .*)?")
 
 
 def content_hash(text):
@@ -1108,7 +1163,7 @@ def read_merge_metadata(path):
 
 
 def marker_present(text):
-    return any(line in CONFLICT_LABELS for line in text.splitlines())
+    return any(GIT_CONFLICT_MARKER.fullmatch(line) for line in text.splitlines())
 
 
 def merge_problem(lay, file, text):
@@ -1178,6 +1233,23 @@ def stage_merge(lay, file, ours, proposed, reason):
                 ours=ours, proposed=proposed)
 
 
+def saved_resolutions(lay, file):
+    root = lay.root / MERGE_DIR / file["part"]
+    contained(lay.root, root.relative_to(lay.root).as_posix(), "merge staging directory")
+    saved = {}
+    for stage in (root, *sorted(root.glob("revision-*"))):
+        resolved = stage / "resolved"
+        receipt = stage / "applied.json"
+        for path in (resolved, receipt):
+            contained(lay.root, path.relative_to(lay.root).as_posix(), "merge resolution")
+        content = existing_bytes(resolved)
+        if content is not None:
+            digest = hashlib.sha256(content).hexdigest()
+            if read_merge_metadata(receipt).get("sha256") != digest:
+                saved[resolved] = digest
+    return saved
+
+
 def plan_merge(lay, file, manifest, resolve):
     rel = file["dest"]
     try:
@@ -1190,16 +1262,26 @@ def plan_merge(lay, file, manifest, resolve):
         file["base_sha256"] = content_hash(base) if base is not None else None
         stage_merge(lay, file, ours, theirs, "unknown base (no exact shipped content hash)")
         stage = file["merge_stage"]
+        saved = file.get("saved_resolutions", {})
+        resolved_path = stage / "resolved"
+        if resolved_path in saved:
+            data = resolved_path.read_bytes()
+            if hashlib.sha256(data).hexdigest() != saved[resolved_path]:
+                raise OSError("the saved resolution changed during planning")
+            resolved = data.decode("utf-8")
+            problem = merge_problem(lay, file, resolved)
+            if not problem:
+                file["reviewed"] = True
+                return set_merged(file, resolved, ours, theirs)
+            file["merge_note"] = problem
+            return "conflict"
+        if saved:
+            old = next(iter(saved)).relative_to(lay.root)
+            file["merge_note"] = f"inputs changed for the saved resolution at {old}; review it again"
+            return "conflict"
         if stage.is_dir():
             saved = read_merge_metadata(stage / "inputs.json")
             file["merge_note"] = saved.get("reason", file["merge_note"])
-            if resolve and (stage / "resolved").is_file():
-                resolved = (stage / "resolved").read_bytes().decode("utf-8")
-                problem = merge_problem(lay, file, resolved)
-                if not problem:
-                    file["reviewed"] = True
-                    return set_merged(file, resolved, ours, theirs)
-                file["merge_note"] = problem
             return "conflict"
         if base is not None:
             text, conflict = merge_lines(base, ours, theirs)
@@ -1241,7 +1323,16 @@ def plan_states(lay: Layout, files: list[dict], superseded_by: str | None,
         states[lay.hook] = "superseded"
     if merge:
         for f in files:
-            if f.get("part") and states.get(f["dest"]) == "customised":
+            if not f.get("part"):
+                continue
+            if resolve:
+                try:
+                    f["saved_resolutions"] = saved_resolutions(lay, f)
+                except (OSError, LayoutError) as exc:
+                    f["merge_note"] = f"cannot read the saved resolution ({exc})"
+                    states[f["dest"]] = "blocked"
+                    continue
+            if states.get(f["dest"]) == "customised" or f.get("saved_resolutions"):
                 states[f["dest"]] = plan_merge(lay, f, manifest or {}, resolve)
     if states[lay.reader] in ("customised", "conflict", "blocked"):
         for path in (lay.checker, lay.hook):
@@ -1543,6 +1634,20 @@ def verify_cutover(lay, files, states, staging, reader):
     with tempfile.TemporaryDirectory(prefix="lessons-verify-") as directory:
         preview = copy(lay)
         preview.root = Path(directory).resolve()
+        excluded = {file["dest"] for file in files} | {
+            reader.FORMAT_REL, baseline.relative_to(lay.root).as_posix(), MERGE_DIR,
+            ".claude/settings.json", LOCAL_SETTINGS,
+        }
+        for path in excluded:
+            if any((lay.root / parent).is_symlink() for parent in Path(path).parents):
+                return [f"cannot isolate a linked directory for native compatibility checks: {path}"]
+
+        def ignore(parent, names):
+            relative = Path(parent).relative_to(lay.root)
+            return {name for name in names if name in (".git", "__pycache__")
+                    or (relative / name).as_posix() in excluded}
+
+        shutil.copytree(lay.root, preview.root, symlinks=True, ignore=ignore, dirs_exist_ok=True)
         for file in files:
             path = lay.root / file["dest"]
             if not path.is_file():
@@ -1609,6 +1714,24 @@ def main(argv: list[str]) -> int:
     if not (args.seed or args.seed_from_session or args.upgrade or args.dry_run):
         p.error("pick one of --seed, --seed-from-session, --upgrade, or --dry-run")
 
+    root = Path(args.root).resolve()
+    try:
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError as exc:
+        print(f"error: cannot open project directory {root}: {exc}", file=sys.stderr)
+        return 1
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH if args.dry_run else fcntl.LOCK_EX)
+        except OSError as exc:
+            print(f"error: cannot lock project {root}: {exc}", file=sys.stderr)
+            return 1
+        return install_project(args)
+    finally:
+        os.close(fd)
+
+
+def install_project(args):
     try:
         lay = detect_layout(args)
     except LayoutError as exc:
@@ -1619,6 +1742,10 @@ def main(argv: list[str]) -> int:
         return 1
 
     provider = args.jev_provider
+    jev_verdict, jev_merged = jev_settings_action(lay, provider) if provider else ("", {})
+    pending_jev_settings = (jev_merged if provider and not jev_verdict.startswith(("UNPARSEABLE", "REFUSED"))
+                            else None)
+    jev_blocker = jev_registration_blocker(lay, pending_jev_settings)
     wants_jev = provider in JEV_PROVIDERS or ((args.upgrade or args.dry_run) and (lay.root / lay.detector).exists())
     files = planned_files(lay, empty_queue=True, with_jev=wants_jev)
     try:
@@ -1721,7 +1848,7 @@ def main(argv: list[str]) -> int:
         print(f"Active archive format: {archive_format}.")
         record_format = not os.path.lexists(format_path)
         if archive_format == "legacy" and (args.upgrade or args.dry_run or not installed_already):
-            blocker = ledger_override(lay) or superseded_by or also
+            blocker = jev_blocker or ledger_override(lay) or superseded_by or also
             if verdict.startswith("UNPARSEABLE"):
                 blocker = ".claude/settings.json"
             staging = migration_preflight(lay, files, states, blocker, reader)
@@ -1729,7 +1856,6 @@ def main(argv: list[str]) -> int:
         print(f"Archive format settings need repair. {exc}")
         record_format = False
     if provider:
-        jev_verdict, jev_merged = jev_settings_action(lay, provider)
         print(f"  {jev_verdict:34} {LOCAL_SETTINGS}")
         print(f"  {'':34} └─ {jev_command(lay, provider) if provider != 'off' else 'no Jev hooks registered'}")
 
@@ -1767,6 +1893,10 @@ def main(argv: list[str]) -> int:
         print("Review the staged files before the upgrade writes any live files.")
         return int(bool(blocked))
 
+    if jev_blocker:
+        print(f"Upgrade held by {jev_blocker}. Register the installed detector or disable its hooks before retrying.")
+        return int(archive_format == "native")
+
     # --- write --------------------------------------------------------------
     journal = Journal()
     checking = False
@@ -1799,6 +1929,11 @@ def main(argv: list[str]) -> int:
     failed_compatibility = bool(causes) and checking
     if not causes:
         try:
+            for file in files:
+                if file.get("reviewed"):
+                    for resolved, digest in file["saved_resolutions"].items():
+                        receipt = resolved.with_name("applied.json")
+                        journal.write(receipt, json.dumps({"sha256": digest}) + "\n", backup=False, mode=0o600)
             next_mode = "native" if staging else archive_format
             updated = {**config, "archive_format": next_mode,
                        "components": install_manifest(lay, files, states, manifest)}
@@ -1830,6 +1965,8 @@ def main(argv: list[str]) -> int:
                 journal.write(format_path, json.dumps(updated, indent=2, sort_keys=True) + "\n",
                               backup=not record_format, create_only=record_format,
                               expected=expected[reader.FORMAT_REL])
+                if staging and (lay.root / lay.archive).read_bytes() != original:
+                    raise OSError("the Markdown archive changed during cutover; retained the legacy installation")
         except (OSError, ValueError, RecursionError) as exc:
             causes = [f"cutover failed: {exc}"]
     if causes:

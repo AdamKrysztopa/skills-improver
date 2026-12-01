@@ -103,7 +103,7 @@ def _number(count, noun, plural=None):
 
 def _capture_lines(ledger, queue, start):
     archived = {incident["queue_id"]: incident for drain in ledger.drains for incident in drain["incidents"]}
-    pending = [entry.incident for entry in queue if entry.incident.get("queue_id") not in archived]
+    pending = [incident for incident in queue if incident.get("queue_id") not in archived]
     captures = {**{entry["queue_id"]: entry for entry in pending if "queue_id" in entry}, **archived}
     timed = sum(entry["captured_at"] is not None and
                 (start is None or _utc(entry["captured_at"], "capture time") >= start)

@@ -706,11 +706,12 @@ def encode_record(record) -> bytes:
 
 LEGACY_HEADER = ["id", "rule", "home", "commit", "edges"]
 TABLE_SEPARATOR = re.compile(r":?-{3,}:?")
-ROW_MARKER = re.compile(r"^\s*(?:\|\s*L\d|(?:[-*+]\s+|#{1,6}\s+)(?:\*\*|`)?L\d+(?:\.\d+|[-–]\d+)(?:[:|]|`|\*\*|\s+[—–]))")
+LIST_MARK = r"(?:[-*+]|\d+[.)])"
+ROW_MARKER = re.compile(rf"^\s*(?:\|\s*L\d|(?:{LIST_MARK}|#{{1,6}})\s+(?:\*\*|`)?L\d+(?:\.\d+|[-–]\d+)(?:[:|]|`|\*\*|\s+[—–]))")
 FORMAT_SECTIONS = {"Row format", "Edge vocabulary", "The oscillation rule", "Native JSONL archive (schema 1)"}
-LEGACY_BULLET = re.compile(r"^\s*(?:[-*+]\s+|\d+\.\s+)")
+LEGACY_BULLET = re.compile(rf"^\s*{LIST_MARK}\s+")
 DRAIN_NUMBER = re.compile(r"\bdrain\s+(\d+)\b", re.I)
-NUMBERED_NOTE = re.compile(r"^\s*[-*+]\s+(L\d+\.\d+):")
+NUMBERED_NOTE = re.compile(rf"^\s*{LIST_MARK}\s+(L\d+\.\d+):")
 
 
 def _legacy_rows(text):

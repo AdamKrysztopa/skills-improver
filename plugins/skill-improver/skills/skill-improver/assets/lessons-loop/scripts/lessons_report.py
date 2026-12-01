@@ -1,6 +1,10 @@
-"""Structural counts for Lessons Loop drains."""
+"""Structural counts and local reporting for Lessons Loop drains."""
 
-from lessons_archive import live_rules
+from collections import Counter
+from datetime import date, datetime, time, timezone
+import re
+
+from lessons_archive import ArchiveError, _utc, find_oscillations, live_rules
 
 PROSE = {"skill", "instruction", "reference"}
 CHECKS = {"hook", "test", "ci"}
@@ -43,7 +47,7 @@ def drain_counts(ledger, drain):
     }
 
 
-def publish_summary(ledger, drain, already_published):
+def publish_summary(ledger, drain, already_published, checker="lessons_graph.py"):
     counts = drain_counts(ledger, drain)
     repeat = " (already published)" if already_published else ""
     moved = counts["moves_to_checks"]
@@ -54,5 +58,176 @@ def publish_summary(ledger, drain, already_published):
         f"{counts['applied']} applied · {counts['declined']} declined",
         f"{moved} rules moved from prose to a hook, test, or CI check{companions}",
         f"{counts['recurring']} of {counts['decisions']} decisions recorded a recurrence",
-        f"{len(live_rules(ledger.entries()))} live rules",
+        f"{len(live_rules(ledger.entries()))} live rules · run python3 {checker} report for details",
     ))
+
+
+def _utc_day(day):
+    return datetime.combine(day, time.min, timezone.utc)
+
+
+def drain_time(drain):
+    if drain["provenance"] == "native":
+        return _utc(drain["drained_at"], "publication time")
+    return _utc_day(date.fromisoformat(drain["source"]["date"]))
+
+
+def _activity_window(drains, since):
+    if since is None:
+        selected = drains[-5:]
+        return selected, drain_time(selected[0]) if selected else None, "Latest five drains"
+    if re.fullmatch(r"[0-9]+", since):
+        sequence = int(since)
+        for index, drain in enumerate(drains):
+            if drain["drain_seq"] == sequence:
+                return drains[index:], drain_time(drain), f"From drain {sequence}"
+        raise ArchiveError(f"unknown native drain sequence {sequence}")
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", since):
+        raise ArchiveError("--since expects a native drain sequence or YYYY-MM-DD")
+    try:
+        start = _utc_day(date.fromisoformat(since))
+    except ValueError as exc:
+        raise ArchiveError("--since expects a valid UTC date") from exc
+    return [drain for drain in drains if drain_time(drain) >= start], start, f"From {since} UTC"
+
+
+def _number(count, noun, plural=None):
+    if count == 1:
+        return f"{count} {noun}"
+    return f"{count} {plural or noun + 's'}"
+
+
+def _capture_lines(ledger, queue, start):
+    archived = {incident["queue_id"]: incident for drain in ledger.drains for incident in drain["incidents"]}
+    pending = [entry.incident for entry in queue if entry.incident.get("queue_id") not in archived]
+    captures = {**{entry["queue_id"]: entry for entry in pending if "queue_id" in entry}, **archived}
+    timed = sum(entry["captured_at"] is not None and
+                (start is None or _utc(entry["captured_at"], "capture time") >= start)
+                for entry in captures.values())
+    unknown = sum(entry.get("captured_at") is None for entry in [*archived.values(), *pending])
+    return [
+        f"{_number(timed, 'recorded capture')} in the activity window",
+        f"{len(pending)} pending now · {unknown} with unknown capture time across the ledger and queue",
+    ]
+
+
+def _home_counts(decisions):
+    counts = Counter()
+    for decision in decisions:
+        kinds = {home["kind"] or "unknown" for home in decision["homes"]}
+        if not kinds and decision["disposition"] == "applied":
+            kinds = {"unknown"}
+        counts.update(kinds)
+    return ", ".join(f"{kind} {counts[kind]}" for kind in sorted(counts)) or "none"
+
+
+def work_events(root):
+    from lessons_catch import read_events
+
+    events, invalid = read_events(root)
+    return [event for event in events if event["mode"] == "work"], invalid
+
+
+def applied_versions(ledger):
+    return {decision["rule_key"]: decision for drain in ledger.drains
+            for decision in drain["decisions"] if decision["disposition"] == "applied"}
+
+
+def _catch_lines(ledger, live, root):
+    from lessons_catch import SOURCES
+
+    work, invalid = work_events(root)
+    latest = next((drain for drain in reversed(ledger.drains) if drain["provenance"] == "native"), None)
+    if latest:
+        boundary = drain_time(latest)
+        lines = [f"Since native drain {latest['drain_seq']} at {latest['drained_at']}"]
+    else:
+        boundary = None
+        lines = ["Native drain boundary unavailable. Showing the retained observation range."]
+    if work:
+        times = [_utc(event["at"], "event time") for event in work]
+        lines.append(f"Retained work observations from {min(times).isoformat()} to {max(times).isoformat()}")
+    versions = applied_versions(ledger)
+    counts = {}
+    unmatched = 0
+    for event in work:
+        if boundary is not None and _utc(event["at"], "event time") < boundary:
+            continue
+        key = event["rule_key"]
+        if key not in versions:
+            unmatched += 1
+            continue
+        counts.setdefault(key, Counter())[event["outcome"]] += 1
+    if not counts:
+        lines.append("Coverage unknown · no attributable work observations in this window")
+    for key in sorted(counts, key=lambda rule: versions[rule]["id"]):
+        outcomes = counts[key]
+        catches = outcomes["blocked"] + outcomes["warned"]
+        lines.append(f"{versions[key]['id']} · {_number(catches, 'catch', 'catches')} in "
+                     f"{_number(sum(outcomes.values()), 'eligible evaluation')} "
+                     f"({outcomes['blocked']} blocked, {outcomes['warned']} warned, {outcomes['clear']} clear)")
+    unknown = [version["id"] for key, version in versions.items()
+               if version["id"] in live and key not in counts and
+               any(home["kind"] in SOURCES for home in version["homes"])]
+    if counts and unknown:
+        lines.append("Coverage unknown for live check homes " + ", ".join(sorted(unknown)))
+    if unmatched:
+        lines.append(f"{_number(unmatched, 'evaluation')} outside the archive’s applied versions")
+    if invalid:
+        lines.append(f"{invalid} catch segment(s) could not be read completely")
+    return lines
+
+
+def _label(drain):
+    if drain["provenance"] == "native":
+        return f"Native drain {drain['drain_seq']} · {drain['drained_at'][:10]}"
+    return f"Migrated {drain['source']['date']}"
+
+
+def report(ledger, queue, root, *, since=None, format="text"):
+    selected, start, label = _activity_window(ledger.drains, since)
+    live = {entry.id for entry in live_rules(ledger.entries())}
+    captures = _capture_lines(ledger, queue, start)
+    homes = [
+        f"Decisions by home · {_home_counts(d for drain in selected for d in drain['decisions'])}",
+        f"{_number(len(live), 'live rule')} by home · "
+        f"{_home_counts(d for drain in ledger.drains for d in drain['decisions'] if d['id'] in live)}",
+    ]
+    recurrence = []
+    for drain in selected:
+        summary = drain_counts(ledger, drain)
+        label_row = _label(drain)
+        activity = ("historical capture and drain-entry totals unknown" if summary["drained"] is None
+                    else _number(summary["drained"], "drained entry", "drained entries"))
+        captures.append(f"{label_row} · {activity} · {_number(summary['decisions'], 'decision')}")
+        moves = _number(summary["moves_to_checks"], "move")
+        mixed = f" ({summary['moves_with_prose']} retained prose)" if summary["moves_with_prose"] else ""
+        homes.append(f"{label_row} · {moves} from prose to a hook, test, or CI check{mixed}")
+        recurrence.append(f"{label_row} · {summary['recurring']} of {summary['decisions']} decisions recorded a recurrence")
+    current = []
+    for rule, incidents, migrated in ledger.recurrences():
+        if incidents:
+            action = "review the safeguard" if len(incidents) >= 2 else "watch"
+            current.append(f"{rule.id} · {_number(len(incidents), 'recorded incident')} · {action}")
+        if migrated:
+            current.append(f"{rule.id} · {_number(len(migrated), 'migrated recurrence decision')}")
+    for chain in find_oscillations(ledger.entries()):
+        current.append("Oscillation · " + " reverses ".join(chain))
+    recurrence.extend(current or ["No findings for live rule versions"])
+
+    md = format == "md"
+    title = "# Lessons Loop report" if md else "Lessons Loop report"
+    prefix = "## " if md else ""
+    indent = "- " if md else "  "
+    header = f"{label} · {len(selected)} selected"
+    if start is not None:
+        header += f" · activity starts {start.isoformat()}"
+    sections = (("Captured and drained", captures), ("Homes and moves", homes),
+                ("Recurrence", recurrence), ("Check catches", _catch_lines(ledger, live, root)))
+    parts = [title, "", header]
+    for name, lines in sections:
+        parts.extend(("", prefix + name))
+        if md:
+            parts.append("")
+        parts.extend(indent + line for line in lines)
+    return "\n".join(parts)

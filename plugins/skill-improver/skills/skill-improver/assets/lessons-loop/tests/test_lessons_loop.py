@@ -90,7 +90,8 @@ def make_project(archive_text: str | None, queue_text: str | None) -> Path:
         return dest
 
     place(f"{SCRIPTS_IN_PROJECT}/lessons_graph.py", CHECKER)
-    place(f"{SCRIPTS_IN_PROJECT}/lessons_archive.py", CHECKER.with_name("lessons_archive.py"))
+    for dependency in ("lessons_archive.py", "lessons_catch.py", "lessons_report.py", "lessons_export.py"):
+        place(f"{SCRIPTS_IN_PROJECT}/{dependency}", CHECKER.with_name(dependency))
     place(HOOK_IN_PROJECT, HOOK)
     for rel, text in ((ARCHIVE_IN_PROJECT, archive_text), (QUEUE_IN_PROJECT, queue_text)):
         if text is None:
@@ -122,10 +123,10 @@ def gate(root: Path, *homes: str) -> None:
         settings.write_text(json.dumps({"hooks": {"PreToolUse": [{"hooks": commands}]}}), encoding="utf-8")
 
 
-def run_hook(root: Path):
+def run_hook(root: Path, *, env=None):
     proc = subprocess.run(
         [sys.executable, str(root / HOOK_IN_PROJECT)],
-        env={**os.environ, "CLAUDE_PROJECT_DIR": str(root)},
+        env={**os.environ, "CLAUDE_PROJECT_DIR": str(root), **(env or {})},
         capture_output=True, text=True, cwd=str(root),
     )
     context = ""
@@ -313,6 +314,61 @@ def native_publish_checks():
         record = json.loads(ledger.read_bytes())
         check("publish archives the captured ID and clears the entry",
               record["incidents"][0]["queue_id"] == incident["queue_id"] and "Publish this" not in queue.read_text())
+
+
+def native_observation_checks():
+    print("\nOBSERVATION — personal opt-in, coverage and shareable export")
+    root = make_project(None, "## Open\n")
+    try:
+        with tempfile.TemporaryDirectory() as state:
+            path = (root / ARCHIVE_IN_PROJECT).with_suffix(".jsonl")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            config = root / ".claude/lessons-loop.json"
+            config.parent.mkdir(exist_ok=True)
+            config.write_text('{"archive_format":"native"}\n', encoding="utf-8")
+            rule_key = "private-rule-key-canary"
+            rule_text = "private-rule-text-canary"
+            payload = native_drain(1, [native_decision(1, 1, rule_key, rule_text, ("test", "tests/check.py"))])
+            payload["drained_at"] = "2000-01-01T00:00:00Z"
+            write_jsonl(path, payload)
+            env = {"XDG_STATE_HOME": state, "LESSONS_ARCHIVE": str(path),
+                   "CLAUDE_PROJECT_DIR": str(root), "LESSONS_QUEUE": str(root / QUEUE_IN_PROJECT),
+                   "PYTHONPATH": str(root / SCRIPTS_IN_PROJECT), "LESSONS_LOOP_VERIFY": "1"}
+            bin_dir = root / SCRIPTS_IN_PROJECT
+
+            def cli(*args, environment=env):
+                return subprocess.run([sys.executable, *args], env={**os.environ, **environment},
+                                      cwd=root, capture_output=True, text=True)
+
+            proc, ctx = run_hook(root, env=env)
+            check("SessionStart stays quiet about an opt-out", proc.returncode == 0 and "Catch logging" not in ctx, ctx)
+            opt_in = cli(str(bin_dir / "lessons_catch.py"), "--enable")
+            proc, ctx = run_hook(root, env=env)
+            check("SessionStart announces an opt-in with a live count and report pointer",
+                  opt_in.returncode == 0 and proc.returncode == 0
+                  and sum("Catch logging enabled" in line for line in ctx.splitlines()) == 1
+                  and "1 live rules" in ctx and "lessons_graph.py report" in ctx, opt_in.stderr + ctx)
+            recorder = f"from lessons_catch import record; assert record({rule_key!r}, %r, 'test', 'work')"
+            verify = cli("-c", recorder % "blocked")
+            graph = str(bin_dir / "lessons_graph.py")
+            unknown = cli(graph, "report")
+            check("verification alone leaves report coverage unknown",
+                  verify.returncode == 0 and unknown.returncode == 0 and "Coverage unknown" in unknown.stdout,
+                  verify.stderr + unknown.stdout + unknown.stderr)
+            work = cli("-c", recorder % "clear", environment={**env, "LESSONS_LOOP_VERIFY": "0"})
+            observed = cli(graph, "report")
+            check("work evaluations can record zero catches",
+                  work.returncode == 0 and observed.returncode == 0 and "0 catches in 1 eligible evaluation" in observed.stdout,
+                  work.stderr + observed.stdout + observed.stderr)
+
+            output = root / "export.json"
+            share = cli(graph, "export", "--output", str(output), "--include-catches")
+            raw = output.read_text(encoding="utf-8") if output.is_file() else ""
+            check("export remaps private values and excludes verification",
+                  share.returncode == 0 and rule_key not in raw and rule_text not in raw
+                  and "tests/check.py" not in raw and '"clear": 1' in raw and '"blocked": 0' in raw, share.stderr)
+    finally:
+        shutil.rmtree(root)
 
 
 def native_history_checks():
@@ -668,6 +724,8 @@ def run() -> int:
         native_validation_checks()
         if not owned_by_project("report", "PUBLISH"):
             native_publish_checks()
+            if not ({"hook", "catch", "export"} & OWNED):
+                native_observation_checks()
     # The hook parses the archive through the checker, so its checks run against whichever checker is
     # installed: a project checker the shipped hook cannot read is a broken hook, not a skipped one.
     if not owned_by_project("hook", "HOOK / SESSIONSTART"):

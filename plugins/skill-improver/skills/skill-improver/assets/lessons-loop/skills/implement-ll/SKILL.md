@@ -114,7 +114,9 @@ Real edits, not descriptions of edits. Then:
 - **A changed default:** run something that previously showed the old behaviour.
 - **Prose:** re-read it at the point of use and confirm it says the thing where it is needed.
 
-Run **the project's full gate, in the foreground**, before archiving.
+Run **the project's full gate, in the foreground**, before archiving. Set
+`LESSONS_LOOP_VERIFY=1` for deliberate failures and fixture runs so instrumented
+checks record these outcomes as verification.
 
 ## Step 5 — Publish the drain
 

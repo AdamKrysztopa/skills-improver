@@ -294,15 +294,14 @@ def planned_files(lay: Layout, empty_queue: bool, *, with_jev: bool = False) -> 
          "role": "the graph — one dated section per drain, newest first"},
         {"dest": lay.checker, "src": "scripts/lessons_graph.py", "kind": "code", "part": "checker",
          "role": "the mechanical check — oscillation, recurrence, dangling edges",
-         "legacy": ["legacy/scripts/lessons_graph.v1.4.2.py", "legacy/scripts/lessons_graph.m1.py"],
+         "legacy": ["legacy/scripts/lessons_graph.v1.4.2.py"],
          "couples": f"{lay.tests}/test_lessons_loop.py",
          "constants": {"ARCHIVE_REL": lay.archive, "QUEUE_REL": lay.queue}},
         {"dest": lay.hook, "src": "hooks/session_start_lessons.py", "kind": "code", "part": "hook",
          "role": "the part that removes remembering",
          "legacy": ["legacy/hooks/session_start_lessons.v1.3.1.py",
                     "legacy/hooks/session_start_lessons.v1.4.0.py",
-                    "legacy/hooks/session_start_lessons.v1.4.2.py",
-                    "legacy/hooks/session_start_lessons.m1.py"],
+                    "legacy/hooks/session_start_lessons.v1.4.2.py"],
          "couples": f"{lay.tests}/test_lessons_loop.py",
          "constants": {"SCRIPTS_REL": lay.scripts, "ARCHIVE_REL": lay.archive,
                        "QUEUE_REL": lay.queue}},
@@ -318,7 +317,7 @@ def planned_files(lay: Layout, empty_queue: bool, *, with_jev: bool = False) -> 
          "legacy": ["legacy/tests/test_lessons_loop.v1.3.1.py",
                     "legacy/tests/test_lessons_loop.v1.4.0.py",
                     "legacy/tests/test_lessons_loop.v1.4.1.py",
-                    "legacy/tests/test_lessons_loop.v1.4.2.py", "legacy/tests/test_lessons_loop.m1.py"],
+                    "legacy/tests/test_lessons_loop.v1.4.2.py"],
          "constants": {"ROOT_UP": tests_root_up, "CHECKER_REL": lay.checker,
                        "HOOK_REL": lay.hook, "SKILLS_REL": lay.skills,
                        "TEMPLATE_ARCHIVE_REL": f"{lay.tests}/template-archive.md",
@@ -331,14 +330,18 @@ def planned_files(lay: Layout, empty_queue: bool, *, with_jev: bool = False) -> 
          "kind": "code", "suite": True, "role": "a healthy archive the checker must stay quiet about"},
         {"dest": f"{lay.tests}/template-archive.md", "src": "docs/LESSONS-ARCHIVE.md",
          "kind": "code", "suite": True, "role": "pristine archive — guards the fenced-example defence",
-         "legacy": ["legacy/docs/LESSONS-ARCHIVE.v1.4.2.md", "legacy/docs/LESSONS-ARCHIVE.m1.md"]},
+         "legacy": ["legacy/docs/LESSONS-ARCHIVE.v1.4.2.md"]},
         {"dest": f"{lay.tests}/template-queue.md", "src": "docs/lessons.md",
          "kind": "code", "suite": True, "role": "pristine queue",
          "legacy": ["legacy/docs/lessons.v1.4.2.md"]},
         {"dest": lay.reader, "src": "scripts/lessons_archive.py", "kind": "code", "part": "reader",
-         "role": "shared archive reader and validator", "legacy": ["legacy/scripts/lessons_archive.m1.py"]},
+         "role": "shared archive reader and validator"},
         {"dest": f"{lay.scripts}/lessons_report.py", "src": "scripts/lessons_report.py", "kind": "code",
-         "part": "report", "role": "shared structural counts"},
+         "part": "report", "role": "structural counts and local report"},
+        {"dest": f"{lay.scripts}/lessons_catch.py", "src": "scripts/lessons_catch.py", "kind": "code",
+         "part": "catch", "role": "opt-in local check outcomes"},
+        {"dest": f"{lay.scripts}/lessons_export.py", "src": "scripts/lessons_export.py", "kind": "code",
+         "part": "export", "role": "local export with remapped identifiers"},
     ]
     if with_jev:
         files.append({"dest": lay.detector, "src": "hooks/lesson_detect.py", "kind": "code",
@@ -504,7 +507,7 @@ def injects_archive(lay: Layout, script: str) -> bool:
         proc = subprocess.run(
             [sys.executable, str(lay.root / script)], cwd=str(lay.root), capture_output=True, text=True,
             input=json.dumps({"hook_event_name": "SessionStart", "source": "startup"}), timeout=10,
-            env={**os.environ, "CLAUDE_PROJECT_DIR": str(lay.root), "PYTHONDONTWRITEBYTECODE": "1"})
+            env={**os.environ, "CLAUDE_PROJECT_DIR": str(lay.root), "PYTHONDONTWRITEBYTECODE": "1", "LESSONS_LOOP_VERIFY": "1"})
     except (OSError, subprocess.TimeoutExpired):
         return False
     if proc.returncode != 0:
@@ -942,7 +945,7 @@ def verify(lay: Layout, states: dict[str, str], *, superseded_by: str | None,
     """
     root = lay.root
     env = {**os.environ, "CLAUDE_PROJECT_DIR": str(root),
-           "PYTHONDONTWRITEBYTECODE": "1"}
+           "PYTHONDONTWRITEBYTECODE": "1", "LESSONS_LOOP_VERIFY": "1"}
     causes = []
     suite = f"{lay.tests}/test_lessons_loop.py"
 
@@ -1070,7 +1073,7 @@ def verify_baseline(lay, staging, reader):
     proc = subprocess.run(
         [sys.executable, str(lay.root / lay.checker), "check", "--structure-only"],
         env={**os.environ, "CLAUDE_PROJECT_DIR": str(lay.root), "LESSONS_ARCHIVE": str(baseline),
-             "PYTHONDONTWRITEBYTECODE": "1"}, capture_output=True, text=True,
+             "PYTHONDONTWRITEBYTECODE": "1", "LESSONS_LOOP_VERIFY": "1"}, capture_output=True, text=True,
     )
     if proc.returncode:
         return [f"staged archive failed its structure check (exit {proc.returncode}): {proc.stderr.strip()}"]

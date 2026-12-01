@@ -26,15 +26,16 @@ of the mistake, and make the capture itself something the workflow refuses to sk
 
 ## What gets installed
 
-`scripts/seed_lessons.py` writes all of it. Six artefacts, plus a test suite that proves the
-machinery fires.
+`scripts/seed_lessons.py` installs the workflow and a test suite for the installed tools.
 
 | Artefact | Default path | Role |
 |---|---|---|
 | the queue | `docs/lessons.md` | short-lived working list; **empty is the healthy state** |
-| the graph | `docs/LESSONS-ARCHIVE.md` | one dated section per drain, newest first; the loop's entire memory |
+| the archive | `docs/LESSONS-ARCHIVE.jsonl` | one complete drain per line in native mode |
+| the Markdown ledger | `docs/LESSONS-ARCHIVE.md` | legacy archive and native format reference for fresh installs |
 | the hook | `.claude/hooks/session_start_lessons.py` | injects applied rules + queue depth into every session |
-| the checker | `scripts/lessons_graph.py` | oscillation and recurrence over the edges Claude declared, plus dangling edges; exits 1 |
+| command-line entry point | `scripts/lessons_graph.py` | capture, publish, check, render, report and export |
+| catch recorder | `scripts/lessons_catch.py` | record eligible check outcomes after personal opt-in |
 | capture skill | `.claude/skills/lessons/` | writes one entry and stops |
 | drain skill | `.claude/skills/implement-ll/` | groups, routes, applies, verifies, archives |
 
@@ -50,8 +51,8 @@ roles must stay distinct.
 SEED=<skill-dir>/scripts/seed_lessons.py
 
 python3 "$SEED" --dry-run              # print the plan and the wiring candidates, write nothing
-python3 "$SEED" --seed                 # install, with a short worked example in each file
-python3 "$SEED" --seed-from-session    # install with an empty queue, then YOU populate it
+python3 "$SEED" --seed                 # install a native archive and an empty queue
+python3 "$SEED" --seed-from-session    # install and hand off to the capture skill
 python3 "$SEED" --upgrade              # refresh the machinery, preserve the ledger
 python3 "$SEED" --upgrade --jev-provider openrouter   # optional: Jev-assisted detection
 ```
@@ -59,9 +60,8 @@ python3 "$SEED" --upgrade --jev-provider openrouter   # optional: Jev-assisted d
 Useful overrides: `--root PATH`, `--docs-dir`, `--scripts-dir`, `--tests-dir`.
 
 **Exit 2 means an installation is already there and nothing was written.** Report that to the user
-and offer `--upgrade`, which backs up each code file to `.bak` and never touches the queue or the
-archive. Do not work around it by deleting files first: a half-migrated loop that silently drops
-the archive is the worst possible outcome of this feature.
+and offer `--upgrade`. It backs up replaced code and preserves the existing queue and archive.
+Compatible upgrades activate the native reader after checking the migrated baseline.
 
 ### Upgrading a project seeded by an older version
 
@@ -72,6 +72,10 @@ stored) and what Jev is doing. Then `--upgrade [--jev-provider ...]`.
 
 - **Preserved:** `lessons.md` and `LESSONS-ARCHIVE.md` (never opened for writing), the existing
   SessionStart registration (even a hand-edited command), every other hook, permission and setting.
+- **Archive format:** `.claude/lessons-loop.json` records the active format. The upgrader
+  preserves the Markdown ledger, stages or reuses a matching JSONL baseline, and verifies it
+  against the current Markdown before switching to native mode. Customized bundles and
+  unsupported legacy layouts stay in legacy mode with a reason in the upgrade output.
 - **Layout is read back from the installed hook**, not re-guessed from the directories the project
   has grown since; an install whose hook points somewhere the installer cannot reproduce stops with
   `--docs-dir` guidance and writes nothing.
@@ -82,7 +86,7 @@ stored) and what Jev is doing. Then `--upgrade [--jev-provider ...]`.
   stops with exit 1 and `--docs-dir` guidance: a second, empty ledger is never created. The
   ledger's file names are kept as the filesystem spells them.
 - **A project SessionStart hook that injects the ledger is kept, not doubled.** The installer runs
-  each registered SessionStart script that mentions the ledger, and it counts only if what it
+  each registered SessionStart script that mentions the ledger during an actual upgrade, and it counts only if what it
   injects names the archive's path or cites a rule the archive holds — a comment, a queue counter
   or an archive validator does not. The generated hook is then neither installed nor registered.
 - **Refreshed:** only files that differ. A second run writes nothing. A `.bak` is never overwritten —
@@ -128,6 +132,9 @@ Each entry needs `What happened` (the specific fact, with `path:line` or a quota
 was caught* — frequently the real finding), `Generalises to` (one sentence, as a rule someone
 could follow — this field is the filter), and `Candidate home` (a suggestion, explicitly not a
 decision).
+
+Use the installed `lessons` skill to capture each entry through
+`python3 scripts/lessons_graph.py capture --entry FILE.json` in native mode.
 
 **Do not implement any of them.** Routing happens at the drain, where entries can be grouped;
 implementing one in isolation is the reliable way to land it in the wrong artefact.
@@ -188,6 +195,70 @@ mistake in sight → 0/6 under all three. The nudge lifts capture on a real less
 Claude capture non-lessons. The wording was changed because Claude Code's hook documentation says
 text framed as a system command can trip prompt-injection defences; the data did not show the old
 wording failing. Not measured: the PostToolUseFailure path end to end.
+
+## Recording check outcomes
+
+Capture and drain counts are available from the archive and queue. Check outcome
+logging is personal and off by default. From the project root, run the installed helper.
+
+```sh
+python3 scripts/lessons_catch.py --enable
+python3 scripts/lessons_catch.py
+```
+
+The helper stores its preference beside the catch segments in
+`$XDG_STATE_HOME/lessons-loop/<checkout-key>/`. The fallback is
+`~/.local/state/lessons-loop/<checkout-key>/`. The key comes from the real
+checkout path, so other worktrees and CI runners have separate preferences
+and logs. The state directory must be outside the checkout. Use
+`--config-path` to locate the preference and `--disable` to stop future writes.
+
+Instrument a safeguard at the point where it knows the evaluation is eligible.
+Use the rule version's stable `rule_key`. With the installed scripts directory
+on the import path, call `from lessons_catch import record` and then
+`record(rule_key, outcome, source, mode="work")`. Valid outcomes are `blocked`,
+`warned`, and `clear`. Valid sources are `hook`, `test`, `ci`, and `code`.
+Keep the check's own result independent of the recorder. Set
+`LESSONS_LOOP_VERIFY=1` for deliberate failures and fixture runs.
+
+The daily UTC segments use owner-only files. Reports read the latest 90 UTC
+days and say when a segment could not be read completely. The first write
+to a new daily segment removes expired segments. Verification outcomes are
+available locally for testing the recording path and excluded from work totals
+and exports.
+
+## Reading the report and export
+
+Use `python3 scripts/lessons_graph.py report` for the latest five drains.
+`--since` accepts a native drain sequence or a UTC date, inclusive, and scopes
+archive activity and timed captures. Use `--format md` for Markdown. Live rules
+and current findings use the whole archive. Check coverage has its own window
+starting at the last native publication. In a migrated-only archive, the report
+shows the retained observation range and says the native boundary is unavailable.
+
+| Unit | How it is counted |
+|---|---|
+| Capture | One distinct queue ID with a recorded `captured_at` in the selected window, across the open queue and archive. Adopted entries with unknown times are shown separately across the ledger and queue. |
+| Drain | Counts entries consumed by the selected drains, including entries captured before the window, and shows decisions separately. Historical entries in migrated Markdown have unknown capture and drain-entry totals. |
+| Homes and moves | Counts each decision or live version once per declared home kind. A move from prose to a hook, test, or CI check counts once per source–target pair. Mixed destinations that retain prose remain visible. |
+| Recurrence | The per-drain numerator counts decisions with a resolved recurrence to an earlier drain. The denominator is all decisions in the drain, including declines. Current findings count distinct recorded incidents against a live version and label migrated decision evidence separately. |
+| Eligible evaluation | One recorded instrumented check that reached its decision point during ordinary work. `blocked` and `warned` are catches. `clear` contributes to the number of evaluations. Coverage is unknown without attributable work observations. |
+
+The report's observation cutoff is the retained data present at the time of the
+read. Its first and last work timestamps bound the retained records, which may
+have gaps. Counts describe what was recorded. Comparing recurrence rates or
+drawing conclusions about prevention requires evidence about applicable work
+and coverage beyond this report. For a consenting pilot, check a small sample
+of home assignments, refactor reasons, assessments, and outcomes against the
+local account of what happened.
+
+Use `python3 scripts/lessons_graph.py export --output lessons-share.json` to write
+to a new file. Export schema version 1 uses fresh identifiers in each snapshot.
+Weeks are relative to the UTC day of the first native drain, or to the earliest
+archived day when the native boundary is absent. `--include-catches` adds optional
+work counts by remapped rule, relative week and source, with their observation
+window and coverage. Review the file locally and contact the maintainer to agree
+on submission.
 
 ## Wiring it into the host project
 
@@ -257,9 +328,12 @@ built.
 - [ ] A seeded oscillation and a 2× recurrence both make the checker exit non-zero and print the
       full chain. **Shown, not asserted.**
 - [ ] The SessionStart hook does not report the archive's own format example as data.
-- [ ] The queue file is empty immediately after a drain.
-- [ ] Both skills' descriptions trigger on symptoms, not on the phrase "lessons learned".
-- [ ] Deleting the archive breaks nothing: the hook degrades silently, the checker reports cleanly.
+- [ ] Publication removes only the drained entries. A capture that arrives during the drain stays pending.
+- [ ] Both skills' descriptions trigger on the symptoms that call for them.
+- [ ] A configured native archive that is missing or malformed produces a repair diagnostic.
+      A missing optional legacy ledger leaves the legacy checker clean.
+- [ ] A verification-mode check records an outcome, and reports and exports exclude it
+      from work totals.
 
-The bundled `tests/test_lessons_loop.py` covers all six against the retargeted install; the
-installer runs it. If you adapted anything by hand, run it again afterwards.
+The bundled `tests/test_lessons_loop.py` exercises the installed commands and hook.
+The installer runs it as part of verification.

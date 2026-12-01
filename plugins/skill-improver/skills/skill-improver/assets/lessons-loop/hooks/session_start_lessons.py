@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import sys
 from pathlib import Path
 
@@ -118,11 +119,23 @@ def build_context() -> str:
     advisory = [e for e in live if e.id not in gated]
     mechanical = [e for e in live if e.id in gated]
 
-    if not live and not titles and not repair:
+    logging_enabled = False
+    if not repair:
+        try:
+            from lessons_catch import enabled
+
+            logging_enabled = enabled(root)
+        except (ImportError, AttributeError, OSError, ValueError):
+            pass
+
+    if not live and not titles and not repair and not logging_enabled:
         return ""
 
     out: list[str] = ["## Lessons this project has already learned", ""]
 
+    if logging_enabled:
+        checker = shlex.quote(f"{SCRIPTS_REL}/lessons_graph.py")
+        out.extend((f"Catch logging enabled · {len(live)} live rules · run `python3 {checker} report`", ""))
     if repair:
         out.extend((repair, ""))
     if advisory:

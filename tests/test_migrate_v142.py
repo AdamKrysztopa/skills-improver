@@ -150,15 +150,15 @@ class UpgradeFromV142(MigrationBase):
         self.assertNotIn("- **L1.1**", migrated_hook)
         self.assertEqual((self.root / ARCHIVE).read_bytes(), archive)
 
-    def stage_m1_baseline(self):
+    def stage_verified_baseline(self):
         reader = S.load_archive_reader()
         data = reader.migrate_table((self.root / ARCHIVE).read_bytes()).data
         (self.root / BASELINE).write_bytes(data)
         (self.root / FORMAT).write_text('{"archive_format":"legacy","extra":true}\n', encoding="utf-8")
         return data
 
-    def test_valid_existing_m1_baseline_can_cut_over_without_being_rewritten(self):
-        before = self.stage_m1_baseline()
+    def test_valid_existing_baseline_can_cut_over_without_being_rewritten(self):
+        before = self.stage_verified_baseline()
         mtime = (self.root / BASELINE).stat().st_mtime_ns
         rc, out = self.run_installer("--upgrade")
         self.assertEqual(rc, 0, out)
@@ -187,7 +187,7 @@ class UpgradeFromV142(MigrationBase):
         self.assertTrue((self.root / BASELINE).read_bytes().startswith(before))
 
     def test_changed_legacy_source_does_not_overwrite_the_staged_baseline(self):
-        before = self.stage_m1_baseline()
+        before = self.stage_verified_baseline()
         (self.root / ARCHIVE).write_bytes(self.ledger[ARCHIVE].replace(b"Every environment", b"Each environment"))
         rc, out = self.run_installer("--upgrade")
         self.assertEqual(rc, 0, out)

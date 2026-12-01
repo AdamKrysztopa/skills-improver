@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Check or render a Lessons Loop archive, capture an entry, or publish a drain."""
+"""Capture, publish, check, report on, or export the Lessons Loop archive."""
 
 from __future__ import annotations
 
 import argparse
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -322,13 +323,17 @@ def _row(*values):
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("check", "render", "capture", "pending", "publish"), default="check", nargs="?")
+    parser.add_argument("command", choices=("check", "render", "capture", "pending", "publish", "report", "export"), default="check", nargs="?")
     parser.add_argument("--entry", help="capture JSON file, or - for stdin")
     parser.add_argument("--drain", help="drain candidate JSON file")
     parser.add_argument("--rule", help="render one native decision by display ID or stable key prefix")
     parser.add_argument("--list", action="store_true", help="list parsed decisions")
     parser.add_argument("--structure-only", action="store_true", help="check the archive without failing on findings")
     parser.add_argument("--base", help="require the native archive to preserve its bytes at this Git ref")
+    parser.add_argument("--since", help="report from a native drain sequence or UTC date")
+    parser.add_argument("--format", choices=("text", "md"), help="report presentation (default: text)")
+    parser.add_argument("--output", type=Path, help="write the export to a new file")
+    parser.add_argument("--include-catches", action="store_true", help="include aggregate work check outcomes in the export")
     args = parser.parse_args(argv)
     if args.command != "check" and (args.list or args.structure_only or args.base is not None):
         parser.error("check options require the check command")
@@ -340,9 +345,28 @@ def main(argv: list[str]) -> int:
         parser.error("capture requires --entry FILE")
     if (args.drain is not None) != (args.command == "publish"):
         parser.error("publish requires --drain FILE")
+    if args.command != "report" and (args.since is not None or args.format is not None):
+        parser.error("--since and --format require report")
+    if (args.output is not None) != (args.command == "export"):
+        parser.error("export requires --output FILE")
+    if args.include_catches and args.command != "export":
+        parser.error("--include-catches requires export")
     try:
         root = project_root()
         path, mode = archive.select_archive(root, root / ARCHIVE_REL)
+        if args.command in ("report", "export"):
+            ledger = (archive.read_native(path) if mode == "native"
+                      else archive.migrate_table(path.read_bytes()))
+            if args.command == "report":
+                from lessons_report import report
+
+                _, queue = archive.parse_native_queue(archive.read_queue(queue_path()))
+                print(report(ledger, queue, root, since=args.since, format=args.format or "text"))
+            else:
+                from lessons_export import export
+
+                export(ledger, root, args.output, include_catches=args.include_catches)
+            return 0
         if args.command in ("capture", "pending", "publish"):
             if mode != "native":
                 raise archive.ArchiveError("this command requires a native archive; see the installed legacy workflow")
@@ -359,7 +383,10 @@ def main(argv: list[str]) -> int:
 
                 candidate = archive._json(Path(args.drain).read_text(encoding="utf-8"))
                 ledger, drain, replay = archive.publish(queue, path, candidate, WORKFLOW_VERSION)
-                print(publish_summary(ledger, drain, replay))
+                script = Path(__file__).resolve()
+                checkout = root.resolve()
+                checker = script.relative_to(checkout).as_posix() if script.is_relative_to(checkout) else script.name
+                print(publish_summary(ledger, drain, replay, shlex.quote(checker)))
             return 0
         if mode == "legacy":
             if args.base is not None or args.rule is not None:

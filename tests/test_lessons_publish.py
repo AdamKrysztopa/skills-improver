@@ -235,7 +235,7 @@ sys.exit(lessons_graph.main(["capture", "--entry", sys.argv[2]]))
         self.assertIn("1 rules moved", summary[2])
         self.assertIn("1 retain prose", summary[2])
         self.assertIn("1 of 1 decisions recorded a recurrence", summary[3])
-        self.assertEqual(summary[4], "1 live rules")
+        self.assertIn("1 live rules · run python3 lessons_graph.py report", summary[4])
 
     def test_changed_prefix_at_the_same_sequence_is_rejected(self):
         self.capture("First")

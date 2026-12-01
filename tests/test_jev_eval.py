@@ -145,6 +145,47 @@ class EvalLogTests(unittest.TestCase):
         self.assertEqual(json.loads(target.read_text())["e"], "queue_write")
 
 
+    def test_native_receipt_reaches_the_title_join_through_the_hook_entry_point(self):
+        project = self.tmp / "proj"
+        project.mkdir()
+        queue = project / "lessons.md"
+        queue.write_text("## Open\n", encoding="utf-8")
+        archive = project / "archive.jsonl"
+        archive.touch()
+        assets = SKILL / "assets/lessons-loop"
+        checker = assets / "scripts/lessons_graph.py"
+        hook = assets / "hooks/lesson_detect.py"
+        env = {**os.environ, "CLAUDE_PROJECT_DIR": str(project), "LESSONS_ARCHIVE": str(archive),
+               "LESSONS_QUEUE": str(queue), D.EVAL_ENV: "eval.jsonl", "TMPDIR": str(self.tmp)}
+        cmd = [sys.executable, str(checker), "capture", "--entry", "-"]
+        ok = subprocess.run(cmd, input='{"title":"Cache key","body":"private candidate body"}',
+                            cwd=project, env=env, capture_output=True, text=True, check=True)
+        invalid = subprocess.run(cmd, input="broken JSON", cwd=project, env=env, capture_output=True, text=True)
+        self.assertEqual(invalid.returncode, 2)
+        payload = {"session_id": "s1", "tool_name": "Bash",
+                   "tool_input": {"command": 'python3 "scripts/lessons_graph.py" capture --entry - <<EOF\nprivate candidate body\nEOF'},
+                   "tool_response": {"stdout": ok.stdout, "stderr": "", "interrupted": False}}
+
+        def send(event, **changes):
+            proc = subprocess.run([sys.executable, str(hook), "openrouter"], cwd=project, env=env,
+                                  input=json.dumps({**payload, "hook_event_name": event, **changes}),
+                                  capture_output=True, text=True)
+            self.assertEqual((proc.returncode, proc.stdout), (0, ""))
+
+        send("PostToolUseFailure", error=invalid.stderr)
+        send("PostToolUse", tool_response={"stdout": invalid.stdout})
+        send("PostToolUse", tool_response={"stdout": ok.stdout, "interrupted": True})
+        self.assertFalse((project / "eval.jsonl").exists())
+        send("PostToolUse")
+        records = self.records()
+        self.assertEqual([(r["e"], r["titles"]) for r in records], [("queue_write", ["Cache key"])])
+        self.assertIsNone(D.normalize("PostToolUse", payload))
+        self.assertIsNone(D.normalize("PostToolUseFailure", {**payload, "error": invalid.stderr}))
+        summary = E.summarise([{"e": "nudge", "s": "s1"}, *records], queue)
+        self.assertEqual(summary["followed_entries_waiting"], 1)
+        self.assertEqual(summary["followed_entries_drained"], 0)
+
+
 class ReportTests(unittest.TestCase):
     def write(self, tmp, records):
         path = Path(tmp) / "log.jsonl"

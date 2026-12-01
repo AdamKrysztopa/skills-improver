@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import copy
-from datetime import date, datetime
+from contextlib import contextmanager
+from datetime import date, datetime, timezone
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import stat
+import tempfile
+from typing import NamedTuple
+from uuid import uuid4
 
 EDGES = ("refines", "supersedes", "moves", "recurs", "reverses", "caused-by")
 
@@ -308,17 +313,25 @@ def _headers(record):
         raise ArchiveError("expected a record with schema_version 1")
 
 
+def _incident_times(captured_at, observed_at, published=None):
+    if captured_at is None:
+        if observed_at is not None:
+            raise ArchiveError("an adopted entry with unknown capture time must have unknown observation time")
+        return
+    captured = _utc(captured_at, "captured_at")
+    if published is not None and captured > published:
+        raise ArchiveError("captured_at is after publication")
+    if observed_at is not None and _utc(observed_at, "observed_at") > captured:
+        raise ArchiveError("observed_at is after captured_at")
+
+
 def _incident(incident, published):
     _fields(incident, ("queue_id", "captured_at", "observed_at", "title", "assessment"), ("body",))
     key = _text(incident["queue_id"], "queue_id", pattern=KEY_RE)
     _text(incident["title"], "incident title")
     if "body" in incident:
         _text(incident["body"], "incident body")
-    captured = _utc(incident["captured_at"], "captured_at")
-    if captured > published:
-        raise ArchiveError(f"{key} was captured after publication")
-    if incident["observed_at"] is not None and _utc(incident["observed_at"], "observed_at") > captured:
-        raise ArchiveError(f"{key} was observed after capture")
+    _incident_times(incident["captured_at"], incident["observed_at"], published)
     assessment = incident["assessment"]
     _fields(assessment, ("status", "targets"))
     targets = _ids(assessment["targets"], "assessment target")
@@ -447,7 +460,8 @@ class _Validation:
             self._migrated(drain)
         else:
             if type(sequence) is not int or sequence != self.next_seq:
-                raise ArchiveError(f"expected drain_seq {self.next_seq}, got {sequence!r}")
+                collision = "sequence collision: " if type(sequence) is int and sequence < self.next_seq else ""
+                raise ArchiveError(f"{collision}expected drain_seq {self.next_seq}, got {sequence!r}")
             self.next_seq += 1
             published = _utc(drain["drained_at"], "drained_at")
             if self.last_publication is not None and published < self.last_publication:
@@ -772,3 +786,287 @@ def migrate_table(data: bytes) -> NativeArchive:
     if staged != original:
         raise ArchiveError("shipped table import changed the live-rule projection")
     return ledger
+
+
+CAPTURE_RECEIPT = "LESSONS_CAPTURE_V1"
+QUEUE_ID_FIELDS = ("queue_id", "captured_at", "observed_at")
+QUEUE_COMMENT = "<!-- lessons-loop: "
+OPEN_HEADING = re.compile(r"^##\s+Open\s*$", re.I)
+SECTION_HEADING = re.compile(r"^#{1,2}\s")
+QUEUE_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+
+
+class QueueEntry(NamedTuple):
+    start: int
+    end: int
+    after_title: int
+    incident: dict
+    digest: str
+
+
+def _queue_structure(text):
+    section_end = None
+    headings = []
+    fence = None
+    offset = 0
+    in_open = False
+    for line in text.splitlines(keepends=True):
+        content = line.rstrip("\r\n")
+        end = offset + len(line)
+        marker = QUEUE_FENCE.match(content)
+        if marker:
+            code, suffix = marker.groups()
+            if fence is None:
+                fence = code
+            elif code.startswith(fence) and not suffix.strip():
+                fence = None
+        elif fence is None:
+            if OPEN_HEADING.fullmatch(content):
+                if section_end is not None or in_open:
+                    raise ArchiveError("the queue has more than one ## Open section")
+                in_open = True
+            elif in_open and SECTION_HEADING.match(content):
+                section_end = offset
+                in_open = False
+            elif in_open:
+                title = QUEUE_TITLE_RE.fullmatch(content)
+                if title:
+                    headings.append((offset, end, title[1].strip()))
+        offset = end
+    if in_open and fence is not None:
+        raise ArchiveError("an unclosed code fence in the open queue")
+    if section_end is None and not in_open:
+        raise ArchiveError("the queue needs an ## Open section")
+    return len(text) if in_open else section_end, headings
+
+
+def parse_native_queue(text):
+    end, headings = _queue_structure(text)
+    entries = []
+    known = set()
+    for i, (start, after_title, title) in enumerate(headings):
+        stop = headings[i + 1][0] if i + 1 < len(headings) else end
+        raw_body = text[after_title:stop]
+        first, _, remainder = raw_body.partition("\n")
+        incident = {"title": title}
+        if first.startswith(QUEUE_COMMENT):
+            if not first.rstrip().endswith(" -->"):
+                raise ArchiveError("malformed queue metadata comment")
+            metadata = _json(first.rstrip()[len(QUEUE_COMMENT):-4])
+            _fields(metadata, QUEUE_ID_FIELDS)
+            key = _text(metadata["queue_id"], "queue_id", pattern=KEY_RE)
+            _incident_times(metadata["captured_at"], metadata["observed_at"])
+            if key in known:
+                raise ArchiveError(f"duplicate queue ID {key}")
+            known.add(key)
+            incident.update(metadata)
+            raw_body = remainder
+        if ("queue_id" not in incident and title == "Example — a documented check that was prose, not code"
+                and raw_body.rstrip().endswith("<!-- Delete the example entry above once you have written a real one. -->")):
+            continue
+        body = raw_body.strip("\r\n")
+        if body.strip():
+            incident["body"] = body
+        digest = sha256(text[start:stop].rstrip("\r\n").encode("utf-8"))
+        entries.append(QueueEntry(start, stop, after_title, incident, digest))
+    return end, entries
+
+
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def utc_now():
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+def read_queue(path):
+    try:
+        return path.read_bytes().decode("utf-8")
+    except FileNotFoundError:
+        return "# Lessons — queue\n\n## Open\n"
+    except (OSError, UnicodeError) as exc:
+        raise ArchiveError(f"{path}: {exc}") from exc
+
+
+@contextmanager
+def queue_lock(path):
+    try:
+        import fcntl
+    except ImportError as exc:
+        raise ArchiveError("native queue writes require file locking") from exc
+    path = path.resolve()
+    lock = path.with_name(f".{path.name}.lock")
+    fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "rb") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
+def replace_bytes(path, data):
+    path = path.resolve()
+    mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o600
+    fd, temp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            os.fchmod(handle.fileno(), mode)
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, path)
+        directory = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        Path(temp).unlink(missing_ok=True)
+
+
+def _newline(text):
+    return "\r\n" if "\r\n" in text else "\n"
+
+
+def _metadata_line(metadata, newline):
+    return QUEUE_COMMENT + encode_record(metadata).decode("utf-8").rstrip("\n") + " -->" + newline
+
+
+def capture(queue, payload):
+    _fields(payload, ("title", "body"), ("observed_at",))
+    title = _text(payload["title"], "title").strip()
+    if len(title) > 160 or len(title.splitlines()) != 1:
+        raise ArchiveError("capture title must be one line of at most 160 characters")
+    body = _text(payload["body"], "body").strip("\r\n")
+    observed = payload.get("observed_at")
+    with queue_lock(queue):
+        text = read_queue(queue)
+        end, _ = parse_native_queue(text)
+        newline = _newline(text)
+        captured_at = utc_now()
+        _incident_times(captured_at, observed)
+        metadata = {"queue_id": "q-" + uuid4().hex, "captured_at": captured_at, "observed_at": observed}
+        body = body.replace("\r\n", "\n").replace("\n", newline)
+        block = (
+            f"### {title}{newline}" + _metadata_line(metadata, newline) + newline
+            + body + newline * 2
+        )
+        _, entries = parse_native_queue("## Open\n" + block)
+        if len(entries) != 1 or entries[0].incident.get("body") != body:
+            raise ArchiveError("capture body must stay within one queue entry")
+        prefix = text[:end]
+        if not prefix.endswith(("\r", "\n")):
+            prefix += newline
+        if not prefix.endswith(newline * 2):
+            prefix += newline
+        replace_bytes(queue, (prefix + block + text[end:]).encode("utf-8"))
+    return f"{CAPTURE_RECEIPT} {metadata['queue_id']} {json.dumps(title, ensure_ascii=False)}"
+
+
+def consumed_queue_ids(ledger):
+    return {i["queue_id"] for drain in ledger.drains for i in drain["incidents"]}
+
+
+def pending_titles(queue, ledger):
+    consumed = consumed_queue_ids(ledger)
+    _, entries = parse_native_queue(read_queue(queue))
+    return [e.incident["title"] for e in entries if e.incident.get("queue_id") not in consumed]
+
+
+def pending(queue, archive_path):
+    with queue_lock(queue):
+        ledger = read_native(archive_path)
+        text = read_queue(queue)
+        _, entries = parse_native_queue(text)
+        updated = text
+        newline = _newline(text)
+        for entry in reversed(entries):
+            if "queue_id" in entry.incident:
+                continue
+            metadata = {"queue_id": "q-" + uuid4().hex, "captured_at": None, "observed_at": None}
+            start = entry.after_title
+            separator = "" if text[:start].endswith(("\r", "\n")) else newline
+            updated = updated[:start] + separator + _metadata_line(metadata, newline) + updated[start:]
+        if updated != text:
+            _, entries = parse_native_queue(updated)
+            replace_bytes(queue, updated.encode("utf-8"))
+        consumed = consumed_queue_ids(ledger)
+        entries = [e for e in entries if e.incident["queue_id"] not in consumed]
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "preconditions": {
+                "drain_seq": ledger.next_drain_seq, "archive_sha256": sha256(ledger.data),
+                "queue_digests": {e.incident["queue_id"]: e.digest for e in entries},
+            },
+            "incidents": [e.incident for e in entries],
+        }
+
+
+def _cleanup_queue(queue, text, entries, consumed):
+    updated = text
+    for entry in reversed(entries):
+        if entry.incident.get("queue_id") in consumed:
+            updated = updated[:entry.start] + updated[entry.end:]
+    if updated != text:
+        replace_bytes(queue, updated.encode("utf-8"))
+
+
+def _check_preconditions(preconditions, ledger, incidents, by_id):
+    _fields(preconditions, ("drain_seq", "archive_sha256", "queue_digests"))
+    sequence = preconditions["drain_seq"]
+    _positive(sequence, "precondition drain_seq")
+    if sequence != ledger.next_drain_seq:
+        raise ArchiveError(f"sequence collision: expected drain {sequence}, next is {ledger.next_drain_seq}; "
+                           "refresh with pending and replay against the current prefix")
+    if preconditions["archive_sha256"] != sha256(ledger.data):
+        raise ArchiveError("archive prefix changed; refresh with pending and replay")
+    digests = preconditions["queue_digests"]
+    if not isinstance(digests, dict):
+        raise ArchiveError("queue_digests must be an object")
+    for incident in incidents:
+        if not isinstance(incident, dict):
+            raise ArchiveError("each incident must be an object")
+        key = _text(incident.get("queue_id"), "queue_id", pattern=KEY_RE)
+        selected = by_id.get(key)
+        facts = {k: v for k, v in incident.items() if k != "assessment"}
+        if selected is None or selected.digest != digests.get(key) or selected.incident != facts:
+            raise ArchiveError(f"queue entry {key} changed or is no longer pending; refresh with pending")
+
+
+def publish(queue, archive_path, candidate, workflow_version):
+    _headers(candidate)
+    _fields(candidate, ("schema_version", "model", "preconditions", "incidents", "decisions"),
+            ("related_queue_ids",))
+    identity = {k: v for k, v in candidate.items() if k != "preconditions"}
+    drain_id = sha256(encode_record(identity))
+    with queue_lock(queue):
+        ledger = read_native(archive_path)
+        text = read_queue(queue)
+        _, entries = parse_native_queue(text)
+        existing = next((r for r in ledger.records if r.get("drain_id") == drain_id), None)
+        if existing is not None:
+            _cleanup_queue(queue, text, entries, {i["queue_id"] for i in existing["incidents"]})
+            return ledger, existing, True
+
+        consumed = consumed_queue_ids(ledger)
+        by_id = {e.incident["queue_id"]: e for e in entries
+                 if "queue_id" in e.incident and e.incident["queue_id"] not in consumed}
+        incidents = _list(identity["incidents"], "incidents")
+        if not incidents:
+            raise ArchiveError("a publication needs at least one captured or adopted entry")
+        _check_preconditions(candidate["preconditions"], ledger, incidents, by_id)
+        related = _ids(identity.get("related_queue_ids", []), "related queue_id")
+        if not related <= by_id.keys():
+            raise ArchiveError("related entries must still be pending")
+        sequence = ledger.next_drain_seq
+        decisions = []
+        for ordinal, decision in enumerate(_list(identity["decisions"], "decisions"), 1):
+            _fields(decision, tuple(field for field in DECISION_FIELDS if field != "id"))
+            decisions.append({**decision, "id": f"L{sequence}.{ordinal}"})
+        record = {
+            **identity, "decisions": decisions, "type": "drain", "provenance": "native",
+            "drain_id": drain_id, "drain_seq": sequence, "drained_at": utc_now(), "workflow_version": workflow_version,
+        }
+        published = validate_native(ledger.data + encode_record(record))
+        replace_bytes(archive_path, published.data)
+        _cleanup_queue(queue, text, entries, {i["queue_id"] for i in incidents})
+        return published, record, False

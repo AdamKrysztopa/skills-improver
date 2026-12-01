@@ -71,12 +71,12 @@ def check(name: str, condition: bool, detail: str = "") -> None:
         print(f"  FAIL {name}  {detail}")
 
 
-def run_checker(archive: Path, queue: Path | None = None, *, args=(), root=None):
+def run_checker(archive: Path, queue: Path | None = None, *, args=(), root=None, data=None):
     env = {**os.environ, "LESSONS_ARCHIVE": str(archive)}
     if queue:
         env["LESSONS_QUEUE"] = str(queue)
     return subprocess.run([sys.executable, str(CHECKER), *args], env=env, cwd=root,
-                          capture_output=True, text=True)
+                          input=data, capture_output=True, text=True)
 
 
 def make_project(archive_text: str | None, queue_text: str | None) -> Path:
@@ -277,6 +277,42 @@ def native_checker_checks():
         malformed = run_checker(path, args=("check", "--structure-only"))
         check("assessment and recurrence pairs must agree", malformed.returncode == 2,
               malformed.stdout + malformed.stderr)
+
+
+def native_publish_checks():
+    print("\nPUBLISH — capture reaches the archive")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        ledger, queue = root / "archive.jsonl", root / "lessons.md"
+        ledger.touch()
+        queue.write_text("## Open\n", encoding="utf-8")
+        capture = run_checker(ledger, queue, args=("capture", "--entry", "-"),
+                              data='{"title":"Publish this","body":"A lesson worth recording."}')
+        check("capture emits a receipt", capture.returncode == 0 and capture.stdout.startswith("LESSONS_CAPTURE_V1 "),
+              capture.stderr)
+        if capture.returncode:
+            return
+        staged = run_checker(ledger, queue, args=("pending",))
+        if staged.returncode:
+            check("pending returns the new entry", False, staged.stderr)
+            return
+        snapshot = json.loads(staged.stdout)
+        incident, = snapshot["incidents"]
+        decision = native_decision(1, 1, "verified-rule", "Record the lesson.",
+                                   ("instruction", "CLAUDE.md"), queue_ids=[incident["queue_id"]])
+        del decision["id"]
+        batch = root / "drain.json"
+        batch.write_text(json.dumps({**snapshot, "model": None, "incidents": [
+            {**incident, "assessment": {"status": "none_found", "targets": []}},
+        ], "decisions": [decision]}), encoding="utf-8")
+        publish = run_checker(ledger, queue, args=("publish", "--drain", str(batch)))
+        check("publish prints a five-line summary", publish.returncode == 0 and len(publish.stdout.splitlines()) == 5,
+              publish.stdout + publish.stderr)
+        if publish.returncode:
+            return
+        record = json.loads(ledger.read_bytes())
+        check("publish archives the captured ID and clears the entry",
+              record["incidents"][0]["queue_id"] == incident["queue_id"] and "Publish this" not in queue.read_text())
 
 
 def native_history_checks():
@@ -630,6 +666,8 @@ def run() -> int:
         native_checker_checks()
         native_history_checks()
         native_validation_checks()
+        if not owned_by_project("report", "PUBLISH"):
+            native_publish_checks()
     # The hook parses the archive through the checker, so its checks run against whichever checker is
     # installed: a project checker the shipped hook cannot read is a broken hook, not a skipped one.
     if not owned_by_project("hook", "HOOK / SESSIONSTART"):

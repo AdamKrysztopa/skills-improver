@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check a Lessons Loop archive or render it as Markdown."""
+"""Check or render a Lessons Loop archive, capture an entry, or publish a drain."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from lessons_archive import (
 # --- installer-templated paths (relative to the project root) ---------------
 ARCHIVE_REL = "docs/LESSONS-ARCHIVE.md"
 QUEUE_REL = "docs/lessons.md"
+WORKFLOW_VERSION = "1.5.0"
 # ---------------------------------------------------------------------------
 
 
@@ -275,7 +276,7 @@ def render(entries, ledger=None, rule=None):
         decisions = [d for d in drain["decisions"] if rule is None or d["id"] == rule]
         if not decisions:
             continue
-        _table(heading)
+        _table(heading, native=True)
         for decision in decisions:
             e = by_id[decision["id"]]
             homes = ", ".join(f"{h['path']} ({h['kind'] or 'unknown'})" for h in decision["homes"])
@@ -288,7 +289,7 @@ def render(entries, ledger=None, rule=None):
                         detail += f", {edge['rationale']}"
                     detail += ")"
                 edges.append(f"{kind} {target}{detail}")
-            print(_row(e.id, e.rule, homes, e.commit, ", ".join(edges)))
+            print(_row(e.id, decision["rule_key"], e.rule, homes, e.commit, ", ".join(edges)))
         queue_ids = {queue_id for decision in decisions for queue_id in decision["queue_ids"]}
         matched = [(i["queue_id"], display[t]) for i in drain["incidents"] if i["queue_id"] in queue_ids
                    for t in i["assessment"]["targets"]]
@@ -306,10 +307,13 @@ def render(entries, ledger=None, rule=None):
                   f"(drain `{record['target_drain_id']}`)")
 
 
-def _table(heading):
+def _table(heading, *, native=False):
     print(f"\n## {_cell(heading)}\n")
-    print("| id | rule | home | commit | edges |")
-    print("| --- | --- | --- | --- | --- |")
+    columns = ["id", "rule", "home", "commit", "edges"]
+    if native:
+        columns.insert(1, "rule key")
+    print(_row(*columns))
+    print(_row(*(["---"] * len(columns))))
 
 
 def _row(*values):
@@ -318,21 +322,45 @@ def _row(*values):
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("check", "render"), default="check", nargs="?")
+    parser.add_argument("command", choices=("check", "render", "capture", "pending", "publish"), default="check", nargs="?")
+    parser.add_argument("--entry", help="capture JSON file, or - for stdin")
+    parser.add_argument("--drain", help="drain candidate JSON file")
     parser.add_argument("--rule", help="render one native decision by display ID or stable key prefix")
     parser.add_argument("--list", action="store_true", help="list parsed decisions")
     parser.add_argument("--structure-only", action="store_true", help="check the archive without failing on findings")
     parser.add_argument("--base", help="require the native archive to preserve its bytes at this Git ref")
     args = parser.parse_args(argv)
-    if args.command == "render" and (args.list or args.structure_only or args.base is not None):
+    if args.command != "check" and (args.list or args.structure_only or args.base is not None):
         parser.error("check options require the check command")
     if args.rule is not None and args.command != "render":
         parser.error("--rule requires the render command")
     if args.list and (args.structure_only or args.base is not None):
         parser.error("--list cannot be combined with --structure-only or --base")
+    if (args.entry is not None) != (args.command == "capture"):
+        parser.error("capture requires --entry FILE")
+    if (args.drain is not None) != (args.command == "publish"):
+        parser.error("publish requires --drain FILE")
     try:
         root = project_root()
         path, mode = archive.select_archive(root, root / ARCHIVE_REL)
+        if args.command in ("capture", "pending", "publish"):
+            if mode != "native":
+                raise archive.ArchiveError("this command requires a native archive; see the installed legacy workflow")
+            queue = queue_path()
+            if queue.resolve() == path.resolve() or (queue.exists() and path.exists() and queue.samefile(path)):
+                raise archive.ArchiveError("the queue and the archive must be separate files")
+            if args.command == "capture":
+                source = sys.stdin.read() if args.entry == "-" else Path(args.entry).read_text(encoding="utf-8")
+                print(archive.capture(queue, archive._json(source)))
+            elif args.command == "pending":
+                sys.stdout.buffer.write(archive.encode_record(archive.pending(queue, path)))
+            else:
+                from lessons_report import publish_summary
+
+                candidate = archive._json(Path(args.drain).read_text(encoding="utf-8"))
+                ledger, drain, replay = archive.publish(queue, path, candidate, WORKFLOW_VERSION)
+                print(publish_summary(ledger, drain, replay))
+            return 0
         if mode == "legacy":
             if args.base is not None or args.rule is not None:
                 raise archive.ArchiveError("--base and --rule require a native JSONL archive")
@@ -354,7 +382,7 @@ def main(argv: list[str]) -> int:
         else:
             print("lessons_graph: Git prefix unchecked. Use check --base REF to verify history.")
         return native_check(ledger, structure_only=args.structure_only)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         print(f"lessons_graph: {exc}", file=sys.stderr)
         return 2
 

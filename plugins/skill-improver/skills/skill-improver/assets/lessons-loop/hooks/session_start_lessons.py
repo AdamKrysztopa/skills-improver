@@ -69,10 +69,11 @@ def project_root() -> Path:
     return here.parent.parent.parent
 
 
-def native_queue_titles(root, archive):
+def native_queue_titles(root, archive, ledger=None):
+    queue = Path(os.environ.get("LESSONS_QUEUE") or root / QUEUE_REL)
     try:
-        return archive.parse_legacy_queue(Path(os.environ.get("LESSONS_QUEUE") or root / QUEUE_REL))
-    except UnicodeError:
+        return archive.pending_titles(queue, ledger) if ledger else archive.parse_legacy_queue(queue)
+    except (ValueError, RecursionError):
         return []
 
 
@@ -94,7 +95,7 @@ def build_context() -> str:
             findings = len(archive.find_oscillations(entries)) + sum(
                 len(incidents) >= 2 for _, incidents, _ in ledger.recurrences()
             )
-            titles = native_queue_titles(root, archive)
+            titles = native_queue_titles(root, archive, ledger)
         else:
             import lessons_graph as lg
 

@@ -10,15 +10,13 @@ description: >-
 
 # Drain the lessons queue
 
-Route every open entry to something that binds, archive it with its edges, leave the queue empty.
+Route every entry in the drain snapshot to something that binds and archive its edges.
 
 **Announce:** "Using `implement-ll` to drain `<n>` open lessons."
 
-```
-docs/lessons.md (queue) → graph check → group → route → apply → verify → docs/LESSONS-ARCHIVE.md
-        ↑                                                                            │
-        └──────── appended during work ────── SessionStart injects ───────────────────┘
-```
+Check `archive_format` in `.claude/lessons-loop.json`. Follow the native commands below
+when the format is `native`. With `legacy` or an absent format file, use the Markdown
+steps in Step 5.
 
 **The question for every entry is not "where should this be written down" but "at what moment
 could this have been caught, and what was running at that moment?"**
@@ -30,7 +28,7 @@ python3 scripts/lessons_graph.py     # exits 1 on a finding
 ```
 
 Run this *before* routing anything, not after — its two findings change what you should **do**,
-not merely what you should write.
+not merely what you should write. If the checker exits 2, repair the archive before routing.
 
 **OSCILLATION** (a `reverses` of a `reverses`) is a stop, not an entry. You do not have a lesson;
 you have an unsettled decision wearing a lesson's clothes. Take the whole chain to whatever this
@@ -42,12 +40,22 @@ chain is the argument.
 in the wrong artefact. Record a `moves` edge and say in the report which home failed. Restating it
 in the same artefact guarantees a third occurrence.
 
-Then read **the archive's existing entries for this drain's subject matter**. Half of what a queue
+Run `python3 scripts/lessons_graph.py render` in native mode and read **the
+archive's existing entries for this drain's subject matter**. Use
+`--list` with the checker or read the original Markdown in legacy mode. Half of what a queue
 proposes has been proposed before, and the archive is the only place that says so.
 
 ## Step 2 — Read the whole queue, then group
 
-Read every open entry before routing any of them.
+In native mode take a snapshot before routing.
+
+```sh
+python3 scripts/lessons_graph.py pending > pending.json
+```
+
+Read every entry in the snapshot. Entries from the old queue receive IDs on the first
+snapshot and retain unknown observation and capture times. In legacy mode read the
+whole `## Open` section of `docs/lessons.md`.
 
 Entries are written one at a time by someone who could not see the next four. Several usually
 collapse into one rule — and **the grouped version routes differently from any of its members**,
@@ -108,7 +116,57 @@ Real edits, not descriptions of edits. Then:
 
 Run **the project's full gate, in the foreground**, before archiving.
 
-## Step 5 — Archive and clear
+## Step 5 — Publish the drain
+
+### Native mode
+
+Build `drain.json` with `schema_version: 1`, the snapshot's `preconditions`, the
+selected `incidents`, and the ordered `decisions`. Set `model` to an object with
+`name` and `source` when known, or `null`.
+
+- Copy each selected incident from the snapshot and add an `assessment` with
+  `status` and `targets`. Use `matched` with the stable keys of prior rules that
+  would have caught the incident, `none_found` with an empty list after checking,
+  or `unknown` with an empty list when the evidence is insufficient.
+- For each decision, supply a stable `rule_key` such as a UUID, and assign each
+  selected incident to exactly one decision using `queue_ids`. Give the check
+  the same rule key if it needs to refer to the decision before publication.
+  Include `implementation_revision` when known, otherwise use `null`.
+- For `disposition: "applied"`, supply the `rule`, a `reason` or `null`, and
+  `homes` with one `{ "path": "...", "kind": "..." }` object per artefact.
+  Kinds are `hook`, `test`, `ci`, `code`, `skill`, `instruction` and
+  `reference`. For `disposition: "declined"`, give a `reason`, `rule: null`
+  and `homes: []`.
+- Supply an `edges` list, empty if there are no links. Each edge has a `kind`
+  from the vocabulary below and a `target` stable rule key. For each matching
+  assessment, record the same incident–target pair via the decision's `recurs`
+  edge and its supporting `queue_ids`. A failure-driven `moves` needs
+  `reason: "failure"` and a `recurs` edge to the same target. A proactive
+  relocation uses `reason: "refactor"` and a short `rationale`.
+- Include `related_queue_ids` if the analysis identified related open entries
+  that remain pending. A capture after the snapshot remains available for the
+  next drain.
+
+```sh
+python3 scripts/lessons_graph.py publish --drain drain.json
+```
+
+Publish assigns display IDs and publication metadata, appends the drain, and
+removes its consumed entries. If interrupted, retry with the same candidate.
+If the archive prefix or a selected entry changed, refresh with `pending`,
+revalidate the decisions against the updated state, and replay with the same
+stable keys. Keep the candidate and original queue stanzas until integration.
+If an unmerged drain collides with the updated base, start from that base's exact
+archive bytes. Restore any unconsumed stanzas removed during local publication,
+including their original metadata, while there are no other queue writers. Run
+`pending` again, revalidate the candidate and publish with the same stable keys.
+
+Edges are a closed vocabulary: `refines`, `supersedes`, `moves`, `recurs`, `reverses`, `caused-by`.
+Two rules that appear to contradict each other are almost always one conditional rule whose
+condition nobody wrote down — find the condition and record one `refines`/`supersedes` row naming
+it, not a flip.
+
+### Legacy mode
 
 Move **every** entry from the queue to `docs/LESSONS-ARCHIVE.md`, newest drain section first:
 
@@ -123,10 +181,7 @@ Move **every** entry from the queue to `docs/LESSONS-ARCHIVE.md`, newest drain s
 The rule sentence is what gets injected into every future session — it is the entire memory of the
 loop. If it needs the original queue entry to make sense, it is not finished.
 
-Edges are a closed vocabulary: `refines`, `supersedes`, `moves`, `recurs`, `reverses`, `caused-by`.
-Two rules that appear to contradict each other are almost always one conditional rule whose
-condition nobody wrote down — find the condition and record one `refines`/`supersedes` row naming
-it, not a flip.
+
 
 Then: `docs/lessons.md` ends **empty**. Declined entries are archived with their reason, not left
 behind. **Nothing is carried across two drains** — an entry that survives one is an entry nobody
@@ -141,7 +196,8 @@ One table of what landed where. Then say plainly what was escalated and which ho
 was declined and why, and any oscillation surfaced as a decision to settle rather than a rule that
 was written.
 
-Then answer this, and record the answer in the drain section:
+For native drains, the per-incident assessments already record the answer.
+For legacy drains, put the answer to this question in the drain section.
 
 > **Which of this cycle's defects would a rule already in the archive have caught?**
 

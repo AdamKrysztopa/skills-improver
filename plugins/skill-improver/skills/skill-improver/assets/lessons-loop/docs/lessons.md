@@ -11,8 +11,18 @@ into a rule.
 intends to implement, and a queue with permanent residents stops being read. Either implement it,
 or decline it in the archive with the reason.
 
-Entries are drained by the `implement-ll` skill and land in `LESSONS-ARCHIVE.md`. Ids (`L<drain>.<n>`)
-are assigned at drain time — don't number entries here.
+The active format is recorded in `.claude/lessons-loop.json`. In native mode, capture with
+`python3 scripts/lessons_graph.py capture --entry FILE.json` and drain with the
+`implement-ll` skill. A capture file has a `title`, a Markdown `body` and an optional UTC
+`observed_at`. Omit the observation time or use `null` if you do not know it.
+
+The command assigns a permanent queue ID and records the capture time in an HTML comment
+under the title. Capture, snapshot adoption and publication share the queue's sibling lock
+file. Keep the lock file in place while the workflow runs. The publisher clears the entries
+the drain consumed, including when a retry finishes an interrupted cleanup.
+
+In legacy mode, append the entry below `## Open` and drain into `LESSONS-ARCHIVE.md`.
+The legacy skills assign display IDs at drain time.
 
 ## Entry format
 
@@ -42,7 +52,7 @@ A queue padded with those is a queue nobody drains.
 
 ## Open
 
-<!-- Append entries below. After a drain this section is empty again. -->
+<!-- The native capture command adds entries here. In legacy mode, append below. -->
 
 ### Example — a documented check that was prose, not code
 

@@ -46,7 +46,7 @@ class UpgradeFromV142(MigrationBase):
                               cwd=self.root, env=self.env({"CLAUDE_PROJECT_DIR": str(self.root), **env}),
                               capture_output=True, text=True, check=True).stdout
 
-    def test_upgrade_stages_the_baseline_and_preserves_ledger_and_hook_output(self):
+    def test_upgrade_activates_the_baseline_and_preserves_ledger_and_hook_rules(self):
         (self.root / ARCHIVE).chmod(0o600)
         original = self.run_host(HOOK)
         settings = (self.root / ".claude/settings.json").read_bytes()
@@ -54,8 +54,13 @@ class UpgradeFromV142(MigrationBase):
         self.assertEqual(rc, 0, out)
         self.assert_ledger_intact()
         self.assertEqual((self.root / ".claude/settings.json").read_bytes(), settings)
-        self.assertEqual(self.run_host(HOOK), original)
-        self.assertEqual(json.loads((self.root / FORMAT).read_bytes())["archive_format"], "legacy")
+        old_context = json.loads(original)["hookSpecificOutput"]["additionalContext"]
+        current_context = json.loads(self.run_host(HOOK))["hookSpecificOutput"]["additionalContext"]
+        self.assertEqual([line for line in current_context.splitlines() if line.startswith("- **")],
+                         [line for line in old_context.splitlines() if line.startswith("- **")])
+        self.assertIn(BASELINE, current_context)
+        self.assertNotIn("Example —", current_context)
+        self.assertEqual(json.loads((self.root / FORMAT).read_bytes())["archive_format"], "native")
         baseline = self.root / BASELINE
         self.assertEqual(stat.S_IMODE(baseline.stat().st_mode), 0o600)
         record, = map(json.loads, baseline.read_bytes().splitlines())
@@ -145,12 +150,62 @@ class UpgradeFromV142(MigrationBase):
         self.assertNotIn("- **L1.1**", migrated_hook)
         self.assertEqual((self.root / ARCHIVE).read_bytes(), archive)
 
-    def test_changed_legacy_source_does_not_overwrite_the_staged_baseline(self):
+    def stage_m1_baseline(self):
+        reader = S.load_archive_reader()
+        data = reader.migrate_table((self.root / ARCHIVE).read_bytes()).data
+        (self.root / BASELINE).write_bytes(data)
+        (self.root / FORMAT).write_text('{"archive_format":"legacy","extra":true}\n', encoding="utf-8")
+        return data
+
+    def test_valid_existing_m1_baseline_can_cut_over_without_being_rewritten(self):
+        before = self.stage_m1_baseline()
+        mtime = (self.root / BASELINE).stat().st_mtime_ns
         rc, out = self.run_installer("--upgrade")
         self.assertEqual(rc, 0, out)
-        before = (self.root / BASELINE).read_bytes()
+        self.assertEqual(json.loads((self.root / FORMAT).read_bytes()), {"archive_format": "native", "extra": True})
+        self.assertEqual((self.root / BASELINE).read_bytes(), before)
+        self.assertEqual((self.root / BASELINE).stat().st_mtime_ns, mtime)
+        self.assert_ledger_intact()
+
+        entry = self.root / "entry.json"
+        entry.write_text('{"title":"A new capture after migration","body":"Record the observed failure."}',
+                         encoding="utf-8")
+        receipt = self.run_host(CHECKER, "capture", "--entry", str(entry))
+        pending = json.loads(self.run_host(CHECKER, "pending"))
+        self.assertEqual(pending["preconditions"]["drain_seq"], 2)
+        incident = pending["incidents"][-1]
+        self.assertIn(incident["queue_id"], receipt)
+        batch = self.root / "batch.json"
+        batch.write_text(json.dumps({**pending, "model": None, "incidents": [{
+            **incident, "assessment": {"status": "none_found", "targets": []},
+        }], "decisions": [{
+            "rule_key": "new-rule", "disposition": "applied", "rule": "Record observation time.",
+            "reason": None, "homes": [{"kind": "instruction", "path": "CLAUDE.md"}],
+            "implementation_revision": None, "edges": [], "queue_ids": [incident["queue_id"]],
+        }]}), encoding="utf-8")
+        self.assertIn("Drain 2", self.run_host(CHECKER, "publish", "--drain", str(batch)))
+        self.assertTrue((self.root / BASELINE).read_bytes().startswith(before))
+
+    def test_changed_legacy_source_does_not_overwrite_the_staged_baseline(self):
+        before = self.stage_m1_baseline()
         (self.root / ARCHIVE).write_bytes(self.ledger[ARCHIVE].replace(b"Every environment", b"Each environment"))
         rc, out = self.run_installer("--upgrade")
         self.assertEqual(rc, 0, out)
         self.assertIn("differs from", out)
         self.assertEqual((self.root / BASELINE).read_bytes(), before)
+        self.assertEqual(json.loads((self.root / FORMAT).read_bytes())["archive_format"], "legacy")
+
+    def test_source_change_after_verified_install_prevents_cutover_and_rolls_back(self):
+        before = snapshot(self.root)
+        changed = before[ARCHIVE] + b"\nA concurrent edit.\n"
+
+        def change_source(*args, **kwargs):
+            (self.root / ARCHIVE).write_bytes(changed)
+            return []
+
+        with mock.patch.object(S, "verify", side_effect=change_source):
+            rc, out = self.run_installer("--upgrade")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("changed after migration preflight", out)
+        before[ARCHIVE] = changed
+        self.assertEqual(snapshot(self.root), before)

@@ -71,9 +71,10 @@ _No drains yet._
 
 The JSONL archive has the same basename as this file with the extension `.jsonl`.
 The active format is set by `archive_format` in `.claude/lessons-loop.json`.
-Fresh installs and upgrades in M1 keep `legacy` active. A supported upgrade can stage a
-JSONL baseline while the existing skills continue to use Markdown. Keep both Markdown
-files as they are during the upgrade.
+Fresh installs and compatible upgrades activate `native`. The upgrader validates
+the native baseline against the current Markdown archive before activating it.
+An upgrade preserves the original Markdown archive and queue. Check the installed
+format before choosing the capture and drain commands.
 
 Run these commands from the project root to inspect a staged or native archive.
 
@@ -125,7 +126,8 @@ prefix is reserved for imported rule keys. Native keys use a different form from
   one decision in one drain. List typed `edges` using stable rule keys as targets.
 
 An incident has a `queue_id`, a `title`, a UTC `captured_at` and an `observed_at`
-timestamp or `null`. It can carry its Markdown `body`. Its `assessment` has a `status`
+timestamp or `null`. An entry adopted from the legacy queue has `null` for both
+timestamps. An incident can carry its Markdown `body`. Its `assessment` has a `status`
 of `matched`, `none_found` or `unknown`, and a `targets` list of rule keys. A match needs
 at least one target. The two other statuses have empty target lists.
 
@@ -183,3 +185,40 @@ legacy edge problems while preserving the original Markdown bytes. Duplicate IDs
 unaccounted rows, unsupported layouts and customized readers or writers hold the
 migration in legacy mode. If an existing staged baseline differs from the current
 Markdown archive, the upgrader reports the difference and preserves both files.
+
+
+### Capture, publication, and replay
+
+`capture --entry FILE.json` accepts a JSON object with `title`, `body` and optional
+`observed_at`. Use `--entry -` to send JSON on stdin. The successful receipt contains
+the queue ID and JSON-encoded title.
+
+`pending` emits JSON with `schema_version`, `incidents` and `preconditions`.
+The preconditions give the next `drain_seq`, the SHA-256 `archive_sha256` of the
+current byte prefix, and `queue_digests` keyed by queue ID. Each queue digest covers
+the entry text up to its separating line breaks. The snapshot adopts older entries
+under the lock before returning them.
+
+For `publish --drain FILE.json`, use the candidate fields in the installed
+`implement-ll` skill. Its drain ID is the SHA-256 of the UTF-8 candidate with
+`preconditions` omitted, object keys sorted, compact JSON separators, Unicode
+characters preserved and a final line feed. Publication assigns the display
+IDs, sequence, timestamp and workflow version. If an interruption occurs after
+the append, retrying the same candidate removes any remaining consumed entries by
+ID. Pending reads already hide those entries.
+
+Keep the candidate and the original selected queue stanzas locally until an
+unmerged drain is integrated. If sequences collide, run `check --base REF` against
+the integration base and recover the unmerged drain as follows.
+
+1. Work from the updated base archive. Keep its exact bytes and set aside the
+   conflicting local suffix.
+2. Recover any selected entries that are still pending. If local publication
+   removed a stanza, restore its saved Markdown and metadata while the queue
+   has no other writer. Entries already consumed on the base require a new
+   routing decision for the remaining work.
+3. Run `pending` again and replace the candidate's preconditions. Revalidate
+   the incident data, assessments and targets. Preserve the stable rule keys
+   and queue IDs for the replayed work.
+4. Run `publish` and check against the same base again. A new display sequence
+   is assigned on the updated prefix.

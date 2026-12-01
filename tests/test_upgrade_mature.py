@@ -79,6 +79,8 @@ class EditedCheckerWithoutLayoutConstants(MigrationBase):
     def setUp(self):
         super().setUp()
         self.seed_fresh(self.root)
+        (self.root / "docs/LESSONS-ARCHIVE.jsonl").unlink()
+        (self.root / ".claude/lessons-loop.json").write_text('{"archive_format":"legacy"}\n')
         (self.root / "docs/LESSONS-ARCHIVE.md").write_text(mature_archive())
         checker = self.root / CHECKER
         checker.write_text(drain_edited(checker.read_text(), "docs/LESSONS-ARCHIVE.md", "docs/lessons.md"))

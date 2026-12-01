@@ -104,6 +104,38 @@ def _tool_key(tool: str, tool_input: dict, cwd: object) -> tuple[str, str]:
     return redact(f"{tool}:{target}", 200), target
 
 
+_CAPTURE_COMMAND = re.compile(r"""(?:^|[\s/'"])lessons_graph\.py['"]?\s+capture(?:\s|$)""")
+_CAPTURE_RECEIPT = re.compile(r"LESSONS_CAPTURE_V1 q-[0-9a-f]{32} (.{2,962})")
+
+
+def is_capture_command(payload):
+    tool_input = payload.get("tool_input")
+    if payload.get("tool_name") != "Bash" or not isinstance(tool_input, dict):
+        return False
+    command = tool_input.get("command")
+    return isinstance(command, str) and _CAPTURE_COMMAND.search(command) is not None
+
+
+def capture_title(payload):
+    result = payload.get("tool_response")
+    if isinstance(result, dict):
+        if result.get("interrupted") or result.get("exitCode", 0) != 0:
+            return None
+        result = result.get("stdout")
+    if not isinstance(result, str):
+        return None
+    match = _CAPTURE_RECEIPT.fullmatch(result.rstrip("\r\n"))
+    if not match:
+        return None
+    try:
+        title = json.loads(match[1])
+    except ValueError:
+        return None
+    if isinstance(title, str) and 1 <= len(title) <= 160 and len(title.splitlines()) == 1:
+        return title
+    return None
+
+
 def normalize(event: str, payload: dict) -> dict | None:
     """Reduce a hook payload to the compact event Jev sees, or None to skip it.
 
@@ -121,6 +153,8 @@ def normalize(event: str, payload: dict) -> dict | None:
             return None
         return {"k": "prompt", "text": redact(prompt.strip(), 300)}
 
+    if is_capture_command(payload):
+        return None
     tool = payload.get("tool_name")
     tool_input = payload.get("tool_input")
     if not isinstance(tool, str) or not isinstance(tool_input, dict):
@@ -557,12 +591,19 @@ def run(event: str, payload: dict, provider: str, *, env: dict, project_dir: Pat
         The hook's JSON output, or None when there is nothing to say. Without writable state
         the caps cannot be enforced, so the detector stays inactive rather than call unbounded.
     """
+    session = re.sub(r"[^\w.-]", "_", str(payload.get("session_id") or "nosession"))[:64]
+    if is_capture_command(payload):
+        if event == "PostToolUse" and env.get(EVAL_ENV):
+            title = capture_title(payload)
+            if title:
+                eval_logger(env, project_dir, session[:36], now)({"e": "queue_write", "titles": [redact(title, 80)]})
+        return None
+
     key = find_key(provider, env, project_dir)
     ev = normalize(event, payload) if key else None
     if ev is None:
         return None
     ev = _scrub(ev, key)
-    session = re.sub(r"[^\w.-]", "_", str(payload.get("session_id") or "nosession"))[:64]
     path = state_dir / (session + ".json")
     with locked(path) as ok:
         if not ok:

@@ -6,10 +6,10 @@ two skills — adapted to the host project's directory conventions. Optionally a
 seventh: Jev-assisted lesson detection (see --jev-provider).
 
     python3 seed_lessons.py --dry-run            # print the plan, change nothing
-    python3 seed_lessons.py --seed               # install, files empty + a worked example
+    python3 seed_lessons.py --seed               # install a native archive and empty queue
     python3 seed_lessons.py --seed-from-session  # install with an empty queue, to be
                                                  # populated from the session transcript
-    python3 seed_lessons.py --upgrade            # refresh the machinery, preserve the ledger
+    python3 seed_lessons.py --upgrade            # refresh the machinery and activate native mode when compatible
     python3 seed_lessons.py --seed --jev-provider openrouter   # + Jev-assisted detection
 
 The queue and the archive are DATA. They are created when absent and never
@@ -294,29 +294,31 @@ def planned_files(lay: Layout, empty_queue: bool, *, with_jev: bool = False) -> 
          "role": "the graph — one dated section per drain, newest first"},
         {"dest": lay.checker, "src": "scripts/lessons_graph.py", "kind": "code", "part": "checker",
          "role": "the mechanical check — oscillation, recurrence, dangling edges",
-         "legacy": ["legacy/scripts/lessons_graph.v1.4.2.py"],
+         "legacy": ["legacy/scripts/lessons_graph.v1.4.2.py", "legacy/scripts/lessons_graph.m1.py"],
          "couples": f"{lay.tests}/test_lessons_loop.py",
          "constants": {"ARCHIVE_REL": lay.archive, "QUEUE_REL": lay.queue}},
         {"dest": lay.hook, "src": "hooks/session_start_lessons.py", "kind": "code", "part": "hook",
          "role": "the part that removes remembering",
          "legacy": ["legacy/hooks/session_start_lessons.v1.3.1.py",
                     "legacy/hooks/session_start_lessons.v1.4.0.py",
-                    "legacy/hooks/session_start_lessons.v1.4.2.py"],
+                    "legacy/hooks/session_start_lessons.v1.4.2.py",
+                    "legacy/hooks/session_start_lessons.m1.py"],
          "couples": f"{lay.tests}/test_lessons_loop.py",
          "constants": {"SCRIPTS_REL": lay.scripts, "ARCHIVE_REL": lay.archive,
                        "QUEUE_REL": lay.queue}},
         {"dest": f"{lay.skills}/lessons/SKILL.md", "src": "skills/lessons/SKILL.md",
          "kind": "code", "part": "lessons", "role": "capture — writes one entry and stops",
-         "legacy": ["legacy/skills/lessons/SKILL.v1.2.0.md"]},
+         "legacy": ["legacy/skills/lessons/SKILL.v1.2.0.md", "legacy/skills/lessons/SKILL.v1.4.2.md"]},
         {"dest": f"{lay.skills}/implement-ll/SKILL.md",
          "src": "skills/implement-ll/SKILL.md", "kind": "code", "part": "implement-ll",
-         "role": "drain — group, route, apply, verify, archive"},
+         "role": "drain — group, route, apply, verify, archive",
+         "legacy": ["legacy/skills/implement-ll/SKILL.v1.4.2.md"]},
         {"dest": f"{lay.tests}/test_lessons_loop.py", "src": "tests/test_lessons_loop.py",
          "kind": "code", "suite": True, "role": "proves the checker and hook actually fire",
          "legacy": ["legacy/tests/test_lessons_loop.v1.3.1.py",
                     "legacy/tests/test_lessons_loop.v1.4.0.py",
                     "legacy/tests/test_lessons_loop.v1.4.1.py",
-                    "legacy/tests/test_lessons_loop.v1.4.2.py"],
+                    "legacy/tests/test_lessons_loop.v1.4.2.py", "legacy/tests/test_lessons_loop.m1.py"],
          "constants": {"ROOT_UP": tests_root_up, "CHECKER_REL": lay.checker,
                        "HOOK_REL": lay.hook, "SKILLS_REL": lay.skills,
                        "TEMPLATE_ARCHIVE_REL": f"{lay.tests}/template-archive.md",
@@ -329,17 +331,20 @@ def planned_files(lay: Layout, empty_queue: bool, *, with_jev: bool = False) -> 
          "kind": "code", "suite": True, "role": "a healthy archive the checker must stay quiet about"},
         {"dest": f"{lay.tests}/template-archive.md", "src": "docs/LESSONS-ARCHIVE.md",
          "kind": "code", "suite": True, "role": "pristine archive — guards the fenced-example defence",
-         "legacy": ["legacy/docs/LESSONS-ARCHIVE.v1.4.2.md"]},
+         "legacy": ["legacy/docs/LESSONS-ARCHIVE.v1.4.2.md", "legacy/docs/LESSONS-ARCHIVE.m1.md"]},
         {"dest": f"{lay.tests}/template-queue.md", "src": "docs/lessons.md",
-         "kind": "code", "suite": True, "role": "pristine queue"},
+         "kind": "code", "suite": True, "role": "pristine queue",
+         "legacy": ["legacy/docs/lessons.v1.4.2.md"]},
         {"dest": lay.reader, "src": "scripts/lessons_archive.py", "kind": "code", "part": "reader",
-         "role": "shared archive reader and validator"},
+         "role": "shared archive reader and validator", "legacy": ["legacy/scripts/lessons_archive.m1.py"]},
+        {"dest": f"{lay.scripts}/lessons_report.py", "src": "scripts/lessons_report.py", "kind": "code",
+         "part": "report", "role": "shared structural counts"},
     ]
     if with_jev:
         files.append({"dest": lay.detector, "src": "hooks/lesson_detect.py", "kind": "code",
                       "role": "Jev-assisted detection — Jev scores, Claude still writes the lesson",
                       "legacy": ["legacy/hooks/lesson_detect.v1.3.0.py",
-                                 "legacy/hooks/lesson_detect.v1.3.1.py"]})
+                                 "legacy/hooks/lesson_detect.v1.3.1.py", "legacy/hooks/lesson_detect.v1.4.2.py"]})
     return files
 
 
@@ -964,6 +969,9 @@ def verify(lay: Layout, states: dict[str, str], *, superseded_by: str | None,
     print(f"[exit {proc.returncode}]" + (" — findings in this project's archive are the next drain's work, "
                                          "not an install failure" if proc.returncode == 1 else ""))
 
+    if states[lay.checker] != "customised" and proc.returncode == 2:
+        causes.append(f"{lay.checker} could not read the active archive")
+
     if superseded_by:
         print(f"\n--- the SessionStart hook: {superseded_by} is this project's own and already injects "
               "the ledger; not run here ---")
@@ -1028,33 +1036,35 @@ def migration_preflight(lay, files, states, blocker, reader):
         return None
     try:
         contained(lay.root, str(baseline.relative_to(lay.root)), "native archive")
-        original = source.read_bytes()
+        files_by_dest = {f["dest"]: f for f in files}
+        original = (render(lay, files_by_dest[lay.archive]).encode("utf-8")
+                    if states[lay.archive] == "create" else source.read_bytes())
+        queue = (render(lay, files_by_dest[lay.queue]) if states[lay.queue] == "create"
+                 else reader.read_queue(lay.root / lay.queue))
+        reader.parse_native_queue(queue)
         ledger = reader.migrate_table(original)
         diagnostics = list(ledger.diagnostics())
         for message in diagnostics[:REPORT_LINES]:
             print(f"  MIGRATION    {message}")
         if len(diagnostics) > REPORT_LINES:
             print(f"  … {len(diagnostics) - REPORT_LINES} more migration diagnostic(s)")
-        if os.path.lexists(baseline):
-            if baseline.is_symlink() or baseline.read_bytes() != ledger.data:
-                print(f"Native migration held in legacy mode. {baseline.relative_to(lay.root)} "
-                      f"differs from the baseline for the current Markdown archive.")
-            else:
-                print("Native migration already staged. Active archive format remains legacy.")
+        create = not os.path.lexists(baseline)
+        if not create and (baseline.is_symlink() or baseline.read_bytes() != ledger.data):
+            print(f"Native migration held in legacy mode. {baseline.relative_to(lay.root)} "
+                  "differs from the baseline for the current Markdown archive. "
+                  "Review and move the staged file aside before retrying.")
             return None
-    except (LayoutError, OSError, reader.ArchiveError) as exc:
+    except (LayoutError, OSError, ValueError, RecursionError) as exc:
         print(f"Native migration held in legacy mode. {exc}")
         return None
-    if not ledger.drains:
-        print("Native migration found an empty Markdown archive.")
-        return None
-    print(f"Native migration can stage {len(ledger.drains)} drain(s) and "
+    print(f"Native cutover ready with {len(ledger.drains)} migrated drain(s) and "
           f"{len(ledger.entries())} decision(s) at {baseline.relative_to(lay.root)}.")
-    return baseline, ledger.data, original
+    return baseline, ledger.data, original, create
 
 
-def verify_baseline(lay, staging):
-    baseline, data, original = staging
+def verify_baseline(lay, staging, reader):
+    baseline, data, original, _ = staging
+    reader.parse_native_queue(reader.read_queue(lay.root / lay.queue))
     if (lay.root / lay.archive).read_bytes() != original or baseline.read_bytes() != data:
         return ["the archive changed after migration preflight"]
     proc = subprocess.run(
@@ -1064,6 +1074,8 @@ def verify_baseline(lay, staging):
     )
     if proc.returncode:
         return [f"staged archive failed its structure check (exit {proc.returncode}): {proc.stderr.strip()}"]
+    if (lay.root / lay.archive).read_bytes() != original or baseline.read_bytes() != data:
+        return ["the archive changed during cutover verification"]
     return []
 
 
@@ -1074,11 +1086,11 @@ def main(argv: list[str]) -> int:
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--seed", action="store_true",
-                      help="install with the files empty and a worked example in each")
+                      help="install a native archive and an empty queue")
     mode.add_argument("--seed-from-session", action="store_true",
                       help="install with an empty queue, to be populated from the transcript")
     mode.add_argument("--upgrade", action="store_true",
-                      help="refresh generated assets and stage a supported Markdown archive as JSONL")
+                      help="refresh generated assets and activate JSONL for compatible installations")
     p.add_argument("--jev-provider", choices=("off", *JEV_PROVIDERS),
                    help="enable Jev-assisted lesson detection through this provider, or `off` to "
                         "remove it; omitted = leave as is (a fresh install is off)")
@@ -1104,7 +1116,7 @@ def main(argv: list[str]) -> int:
 
     provider = args.jev_provider
     wants_jev = provider in JEV_PROVIDERS or (args.upgrade and (lay.root / lay.detector).exists())
-    files = planned_files(lay, empty_queue=args.seed_from_session, with_jev=wants_jev)
+    files = planned_files(lay, empty_queue=True, with_jev=wants_jev)
     try:
         for f in files:
             contained(lay.root, f["dest"], "destination")
@@ -1171,8 +1183,11 @@ def main(argv: list[str]) -> int:
         archive_format = reader.archive_format(lay.root)
         print(f"Active archive format: {archive_format}.")
         record_format = not os.path.lexists(format_path)
-        if archive_format == "legacy" and installed_already and (args.upgrade or args.dry_run):
-            staging = migration_preflight(lay, files, states, superseded_by or also, reader)
+        if archive_format == "legacy" and (args.upgrade or args.dry_run or not installed_already):
+            blocker = superseded_by or also
+            if verdict.startswith("UNPARSEABLE"):
+                blocker = ".claude/settings.json"
+            staging = migration_preflight(lay, files, states, blocker, reader)
     except (LayoutError, reader.ArchiveError) as exc:
         print(f"Archive format settings need repair. {exc}")
         record_format = False
@@ -1213,8 +1228,8 @@ def main(argv: list[str]) -> int:
         if record_format:
             journal.write(format_path, '{"archive_format": "legacy"}\n', create_only=True)
             written.append(reader.FORMAT_REL)
-        if staging:
-            baseline, data, _ = staging
+        if staging and staging[-1]:
+            baseline, data, _, _ = staging
             source_mode = stat.S_IMODE((lay.root / lay.archive).stat().st_mode)
             journal.write(baseline, data.decode("utf-8"), mode=source_mode & 0o666, create_only=True)
             written.append(str(baseline.relative_to(lay.root)))
@@ -1234,8 +1249,13 @@ def main(argv: list[str]) -> int:
         causes = verify(lay, states, superseded_by=superseded_by,
                         ledger_created=all(states[f["dest"]] == "create" for f in files if f["kind"] == "data"))
         if staging and not causes:
-            causes = verify_baseline(lay, staging)
-    except OSError as exc:
+            causes = verify_baseline(lay, staging, reader)
+            if not causes:
+                config = reader._json(format_path.read_text(encoding="utf-8"))
+                config["archive_format"] = "native"
+                journal.write(format_path, json.dumps(config, indent=2) + "\n", backup=not record_format)
+                print("Active archive format: native.")
+    except (OSError, ValueError, RecursionError) as exc:
         causes = [f"verification failed: {exc}"]
     if causes:
         journal.rollback()
@@ -1257,7 +1277,9 @@ def main(argv: list[str]) -> int:
     report_wiring(lay)
 
     if args.seed_from_session:
-        print("""
+        capture_handoff = (f'Run python3 "{lay.checker}" capture --entry FILE.json for each entry, '
+                           'using the installed lessons skill.' if staging else 'Use the legacy capture steps in the installed lessons skill.')
+        print(f"""
 NEXT — populate the queue from this session
   The loop is installed but carrying no evidence, which is what makes a first
   drain theoretical rather than worth running. Re-read this session's transcript
@@ -1268,7 +1290,8 @@ NEXT — populate the queue from this session
   Each entry needs `What happened` (with path:line and how it was caught),
   `Generalises to` (one sentence, as a rule — this is the filter), and
   `Candidate home` (a suggestion, not a decision). Do not implement any of them:
-  routing happens at the drain, where they can be grouped.""")
+  routing happens at the drain, where they can be grouped.
+  {capture_handoff}""")
 
     if not registered(lay) and not superseded_by:
         print(f"""

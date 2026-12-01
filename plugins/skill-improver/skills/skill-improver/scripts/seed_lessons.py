@@ -102,6 +102,10 @@ class Layout:
         return f"{self.scripts}/lessons_graph.py"
 
     @property
+    def reader(self) -> str:
+        return f"{self.scripts}/lessons_archive.py"
+
+    @property
     def hook(self) -> str:
         return f"{self.hooks}/session_start_lessons.py"
 
@@ -262,6 +266,7 @@ def retarget(text: str, lay: Layout, *, constants: dict | None = None) -> str:
     """Rewrite the asset's default paths to the host project's conventions."""
     for old, new in (
         ("docs/LESSONS-ARCHIVE.md", lay.archive),
+        ("docs/LESSONS-ARCHIVE.jsonl", Path(lay.archive).with_suffix(".jsonl").as_posix()),
         ("docs/lessons.md", lay.queue),
         ("scripts/lessons_graph.py", lay.checker),
         ("hooks/session_start_lessons.py", lay.hook),
@@ -289,11 +294,14 @@ def planned_files(lay: Layout, empty_queue: bool, *, with_jev: bool = False) -> 
          "role": "the graph — one dated section per drain, newest first"},
         {"dest": lay.checker, "src": "scripts/lessons_graph.py", "kind": "code", "part": "checker",
          "role": "the mechanical check — oscillation, recurrence, dangling edges",
+         "legacy": ["legacy/scripts/lessons_graph.v1.4.2.py"],
+         "couples": f"{lay.tests}/test_lessons_loop.py",
          "constants": {"ARCHIVE_REL": lay.archive, "QUEUE_REL": lay.queue}},
         {"dest": lay.hook, "src": "hooks/session_start_lessons.py", "kind": "code", "part": "hook",
          "role": "the part that removes remembering",
          "legacy": ["legacy/hooks/session_start_lessons.v1.3.1.py",
-                    "legacy/hooks/session_start_lessons.v1.4.0.py"],
+                    "legacy/hooks/session_start_lessons.v1.4.0.py",
+                    "legacy/hooks/session_start_lessons.v1.4.2.py"],
          "couples": f"{lay.tests}/test_lessons_loop.py",
          "constants": {"SCRIPTS_REL": lay.scripts, "ARCHIVE_REL": lay.archive,
                        "QUEUE_REL": lay.queue}},
@@ -307,7 +315,8 @@ def planned_files(lay: Layout, empty_queue: bool, *, with_jev: bool = False) -> 
          "kind": "code", "suite": True, "role": "proves the checker and hook actually fire",
          "legacy": ["legacy/tests/test_lessons_loop.v1.3.1.py",
                     "legacy/tests/test_lessons_loop.v1.4.0.py",
-                    "legacy/tests/test_lessons_loop.v1.4.1.py"],
+                    "legacy/tests/test_lessons_loop.v1.4.1.py",
+                    "legacy/tests/test_lessons_loop.v1.4.2.py"],
          "constants": {"ROOT_UP": tests_root_up, "CHECKER_REL": lay.checker,
                        "HOOK_REL": lay.hook, "SKILLS_REL": lay.skills,
                        "TEMPLATE_ARCHIVE_REL": f"{lay.tests}/template-archive.md",
@@ -319,9 +328,12 @@ def planned_files(lay: Layout, empty_queue: bool, *, with_jev: bool = False) -> 
         {"dest": f"{lay.tests}/fixture-clean.md", "src": "tests/fixture-clean.md",
          "kind": "code", "suite": True, "role": "a healthy archive the checker must stay quiet about"},
         {"dest": f"{lay.tests}/template-archive.md", "src": "docs/LESSONS-ARCHIVE.md",
-         "kind": "code", "suite": True, "role": "pristine archive — guards the fenced-example defence"},
+         "kind": "code", "suite": True, "role": "pristine archive — guards the fenced-example defence",
+         "legacy": ["legacy/docs/LESSONS-ARCHIVE.v1.4.2.md"]},
         {"dest": f"{lay.tests}/template-queue.md", "src": "docs/lessons.md",
          "kind": "code", "suite": True, "role": "pristine queue"},
+        {"dest": lay.reader, "src": "scripts/lessons_archive.py", "kind": "code", "part": "reader",
+         "role": "shared archive reader and validator"},
     ]
     if with_jev:
         files.append({"dest": lay.detector, "src": "hooks/lesson_detect.py", "kind": "code",
@@ -371,15 +383,19 @@ class Journal:
             d.mkdir()
             self._dirs.append(d)
 
-    def write(self, path: Path, text: str, *, backup: bool = True, mode: int | None = None) -> None:
+    def write(self, path: Path, text: str, *, backup: bool = True, mode: int | None = None,
+              create_only: bool = False) -> None:
         prior = path.read_bytes() if path.exists() else None
+        if create_only and prior is not None:
+            raise FileExistsError(f"destination appeared after preflight: {path}")
         prior_mode = stat.S_IMODE(path.stat().st_mode) if prior is not None else 0o644
         self._mkdirs(path.parent)
         bak = self._backup_for(path, prior) if prior is not None and backup else None
         if bak:
             _create_new(bak, prior)
         try:
-            _replace_with(path, text.encode("utf-8"), mode if mode is not None else prior_mode)
+            _replace_with(path, text.encode("utf-8"), mode if mode is not None else prior_mode,
+                          create_only=create_only)
         except BaseException:
             if bak:
                 bak.unlink(missing_ok=True)
@@ -409,14 +425,18 @@ def _create_new(path: Path, data: bytes) -> None:
         handle.write(data)
 
 
-def _replace_with(path: Path, data: bytes, mode: int) -> None:
+def _replace_with(path: Path, data: bytes, mode: int, *, create_only: bool = False) -> None:
     """Atomically replace `path` via a randomly named sibling that no pre-existing link can occupy."""
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
         os.chmod(tmp, mode)
-        os.replace(tmp, path)
+        if create_only:
+            os.link(tmp, path)
+            Path(tmp).unlink()
+        else:
+            os.replace(tmp, path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
@@ -444,7 +464,7 @@ def check_hooks_shape(settings: object) -> None:
                 raise ValueError(f'"hooks.{event}[{i}]" is not a hook group')
 
 
-def project_lessons_hook(lay: Layout) -> str | None:
+def project_lessons_hook(lay: Layout, *, probe: bool = True) -> str | None:
     """A registered SessionStart script of the project's own that is shown to inject this ledger.
 
     Mentioning a ledger file is not enough: a comment, a queue counter or an archive validator
@@ -469,7 +489,7 @@ def project_lessons_hook(lay: Layout) -> str | None:
                         body = (lay.root / script).read_text(encoding="utf-8", errors="replace").lower()
                     except OSError:
                         continue
-                    if any(name in body for name in names) and injects_archive(lay, script):
+                    if any(name in body for name in names) and (not probe or injects_archive(lay, script)):
                         return script
     return None
 
@@ -878,11 +898,7 @@ def plan_states(lay: Layout, files: list[dict], superseded_by: str | None) -> di
 
 
 def hold_coupled(files: list[dict], states: dict[str, str]) -> dict[str, str]:
-    """Mark an outdated file `held` when the file it is tested against carries the project's edits.
-
-    Only the hook is held, behind an edited suite that asserts its behaviour. The suite is never
-    held behind an edited hook: it is told the hook is the project's own and skips its checks.
-    """
+    """Keep earlier shipped assets when a project-owned suite may copy them in isolation."""
     held = dict(states)
     for f in files:
         partner = f.get("couples")
@@ -992,6 +1008,65 @@ def verify(lay: Layout, states: dict[str, str], *, superseded_by: str | None,
     return causes
 
 
+def load_archive_reader():
+    spec = importlib.util.spec_from_file_location("lessons_archive", ASSETS / "scripts" / "lessons_archive.py")
+    module = importlib.util.module_from_spec(spec)
+    exec(compile(Path(spec.origin).read_bytes(), spec.origin, "exec"), module.__dict__)
+    return module
+
+
+def migration_preflight(lay, files, states, blocker, reader):
+    source = lay.root / lay.archive
+    baseline = reader.native_path(source)
+    if blocker:
+        print(f"Native migration held in legacy mode by {blocker}.")
+        return None
+    consumers = [f["dest"] for f in files if f.get("part")
+                 and states[f["dest"]] in ("customised", "held", "superseded")]
+    if consumers:
+        print("Native migration held in legacy mode by " + ", ".join(consumers) + ".")
+        return None
+    try:
+        contained(lay.root, str(baseline.relative_to(lay.root)), "native archive")
+        original = source.read_bytes()
+        ledger = reader.migrate_table(original)
+        diagnostics = list(ledger.diagnostics())
+        for message in diagnostics[:REPORT_LINES]:
+            print(f"  MIGRATION    {message}")
+        if len(diagnostics) > REPORT_LINES:
+            print(f"  … {len(diagnostics) - REPORT_LINES} more migration diagnostic(s)")
+        if os.path.lexists(baseline):
+            if baseline.is_symlink() or baseline.read_bytes() != ledger.data:
+                print(f"Native migration held in legacy mode. {baseline.relative_to(lay.root)} "
+                      f"differs from the baseline for the current Markdown archive.")
+            else:
+                print("Native migration already staged. Active archive format remains legacy.")
+            return None
+    except (LayoutError, OSError, reader.ArchiveError) as exc:
+        print(f"Native migration held in legacy mode. {exc}")
+        return None
+    if not ledger.drains:
+        print("Native migration found an empty Markdown archive.")
+        return None
+    print(f"Native migration can stage {len(ledger.drains)} drain(s) and "
+          f"{len(ledger.entries())} decision(s) at {baseline.relative_to(lay.root)}.")
+    return baseline, ledger.data, original
+
+
+def verify_baseline(lay, staging):
+    baseline, data, original = staging
+    if (lay.root / lay.archive).read_bytes() != original or baseline.read_bytes() != data:
+        return ["the archive changed after migration preflight"]
+    proc = subprocess.run(
+        [sys.executable, str(lay.root / lay.checker), "check", "--structure-only"],
+        env={**os.environ, "CLAUDE_PROJECT_DIR": str(lay.root), "LESSONS_ARCHIVE": str(baseline),
+             "PYTHONDONTWRITEBYTECODE": "1"}, capture_output=True, text=True,
+    )
+    if proc.returncode:
+        return [f"staged archive failed its structure check (exit {proc.returncode}): {proc.stderr.strip()}"]
+    return []
+
+
 # --- main -------------------------------------------------------------------
 
 def main(argv: list[str]) -> int:
@@ -1003,7 +1078,7 @@ def main(argv: list[str]) -> int:
     mode.add_argument("--seed-from-session", action="store_true",
                       help="install with an empty queue, to be populated from the transcript")
     mode.add_argument("--upgrade", action="store_true",
-                      help="refresh hook, checker, skills and tests; never touch the ledger")
+                      help="refresh generated assets and stage a supported Markdown archive as JSONL")
     p.add_argument("--jev-provider", choices=("off", *JEV_PROVIDERS),
                    help="enable Jev-assisted lesson detection through this provider, or `off` to "
                         "remove it; omitted = leave as is (a fresh install is off)")
@@ -1039,7 +1114,7 @@ def main(argv: list[str]) -> int:
     present = [f for f in files if (lay.root / f["dest"]).exists()]
     installed_already = any(f["kind"] == "code" for f in present)
 
-    superseded_by = None if registered(lay) else project_lessons_hook(lay)
+    superseded_by = None if registered(lay) else project_lessons_hook(lay, probe=not args.dry_run)
     states = plan_states(lay, files, superseded_by)
     outdated = [d for d, st in states.items() if st == "outdated"]
     customised = [d for d, st in states.items() if st == "customised"]
@@ -1084,9 +1159,23 @@ def main(argv: list[str]) -> int:
     print(f"  {verdict:34} {lay.hooks.rsplit('/', 1)[0]}/settings.json")
     print(f"  {'':34} └─ " + (f"SessionStart already runs {superseded_by}" if superseded_by
                                else hook_command(lay)))
-    also = project_lessons_hook(lay) if not superseded_by and verdict == "already registered" else None
+    also = (project_lessons_hook(lay, probe=not args.dry_run)
+            if not superseded_by and verdict == "already registered" else None)
     if also:
         print(f"  !! {also} also injects the ledger at SessionStart, beside {lay.hook} — unregister one of them")
+    reader = load_archive_reader()
+    format_path = lay.root / reader.FORMAT_REL
+    staging = None
+    try:
+        contained(lay.root, reader.FORMAT_REL, "archive format settings")
+        archive_format = reader.archive_format(lay.root)
+        print(f"Active archive format: {archive_format}.")
+        record_format = not os.path.lexists(format_path)
+        if archive_format == "legacy" and installed_already and (args.upgrade or args.dry_run):
+            staging = migration_preflight(lay, files, states, superseded_by or also, reader)
+    except (LayoutError, reader.ArchiveError) as exc:
+        print(f"Archive format settings need repair. {exc}")
+        record_format = False
     if provider:
         jev_verdict, jev_merged = jev_settings_action(lay, provider)
         print(f"  {jev_verdict:34} {LOCAL_SETTINGS}")
@@ -1121,6 +1210,14 @@ def main(argv: list[str]) -> int:
     journal = Journal()
     try:
         written = install(lay, files, upgrade=args.upgrade, journal=journal, states=states)
+        if record_format:
+            journal.write(format_path, '{"archive_format": "legacy"}\n', create_only=True)
+            written.append(reader.FORMAT_REL)
+        if staging:
+            baseline, data, _ = staging
+            source_mode = stat.S_IMODE((lay.root / lay.archive).stat().st_mode)
+            journal.write(baseline, data.decode("utf-8"), mode=source_mode & 0o666, create_only=True)
+            written.append(str(baseline.relative_to(lay.root)))
         print("\nWROTE")
         for w in written:
             print(f"  {w}")
@@ -1133,8 +1230,13 @@ def main(argv: list[str]) -> int:
         print(f"\n!! write failed ({exc}) — rolled back: every file is as it was before this run.")
         return 1
 
-    causes = verify(lay, states, superseded_by=superseded_by,
-                    ledger_created=all(states[f["dest"]] == "create" for f in files if f["kind"] == "data"))
+    try:
+        causes = verify(lay, states, superseded_by=superseded_by,
+                        ledger_created=all(states[f["dest"]] == "create" for f in files if f["kind"] == "data"))
+        if staging and not causes:
+            causes = verify_baseline(lay, staging)
+    except OSError as exc:
+        causes = [f"verification failed: {exc}"]
     if causes:
         journal.rollback()
         if args.upgrade:

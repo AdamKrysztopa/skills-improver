@@ -1,20 +1,5 @@
 #!/usr/bin/env python3
-"""SessionStart hook: every session begins already knowing the applied lessons.
-
-This is the part of the loop that removes remembering. Nobody opens a file;
-nobody is asked to recall a convention. The archive's rules and the queue's
-depth are injected into context before the first prompt.
-
-Two guarantees, both learned the hard way:
-
-  * It never invents. An unreadable or missing ledger produces *no output*
-    rather than a reassuring one.
-  * It never breaks the session that was about to fix it. Any failure exits 0
-    silently.
-
-Parsing is delegated to scripts/lessons_graph.py so the hook and the checker
-can never disagree about what the archive says.
-"""
+"""Inject live rules, queue titles and archive diagnostics on SessionStart."""
 
 from __future__ import annotations
 
@@ -84,33 +69,64 @@ def project_root() -> Path:
     return here.parent.parent.parent
 
 
+def native_queue_titles(root, archive):
+    try:
+        return archive.parse_legacy_queue(Path(os.environ.get("LESSONS_QUEUE") or root / QUEUE_REL))
+    except UnicodeError:
+        return []
+
+
 def build_context() -> str:
     root = project_root()
     sys.path.insert(0, str(root / SCRIPTS_REL))
-    import lessons_graph as lg  # noqa: E402  (path must be set first)
+    import lessons_archive as archive
 
-    entries = lg.parse_archive()
-    titles = lg.parse_queue()
+    repair = None
+    findings = 0
+    ledger_label = ARCHIVE_REL
+    titles = []
+    try:
+        path, mode = archive.select_archive(root, root / ARCHIVE_REL)
+        if mode == "native":
+            ledger_label = str(archive.native_path(Path(ARCHIVE_REL)))
+            ledger = archive.read_native(path)
+            entries = ledger.entries()
+            findings = len(archive.find_oscillations(entries)) + sum(
+                len(incidents) >= 2 for _, incidents, _ in ledger.recurrences()
+            )
+            titles = native_queue_titles(root, archive)
+        else:
+            import lessons_graph as lg
 
-    # A decline is a decision, not a rule — it is deliberately not injected.
-    # A rule that was superseded, reversed, or moved elsewhere is no longer live
-    # at its old row; injecting it again would repeat the rule with a stale home.
-    retired = {t for e in entries for k, t in e.edges
-               if k in ("supersedes", "reverses", "moves")}
-    live = [e for e in entries if not e.declined and e.id not in retired]
+            entries = lg.parse_archive()
+            titles = lg.parse_queue()
+            try:
+                findings = (len(lg.find_oscillations(entries))
+                            + sum(r["count"] >= 2 for r in lg.find_recurrences(entries))
+                            + len(lg.find_dangling(entries)))
+            except Exception:
+                pass
+    except archive.ArchiveError:
+        entries = []
+        titles = native_queue_titles(root, archive)
+        repair = (f"Lessons archive needs repair. Run `python3 {SCRIPTS_REL}/lessons_graph.py check` "
+                  "for details.")
+    live = archive.live_rules(entries)
 
     gated = {e.id for e in live if enforced(e.home, root)}
     advisory = [e for e in live if e.id not in gated]
     mechanical = [e for e in live if e.id in gated]
 
-    if not live and not titles:
+    if not live and not titles and not repair:
         return ""
 
     out: list[str] = ["## Lessons this project has already learned", ""]
 
+    if repair:
+        out.extend((repair, ""))
     if advisory:
         out.append(
-            f"These are applied rules from `{ARCHIVE_REL}`. They are doctrine here — "
+            f"These are applied rules from `{ledger_label}`. They are doctrine here — "
             f"follow them without being asked."
         )
         out.append("")
@@ -122,7 +138,7 @@ def build_context() -> str:
         out.append(
             f"{len(mechanical)}{' more' if advisory else ''} applied rule(s) are enforced by a "
             f"registered hook, so they are not restated here:{', '.join(e.id for e in mechanical)}. If one of those checks fires, "
-            f"its row in `{ARCHIVE_REL}` says why it exists."
+            f"its row in `{ledger_label}` says why it exists."
         )
         out.append("")
 
@@ -146,12 +162,6 @@ def build_context() -> str:
         )
         out.append("")
 
-    try:
-        findings = (len(lg.find_oscillations(entries))
-                    + sum(1 for r in lg.find_recurrences(entries) if r["count"] >= 2)
-                    + len(lg.find_dangling(entries)))
-    except Exception:
-        findings = 0
     if findings:
         out.append(
             f"⚠ `{SCRIPTS_REL}/lessons_graph.py` reports {findings} finding(s) — run it "
@@ -170,9 +180,9 @@ def main() -> int:
     try:
         context = build_context()
     except Exception:
-        return 0          # never break the session that was about to fix the ledger
+        return 0
     if not context.strip():
-        return 0          # never invent
+        return 0
     json.dump({
         "hookSpecificOutput": {
             "hookEventName": "SessionStart",

@@ -96,6 +96,7 @@ class EditedCheckerWithoutLayoutConstants(MigrationBase):
         self.assertNotIn("AttributeError", out)
         self.assertIn("skipped as this project's own: checker", out)
         self.assertIn(f"skipped — {CHECKER} is this project's own version", out)
+        self.assertIn(f"Native migration held in legacy mode by {CHECKER}", out)
         self.assertEqual((self.root / CHECKER).read_bytes(), self.checker_bytes)
         self.assert_one_ledger_one_hook()
 

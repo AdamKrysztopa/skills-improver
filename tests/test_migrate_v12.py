@@ -156,11 +156,11 @@ class MigrationBase(unittest.TestCase):
             (fresh / name).mkdir()
         self.seed_fresh(fresh, *fresh_args)
         migrated, pristine = self.tree_without_baks(), snapshot(fresh)
-        data = {"docs/lessons.md", "docs/LESSONS-ARCHIVE.md"}
+        data = {"docs/lessons.md", "docs/LESSONS-ARCHIVE.md", "docs/LESSONS-ARCHIVE.jsonl"}
         for rel, content in pristine.items():
             if rel not in data:
                 self.assertEqual(migrated.get(rel), content, rel)
-        self.assertEqual(set(migrated) - set(pristine), set())
+        self.assertEqual(set(migrated) - set(pristine) - data, set())
 
 
 class InstallLeavesNoBytecode(MigrationBase):

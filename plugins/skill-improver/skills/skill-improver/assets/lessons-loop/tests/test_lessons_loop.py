@@ -71,11 +71,11 @@ def check(name: str, condition: bool, detail: str = "") -> None:
         print(f"  FAIL {name}  {detail}")
 
 
-def run_checker(archive: Path, queue: Path | None = None):
+def run_checker(archive: Path, queue: Path | None = None, *, args=(), root=None):
     env = {**os.environ, "LESSONS_ARCHIVE": str(archive)}
     if queue:
         env["LESSONS_QUEUE"] = str(queue)
-    return subprocess.run([sys.executable, str(CHECKER)], env=env,
+    return subprocess.run([sys.executable, str(CHECKER), *args], env=env, cwd=root,
                           capture_output=True, text=True)
 
 
@@ -90,6 +90,7 @@ def make_project(archive_text: str | None, queue_text: str | None) -> Path:
         return dest
 
     place(f"{SCRIPTS_IN_PROJECT}/lessons_graph.py", CHECKER)
+    place(f"{SCRIPTS_IN_PROJECT}/lessons_archive.py", CHECKER.with_name("lessons_archive.py"))
     place(HOOK_IN_PROJECT, HOOK)
     for rel, text in ((ARCHIVE_IN_PROJECT, archive_text), (QUEUE_IN_PROJECT, queue_text)):
         if text is None:
@@ -197,6 +198,238 @@ def checker_checks() -> None:
     check("missing archive exits zero", missing.returncode == 0)
     check("missing archive reports cleanly, not as a finding",
           "no archive" in missing.stdout and "OSCILLATION" not in missing.stdout)
+
+
+
+def native_decision(seq, ordinal, key, rule, *homes, edges=(), queue_ids=()):
+    return {
+        "id": f"L{seq}.{ordinal}", "rule_key": key, "disposition": "applied",
+        "rule": rule, "reason": None, "homes": [{"kind": k, "path": p} for k, p in homes],
+        "implementation_revision": None, "edges": list(edges), "queue_ids": list(queue_ids),
+    }
+
+
+def native_drain(seq, decisions, *incidents):
+    return {
+        "schema_version": 1, "type": "drain", "provenance": "native",
+        "drain_id": f"{seq:064x}", "drain_seq": seq, "drained_at": f"2026-06-{seq:02d}T12:00:00Z",
+        "workflow_version": "1.5.0", "model": None, "decisions": decisions,
+        "incidents": list(incidents),
+    }
+
+
+def native_incident(queue_id, *targets):
+    return {
+        "queue_id": queue_id, "captured_at": "2026-06-02T10:00:00Z", "observed_at": None,
+        "title": f"Incident {queue_id}", "assessment": {
+            "status": "matched" if targets else "none_found", "targets": list(targets),
+        },
+    }
+
+
+def write_jsonl(path, *records):
+    path.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+
+
+def native_checker_checks():
+    print("\nCHECKER — native structure and recorded findings")
+    first = native_drain(1, [native_decision(1, 1, "prior-rule", "Record the original time.",
+                                           ("instruction", "CLAUDE.md"))])
+    recurrence = {"kind": "recurs", "target": "prior-rule", "queue_ids": ["incident-a", "incident-b"]}
+    second = native_drain(2, [native_decision(2, 1, "time-check", "Validate the timestamp.",
+                                            ("test", "tests/test_time.py"), edges=[recurrence],
+                                            queue_ids=["incident-a", "incident-b"])],
+                          native_incident("incident-a", "prior-rule"),
+                          native_incident("incident-b", "prior-rule"))
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "archive.jsonl"
+        write_jsonl(path, first, second)
+        finding = run_checker(path, args=("check",))
+        check("two incidents in one decision flag the live prior version",
+              finding.returncode == 1 and "L1.1" in finding.stdout and "2 recorded incident" in finding.stdout,
+              finding.stdout + finding.stderr)
+        structure = run_checker(path, args=("check", "--structure-only"))
+        check("structure-only permits actionable findings", structure.returncode == 0,
+              structure.stdout + structure.stderr)
+        rendered = run_checker(path, args=("render",))
+        check("render shows display IDs and derived assessments",
+              rendered.returncode == 0 and "L2.1" in rendered.stdout and "would_have_caught" in rendered.stdout
+              and "incident-b" in rendered.stdout, rendered.stdout + rendered.stderr)
+
+        repair = native_drain(3, [native_decision(3, 1, "time-repair", "Verify before storing.",
+                                                ("hook", ".claude/hooks/time.py"), edges=[
+                                                    {"kind": "supersedes", "target": "prior-rule"},
+                                                ])])
+        write_jsonl(path, first, second, repair)
+        retired = run_checker(path, args=("check",))
+        check("retiring a version clears its actionable finding",
+              retired.returncode == 0 and "RECURRENCE" not in retired.stdout, retired.stdout + retired.stderr)
+
+        second["incidents"].append(native_incident("incident-a", "prior-rule"))
+        write_jsonl(path, first, second)
+        reused = run_checker(path, args=("check", "--structure-only"))
+        check("a queue entry cannot be consumed twice",
+              reused.returncode == 2 and "repeated consumption" in reused.stderr, reused.stderr)
+        second["incidents"].pop()
+
+        second["incidents"][1]["assessment"]["targets"] = ["time-check"]
+        write_jsonl(path, first, second)
+        malformed = run_checker(path, args=("check", "--structure-only"))
+        check("assessment and recurrence pairs must agree", malformed.returncode == 2,
+              malformed.stdout + malformed.stderr)
+
+
+def native_history_checks():
+    if shutil.which("git") is None:
+        print("\nSKIP native history check — Git is unavailable")
+        return
+    print("\nCHECKER — append-only history and corrections")
+    first = native_drain(1, [native_decision(1, 1, "old-rule-key", "Original wording.",
+                                           ("reference", "docs/rule.md"))])
+    correction = {
+        "schema_version": 1, "type": "correction", "correction_id": "a" * 64,
+        "target_drain_id": first["drain_id"], "corrected_at": "2026-06-02T12:00:00Z",
+        "reason": "Correct the wording.", "changes": [
+            {"type": "decision", "target": "old-rule-key", "set": {"rule": "Corrected wording."}}
+        ],
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        path = root / "archive.jsonl"
+
+        def git(*args):
+            env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+            subprocess.run(["git", "-C", str(root), *args], env=env, check=True, capture_output=True)
+
+        def compare(ref="HEAD"):
+            return run_checker(path, args=("check", "--structure-only", "--base", ref), root=root)
+
+        git("init", "--quiet")
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "core.hooksPath=" + os.devnull,
+            "commit", "--quiet", "--allow-empty", "-m", "Before the archive")
+        write_jsonl(path, first)
+        proc = compare()
+        check("a trusted base without the archive permits first publication", proc.returncode == 0, proc.stderr)
+        git("add", "archive.jsonl")
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "core.hooksPath=" + os.devnull,
+            "commit", "--quiet", "-m", "First drain")
+
+        prefix = path.read_bytes()
+        write_jsonl(path, first, correction)
+        valid = compare()
+        check("an appended correction preserves the base prefix", valid.returncode == 0, valid.stderr)
+        view = run_checker(path, args=("render",))
+        check("render uses the corrected projection and shows the correction reason",
+              view.returncode == 0 and "Corrected wording." in view.stdout and "Original wording." not in view.stdout
+              and "Correct the wording." in view.stdout, view.stdout + view.stderr)
+        filtered = run_checker(path, args=("render", "--rule", "old-rule"))
+        check("render resolves an unambiguous stable key prefix",
+              filtered.returncode == 0 and "Corrected wording." in filtered.stdout,
+              filtered.stdout + filtered.stderr)
+        check("an unavailable base is invalid", compare("missing-base").returncode == 2)
+
+        path.write_bytes(b" " + prefix)
+        proc = compare()
+        check("a historical byte edit fails even when the JSON is unchanged",
+              proc.returncode == 2 and "committed prefix" in proc.stderr, proc.stderr)
+        path.write_bytes(b"")
+        check("deleting the historical suffix fails the base comparison", compare().returncode == 2)
+        correction["changes"][0]["set"] = {"queue_ids": ["new-incident"]}
+        write_jsonl(path, first, correction)
+        proc = compare()
+        check("a correction cannot change historical consumption",
+              proc.returncode == 2 and "queue_ids" in proc.stderr, proc.stderr)
+
+
+def native_validation_checks():
+    print("\nCHECKER — malformed native data")
+    first = native_drain(1, [native_decision(1, 1, "rule-one", "Check the format.",
+                                           ("test", "tests/test_format.py"))])
+    second = native_drain(2, [
+        native_decision(2, 1, "rule-two", "Read the input first.", ("skill", "skills/read/SKILL.md")),
+        native_decision(2, 2, "rule-three", "Skip blank lines.", ("code", "scripts/read.py"),
+                        edges=[{"kind": "refines", "target": "rule-two"}]),
+    ])
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "archive.jsonl"
+
+        def invalid(name, expected):
+            proc = run_checker(path, args=("check",))
+            check(name, proc.returncode == 2 and expected in proc.stderr, proc.stderr)
+
+        path.write_bytes(b'{"type":"drain","type":"correction"}\n')
+        invalid("duplicate JSON keys are rejected", "duplicate JSON key")
+        path.write_bytes(b'{"type"\n')
+        invalid("malformed JSON is rejected", "line 1")
+        write_jsonl(path, first, second)
+        check("an earlier row in the same drain is a valid structural target", run_checker(path).returncode == 0)
+        second["decisions"][0]["edges"] = [{"kind": "refines", "target": "rule-three"}]
+        write_jsonl(path, first, second)
+        invalid("forward targets in the same drain are rejected", "forward")
+        second["decisions"][0]["edges"] = [{"kind": "move", "target": "rule-one"}]
+        write_jsonl(path, first, second)
+        invalid("unknown edge labels are rejected", "edge kind")
+        second["decisions"][0]["edges"] = [{"kind": "moves", "target": "rule-one", "reason": "failure"}]
+        write_jsonl(path, first, second)
+        invalid("failure moves require recurrence to the same target", "same-target recurrence")
+        second["decisions"][0]["edges"][0].update(reason="refactor", rationale="Move the check next to its parser.")
+        write_jsonl(path, first, second)
+        check("a refactor move can retire a target without a recurrence", run_checker(path).returncode == 0)
+        second["decisions"][0]["rule_key"] = "rule-one"
+        write_jsonl(path, first, second)
+        invalid("duplicate stable rule keys are rejected", "duplicate decision ID or rule key")
+        second["decisions"][0]["rule_key"] = "rule-two"
+        second["drain_seq"] = 1
+        write_jsonl(path, first, second)
+        invalid("a native sequence collision is rejected", "expected drain_seq 2")
+        second["drain_seq"] = 2
+        second["drained_at"] = "2026-02-31T12:00:00Z"
+        write_jsonl(path, first, second)
+        invalid("an invalid publication date is rejected", "drained_at")
+        path.unlink()
+        invalid("a missing native archive is invalid", "archive.jsonl")
+
+
+def native_hook_checks():
+    print("\nSESSIONSTART — native projection and repair")
+    root = make_project(ENFORCED_ARCHIVE, "## Open\n\n### Native queue title\n")
+    try:
+        config = root / ".claude/lessons-loop.json"
+        config.parent.mkdir(exist_ok=True)
+        config.write_text('{"archive_format":"native"}\n', encoding="utf-8")
+        path = (root / ARCHIVE_IN_PROJECT).with_suffix(".jsonl")
+        _, ctx = run_hook(root)
+        check("a missing configured archive yields repair and queue context",
+              "needs repair" in ctx and "Native queue title" in ctx and "Never commit a .env file." not in ctx, ctx)
+
+        first = native_drain(1, [
+            native_decision(1, 1, "old", "Old placement that should disappear.", ("instruction", "CLAUDE.md")),
+            native_decision(1, 2, "refined", "Keep this rule after refinement.", ("instruction", "CLAUDE.md")),
+        ])
+        second = native_drain(2, [
+            native_decision(2, 1, "new", "New rule with two homes.",
+                            ("hook", ".claude/hooks/block_env.py"), ("instruction", "CLAUDE.md"),
+                            edges=[{"kind": "moves", "target": "old", "reason": "refactor", "rationale": "Consolidate."}]),
+            native_decision(2, 2, "other", "Apply the added constraint.", ("hook", ".claude/hooks/not_registered.py"),
+                            edges=[{"kind": "refines", "target": "refined"}]),
+        ])
+        gate(root, ".claude/hooks/block_env.py")
+        write_jsonl(path, first, second)
+        proc, ctx = run_hook(root)
+        check("native projection retires moves and keeps refinements live",
+              proc.returncode == 0 and "Keep this rule after refinement." in ctx
+              and "Old placement that should disappear." not in ctx, ctx)
+        check("mixed homes and unverified hooks stay in context",
+              "New rule with two homes." in ctx and "Apply the added constraint." in ctx, ctx)
+        with path.open("ab") as handle:
+            handle.write(b"{\n")
+        proc, ctx = run_hook(root)
+        check("a corrupt suffix withholds all native rules and preserves the queue",
+              proc.returncode == 0 and "needs repair" in ctx and "Native queue title" in ctx
+              and "New rule with two homes." not in ctx, ctx)
+    finally:
+        shutil.rmtree(root)
+
 
 
 # --------------------------------------------------------------------------
@@ -394,10 +627,14 @@ def run() -> int:
     skipped.clear()
     if not owned_by_project("checker", f"CHECKER ({CHECKER_REL})"):
         checker_checks()
+        native_checker_checks()
+        native_history_checks()
+        native_validation_checks()
     # The hook parses the archive through the checker, so its checks run against whichever checker is
     # installed: a project checker the shipped hook cannot read is a broken hook, not a skipped one.
     if not owned_by_project("hook", "HOOK / SESSIONSTART"):
         hook_checks()
+        native_hook_checks()
     if not owned_by_project("lessons", "SKILLS — lessons"):
         lessons_skill_checks()
     if not owned_by_project("implement-ll", "SKILLS — implement-ll"):

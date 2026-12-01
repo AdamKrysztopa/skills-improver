@@ -1,44 +1,24 @@
 #!/usr/bin/env python3
-"""Walk docs/LESSONS-ARCHIVE.md and report what a flat reading cannot see.
-
-Three findings, each with a different diagnosis — and none of the diagnoses is
-"write another rule":
-
-  OSCILLATION  a reversal of a reversal. Not a lesson; an unsettled decision.
-  RECURRENCE   a rule re-learned after it was applied. At 2+: MOVE IT.
-  DANGLING     an edge naming an id the archive does not hold.
-
-Plus an informational WEAK-HOME list: rules currently living in prose, which are
-the standing recurrence candidates.
-
-No dependencies, reads one file — so there is no excuse not to run it.
-
-Usage:
-    python3 scripts/lessons_graph.py            # check, exit 1 on a finding
-    python3 scripts/lessons_graph.py --list     # dump parsed entries, always exit 0
-    LESSONS_ARCHIVE=fixture.md python3 scripts/lessons_graph.py   # test a fixture
-"""
+"""Check a Lessons Loop archive or render it as Markdown."""
 
 from __future__ import annotations
 
+import argparse
 import os
-import re
+import subprocess
 import sys
 from pathlib import Path
+
+import lessons_archive as archive
+from lessons_archive import (
+    DRAIN_RE, EDGES, EDGE_RE, EMPTY, FENCE_RE, ID_RE, QUEUE_TITLE_RE, Entry,
+    _cells, _clean, _edges_of, find_oscillations,
+)
 
 # --- installer-templated paths (relative to the project root) ---------------
 ARCHIVE_REL = "docs/LESSONS-ARCHIVE.md"
 QUEUE_REL = "docs/lessons.md"
 # ---------------------------------------------------------------------------
-
-EDGES = ("refines", "supersedes", "moves", "recurs", "reverses", "caused-by")
-
-ID_RE = re.compile(r"^L\d+\.\d+$")
-DRAIN_RE = re.compile(r"^##\s+(\d{4}-\d{2}-\d{2})")
-FENCE_RE = re.compile(r"^\s*(```|~~~)")
-EDGE_RE = re.compile(r"\b(" + "|".join(EDGES) + r")\s+(L\d+\.\d+)\b")
-QUEUE_TITLE_RE = re.compile(r"^###\s+(.+?)\s*$")
-EMPTY = {"", "-", "—", "–", "n/a", "none"}
 
 
 def project_root() -> Path:
@@ -52,7 +32,7 @@ def project_root() -> Path:
         return Path(env)
     here = Path(__file__).resolve()
     for parent in here.parents:
-        if (parent / ARCHIVE_REL).exists() or (parent / QUEUE_REL).exists():
+        if any((parent / rel).exists() for rel in (ARCHIVE_REL, QUEUE_REL, archive.FORMAT_REL)):
             return parent
     return here.parent.parent
 
@@ -67,120 +47,12 @@ def queue_path() -> Path:
     return Path(env) if env else project_root() / QUEUE_REL
 
 
-class Entry:
-    __slots__ = ("id", "rule", "home", "commit", "edges", "drain", "declined")
-
-    def __init__(self, id_, rule, home, commit, edges, drain):
-        self.id = id_
-        self.rule = rule
-        self.home = home
-        self.commit = commit
-        self.edges = edges          # list[(kind, target_id)]
-        self.drain = drain
-        self.declined = rule.lower().startswith("declined:")
-
-    def __repr__(self):  # pragma: no cover - debugging aid
-        return f"<Entry {self.id} {self.rule[:40]!r}>"
-
-
-def _cells(line: str) -> list[str]:
-    inner = line.strip()
-    if inner.startswith("|"):
-        inner = inner[1:]
-    if inner.endswith("|"):
-        inner = inner[:-1]
-    return [c.strip() for c in inner.split("|")]
-
-
-def _clean(cell: str) -> str:
-    cell = cell.strip().strip("`").strip()
-    return "" if cell.lower() in EMPTY else cell
-
-
 def parse_archive(path: Path | None = None) -> list[Entry]:
-    """Parse archive rows. Returns [] for a missing or unreadable file.
-
-    Two defences against reading the archive's own documentation as data:
-    fenced code blocks are skipped entirely, and a row only counts when it sits
-    under a dated `## YYYY-MM-DD` drain heading and its first cell is an id.
-    """
-    path = path or archive_path()
-    try:
-        text = path.read_text(encoding="utf-8")
-    except OSError:
-        return []
-
-    entries: list[Entry] = []
-    in_fence = False
-    fence_marker = ""
-    drain = ""
-
-    for line in text.splitlines():
-        fence = FENCE_RE.match(line)
-        if fence:
-            marker = fence.group(1)
-            if not in_fence:
-                in_fence, fence_marker = True, marker
-            elif marker == fence_marker:
-                in_fence, fence_marker = False, ""
-            continue
-        if in_fence:
-            continue
-
-        heading = DRAIN_RE.match(line)
-        if heading:
-            drain = heading.group(1)
-            continue
-        if line.startswith("## "):        # a prose section ends the drain
-            drain = ""
-            continue
-        if not drain or not line.lstrip().startswith("|"):
-            continue
-
-        cells = _cells(line)
-        if len(cells) < 5 or not ID_RE.match(_clean(cells[0])):
-            continue                       # header, separator, or vocabulary table
-
-        edges = EDGE_RE.findall(cells[4])
-        entries.append(
-            Entry(_clean(cells[0]), cells[1].strip(), _clean(cells[2]),
-                  _clean(cells[3]), edges, drain)
-        )
-    return entries
+    return archive.parse_legacy_archive(path or archive_path())
 
 
 def parse_queue(path: Path | None = None) -> list[str]:
-    """Return open queue entry titles. [] for a missing or unreadable file."""
-    path = path or queue_path()
-    try:
-        text = path.read_text(encoding="utf-8")
-    except OSError:
-        return []
-
-    titles: list[str] = []
-    in_fence = False
-    fence_marker = ""
-    in_open = False
-    for line in text.splitlines():
-        fence = FENCE_RE.match(line)
-        if fence:
-            marker = fence.group(1)
-            if not in_fence:
-                in_fence, fence_marker = True, marker
-            elif marker == fence_marker:
-                in_fence, fence_marker = False, ""
-            continue
-        if in_fence:
-            continue
-        if line.startswith("## "):
-            in_open = line.strip().lower().startswith("## open")
-            continue
-        if not in_open:
-            continue
-        title = QUEUE_TITLE_RE.match(line)
-        if title:
-            titles.append(title.group(1).strip())
-    return titles
+    return archive.parse_legacy_queue(path or queue_path())
 
 
 # --- home classification ----------------------------------------------------
@@ -203,35 +75,6 @@ def home_rank(home: str) -> str:
 
 
 # --- findings ---------------------------------------------------------------
-
-def _edges_of(entry: Entry, kind: str) -> list[str]:
-    return [t for k, t in entry.edges if k == kind]
-
-
-def find_oscillations(entries: list[Entry]) -> list[list[str]]:
-    """A `reverses` edge pointing at an entry that itself carries `reverses`."""
-    by_id = {e.id: e for e in entries}
-    chains = []
-    for entry in entries:
-        for target in _edges_of(entry, "reverses"):
-            mid = by_id.get(target)
-            if not mid:
-                continue
-            for tail in _edges_of(mid, "reverses"):
-                chain = [entry.id, mid.id, tail]
-                # keep walking so the printed chain is the whole argument
-                seen = set(chain)
-                cursor = by_id.get(tail)
-                while cursor:
-                    nxt = _edges_of(cursor, "reverses")
-                    if not nxt or nxt[0] in seen:
-                        break
-                    chain.append(nxt[0])
-                    seen.add(nxt[0])
-                    cursor = by_id.get(nxt[0])
-                chains.append(chain)
-    return chains
-
 
 def find_recurrences(entries: list[Entry]) -> list[dict]:
     """Group `recurs` edges by the original rule they keep re-learning."""
@@ -277,19 +120,12 @@ def find_dangling(entries: list[Entry]) -> list[tuple[str, str, str]]:
 
 def find_weak_homes(entries: list[Entry]) -> list[Entry]:
     """Applied rules living in prose — the next recurrence candidates."""
-    superseded = {t for e in entries for k, t in e.edges
-                  if k in ("supersedes", "moves", "reverses")}
-    return [e for e in entries
-            if not e.declined and e.id not in superseded and home_rank(e.home) == "prose"]
-
+    return [e for e in archive.live_rules(entries) if home_rank(e.home) == "prose"]
 
 # --- reporting --------------------------------------------------------------
 
-def main(argv: list[str]) -> int:
-    path = archive_path()
-    entries = parse_archive(path)
-
-    if "--list" in argv:
+def legacy_check(path, entries, *, list_entries=False):
+    if list_entries:
         for e in entries:
             flag = "declined" if e.declined else home_rank(e.home)
             print(f"{e.id}\t{e.drain}\t{flag}\t{e.home or '—'}\t{e.rule}")
@@ -352,6 +188,175 @@ def main(argv: list[str]) -> int:
         print(f"lessons_graph: {len(entries)} entries, no oscillation, no recurrence, "
               f"no dangling edges.")
     return 1 if failed else 0
+
+
+def _git(directory, *args):
+    try:
+        proc = subprocess.run(["git", "-C", str(directory), *args], capture_output=True)
+    except OSError as exc:
+        raise archive.ArchiveError(f"Git is unavailable for the base check: {exc}") from exc
+    if proc.returncode:
+        reason = proc.stderr.decode(errors="replace").strip()
+        raise archive.ArchiveError(f"Git base check failed: {reason or 'git exited unsuccessfully'}")
+    return proc.stdout
+
+
+def check_base(path, data, ref):
+    absolute = path.absolute()
+    root = Path(os.fsdecode(_git(absolute.parent, "rev-parse", "--show-toplevel").rstrip(b"\n")))
+    rel = absolute.parent.resolve().joinpath(absolute.name).relative_to(root.resolve()).as_posix()
+    commit = _git(root, "rev-parse", "--verify", "--end-of-options", ref + "^{commit}").decode().strip()
+    entry = _git(root, "--literal-pathspecs", "ls-tree", "-z", commit, "--", rel)
+    if entry:
+        metadata, _ = entry.split(b"\t", 1)
+        mode, kind, object_id = metadata.split()
+        if kind != b"blob" or mode == b"120000":
+            raise archive.ArchiveError(f"{rel} is not a regular file in base {ref}")
+        prefix = _git(root, "cat-file", "blob", object_id.decode())
+    else:
+        prefix = b""
+    if (prefix and not prefix.endswith(b"\n")) or not data.startswith(prefix):
+        raise archive.ArchiveError(f"archive differs from its committed prefix at {ref}")
+
+
+def native_check(ledger, *, structure_only):
+    for drain in ledger.drains:
+        if drain["provenance"] == "native":
+            for decision in drain["decisions"]:
+                for home in decision["homes"]:
+                    inferred = archive.path_home_kind(home["path"])
+                    if inferred and inferred != home["kind"]:
+                        print(f"HOME REVIEW  {decision['id']} declares {home['kind']} for {home['path']} "
+                              f"(path suggests {inferred})")
+    for message in ledger.diagnostics():
+        print(f"MIGRATION    {message}")
+    entries = ledger.entries()
+    print(f"lessons_graph: {len(ledger.drains)} drain(s), {len(entries)} decision(s), valid structure.")
+    if structure_only:
+        return 0
+    findings = find_oscillations(entries)
+    for chain in findings:
+        print("OSCILLATION  " + " reverses ".join(chain))
+        print("  Pause routing and settle the decision before adding another rule.")
+    failed = bool(findings)
+    for entry, incidents, migrated in ledger.recurrences():
+        if incidents:
+            action = len(incidents) >= 2
+            print(f"RECURRENCE   {entry.id}: {len(incidents)} recorded incident(s) — "
+                  f"{'review the safeguard' if action else 'watch'}")
+            failed |= action
+        if migrated:
+            print(f"MIGRATED RECURRENCE  {entry.id}: {len(migrated)} distinct decision(s)")
+    return 1 if failed else 0
+
+
+def _cell(value):
+    return str(value).replace("|", "&#124;").replace("\r", " ").replace("\n", " ") if value else "—"
+
+
+def render(entries, ledger=None, rule=None):
+    print("# Lessons — archive")
+    if ledger is None:
+        previous = None
+        for e in entries:
+            if e.drain != previous:
+                _table(e.drain)
+                previous = e.drain
+            print(_row(e.id, e.rule, e.home, e.commit,
+                       ", ".join(f"{kind} {target}" for kind, target in e.edges)))
+        return
+    by_id = {entry.id: entry for entry in entries}
+    display = {d["rule_key"]: d["id"] for r in ledger.drains for d in r["decisions"]}
+    for drain in reversed(ledger.drains):
+        if drain["provenance"] == "migrated":
+            heading = drain["source"]["heading"][2:].strip() + " (migrated)"
+        else:
+            heading = f"{drain['drained_at']} — drain {drain['drain_seq']} (native)"
+        decisions = [d for d in drain["decisions"] if rule is None or d["id"] == rule]
+        if not decisions:
+            continue
+        _table(heading)
+        for decision in decisions:
+            e = by_id[decision["id"]]
+            homes = ", ".join(f"{h['path']} ({h['kind'] or 'unknown'})" for h in decision["homes"])
+            edges = []
+            for edge, (kind, target) in zip(decision["edges"], e.edges):
+                detail = ""
+                if "reason" in edge:
+                    detail = f" ({edge['reason']}"
+                    if "rationale" in edge:
+                        detail += f", {edge['rationale']}"
+                    detail += ")"
+                edges.append(f"{kind} {target}{detail}")
+            print(_row(e.id, e.rule, homes, e.commit, ", ".join(edges)))
+        queue_ids = {queue_id for decision in decisions for queue_id in decision["queue_ids"]}
+        matched = [(i["queue_id"], display[t]) for i in drain["incidents"] if i["queue_id"] in queue_ids
+                   for t in i["assessment"]["targets"]]
+        if matched:
+            print("\n**would_have_caught**")
+            for incident, target in matched:
+                print(f"- `{incident}` → `{target}`")
+        if drain.get("related_queue_ids"):
+            print("\nRelated pending entries — " + ", ".join(drain["related_queue_ids"]))
+    corrections = [r for r in ledger.records if r["type"] == "correction"]
+    if corrections:
+        print("\n## Corrections\n")
+        for record in corrections:
+            print(f"- {record['corrected_at']} — {_cell(record['reason'])} "
+                  f"(drain `{record['target_drain_id']}`)")
+
+
+def _table(heading):
+    print(f"\n## {_cell(heading)}\n")
+    print("| id | rule | home | commit | edges |")
+    print("| --- | --- | --- | --- | --- |")
+
+
+def _row(*values):
+    return "| " + " | ".join(map(_cell, values)) + " |"
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=("check", "render"), default="check", nargs="?")
+    parser.add_argument("--rule", help="render one native decision by display ID or stable key prefix")
+    parser.add_argument("--list", action="store_true", help="list parsed decisions")
+    parser.add_argument("--structure-only", action="store_true", help="check the archive without failing on findings")
+    parser.add_argument("--base", help="require the native archive to preserve its bytes at this Git ref")
+    args = parser.parse_args(argv)
+    if args.command == "render" and (args.list or args.structure_only or args.base is not None):
+        parser.error("check options require the check command")
+    if args.rule is not None and args.command != "render":
+        parser.error("--rule requires the render command")
+    if args.list and (args.structure_only or args.base is not None):
+        parser.error("--list cannot be combined with --structure-only or --base")
+    try:
+        root = project_root()
+        path, mode = archive.select_archive(root, root / ARCHIVE_REL)
+        if mode == "legacy":
+            if args.base is not None or args.rule is not None:
+                raise archive.ArchiveError("--base and --rule require a native JSONL archive")
+            entries = parse_archive(path)
+            if args.command == "render":
+                render(entries)
+                return 0
+            return 0 if args.structure_only else legacy_check(path, entries, list_entries=args.list)
+
+        ledger = archive.read_native(path)
+        if args.command == "render":
+            rule = ledger.resolve_rule(args.rule) if args.rule is not None else None
+            render(ledger.entries(), ledger, rule)
+            return 0
+        if args.list:
+            return legacy_check(path, ledger.entries(), list_entries=True)
+        if args.base is not None:
+            check_base(path, ledger.data, args.base)
+        else:
+            print("lessons_graph: Git prefix unchecked. Use check --base REF to verify history.")
+        return native_check(ledger, structure_only=args.structure_only)
+    except (OSError, ValueError) as exc:
+        print(f"lessons_graph: {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

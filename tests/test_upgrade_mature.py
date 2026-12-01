@@ -329,7 +329,8 @@ class ExistingLoopWithItsOwnHookAndLedger(MigrationBase):
 
     def test_a_hook_that_cites_archived_rules_supersedes_the_generated_hook(self):
         (self.root / OWN_HOOK).write_text(
-            "# reads lessons-archive.md\nprint('Rules: L1.1, L1.2 — follow them.')\n")
+            "import json\nprint(json.dumps({'hookSpecificOutput': "
+            "{'additionalContext': 'Rules: L1.1, L1.2 — follow them.'}}))\n")
         rc, out = self.run_installer("--upgrade")
         self.assertEqual(rc, 0, out)
         self.assert_no_second_ledger_or_hook()

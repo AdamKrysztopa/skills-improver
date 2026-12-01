@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import os
 import shlex
 import subprocess
@@ -354,9 +355,12 @@ def main(argv: list[str]) -> int:
         parser.error("--include-catches requires export")
     if (args.record is not None) != (args.command == "correct"):
         parser.error("correct requires --record FILE")
+    locks = ExitStack()
     try:
         root = project_root()
-        path, mode = archive.select_archive(root, root / ARCHIVE_REL)
+        if args.command in ("capture", "pending", "publish", "correct"):
+            locks.enter_context(archive.project_lock(root, exclusive=False, wait=False))
+        path, mode = archive.select_archive(root, root / ARCHIVE_REL, validate_format=args.command in ("report", "export"))
         if args.command == "correct":
             if mode != "native":
                 raise archive.ArchiveError("correct requires a native archive")
@@ -374,7 +378,7 @@ def main(argv: list[str]) -> int:
                     pending = [entry.incident for entry in entries]
                 else:
                     ledger, text = archive.migrate_table(path.read_bytes()), archive.read_queue(queue_path())
-                    pending = [{"title": title} for title in archive.legacy_queue_titles(text)]
+                    pending = archive.legacy_queue_incidents(text)
                 print(report(ledger, pending, root, since=args.since, format=args.format or "text"))
             else:
                 from lessons_export import export
@@ -433,6 +437,8 @@ def main(argv: list[str]) -> int:
     except (OSError, ValueError, RecursionError) as exc:
         print(f"lessons_graph: {exc}", file=sys.stderr)
         return 2
+    finally:
+        locks.close()
 
 
 if __name__ == "__main__":

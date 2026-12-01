@@ -121,12 +121,11 @@ def parse_legacy_queue(path: Path) -> list[str]:
     return legacy_queue_titles(text)
 
 
-def legacy_queue_titles(text):
-    titles: list[str] = []
+def _legacy_queue_headings(lines):
     in_fence = False
     fence_marker = ""
     in_open = False
-    for line in text.splitlines():
+    for index, line in enumerate(lines):
         fence = FENCE_RE.match(line)
         if fence:
             marker = fence.group(1)
@@ -144,8 +143,17 @@ def legacy_queue_titles(text):
             continue
         title = QUEUE_TITLE_RE.match(line)
         if title:
-            titles.append(title.group(1).strip())
-    return titles
+            yield index, title.group(1).strip()
+
+
+def legacy_queue_titles(text):
+    return [title for _, title in _legacy_queue_headings(text.splitlines())]
+
+
+def legacy_queue_incidents(text):
+    lines = text.splitlines()
+    return [{"title": title, **_queue_metadata(lines[index + 1] if index + 1 < len(lines) else "")}
+            for index, title in _legacy_queue_headings(lines)]
 
 
 FORMAT_REL = ".claude/lessons-loop.json"
@@ -219,11 +227,15 @@ def _json(text):
     return json.loads(text, object_pairs_hook=_unique_object, parse_constant=_invalid_constant)
 
 
-def archive_format(root: Path) -> str:
+def archive_format(root: Path, *, native_archive=None) -> str:
     path = root / FORMAT_REL
     try:
         text = path.read_text(encoding="utf-8")
-    except FileNotFoundError:
+    except FileNotFoundError as exc:
+        if os.path.lexists(path):
+            raise ArchiveError(f"cannot read {FORMAT_REL}: {exc}") from exc
+        if native_archive is not None and os.path.lexists(native_archive):
+            raise ArchiveError(f"{FORMAT_REL} is missing for the existing native archive {native_archive}") from exc
         return "legacy"
     except (OSError, UnicodeError) as exc:
         raise ArchiveError(f"cannot read {FORMAT_REL}: {exc}") from exc
@@ -240,12 +252,13 @@ def native_path(legacy: Path) -> Path:
     return legacy.with_suffix(".jsonl")
 
 
-def select_archive(root: Path, legacy: Path) -> tuple[Path, str]:
+def select_archive(root: Path, legacy: Path, *, validate_format=False) -> tuple[Path, str]:
     override = os.environ.get("LESSONS_ARCHIVE")
+    if validate_format or not override:
+        mode = archive_format(root, native_archive=native_path(legacy) if validate_format else None)
     if override:
         path = Path(override)
         return path, "native" if path.suffix.lower() == ".jsonl" else "legacy"
-    mode = archive_format(root)
     return (native_path(legacy) if mode == "native" else legacy), mode
 
 
@@ -898,6 +911,19 @@ def _queue_structure(text):
     return len(text) if in_open else section_end, headings
 
 
+def _queue_metadata(line):
+    if not line.startswith(QUEUE_COMMENT):
+        return {}
+    line = line.rstrip()
+    if not line.endswith(" -->"):
+        raise ArchiveError("malformed queue metadata comment")
+    metadata = _json(line[len(QUEUE_COMMENT):-4])
+    _fields(metadata, QUEUE_ID_FIELDS)
+    _text(metadata["queue_id"], "queue_id", pattern=KEY_RE)
+    _incident_times(metadata["captured_at"], metadata["observed_at"])
+    return metadata
+
+
 def parse_native_queue(text):
     end, headings = _queue_structure(text)
     entries = []
@@ -907,13 +933,9 @@ def parse_native_queue(text):
         raw_body = text[after_title:stop]
         first, _, remainder = raw_body.partition("\n")
         incident = {"title": title}
-        if first.startswith(QUEUE_COMMENT):
-            if not first.rstrip().endswith(" -->"):
-                raise ArchiveError("malformed queue metadata comment")
-            metadata = _json(first.rstrip()[len(QUEUE_COMMENT):-4])
-            _fields(metadata, QUEUE_ID_FIELDS)
-            key = _text(metadata["queue_id"], "queue_id", pattern=KEY_RE)
-            _incident_times(metadata["captured_at"], metadata["observed_at"])
+        metadata = _queue_metadata(first)
+        if metadata:
+            key = metadata["queue_id"]
             if key in known:
                 raise ArchiveError(f"duplicate queue ID {key}")
             known.add(key)
@@ -950,6 +972,22 @@ def read_queue(path):
 def lock_path(path):
     path = path.resolve()
     return path.with_name(f".{path.name}.lock")
+
+
+@contextmanager
+def project_lock(root, *, exclusive, wait=True):
+    import fcntl
+
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        flags = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+        try:
+            fcntl.flock(fd, flags if wait else flags | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ArchiveError("Lessons Loop installation in progress; retry after it finishes") from exc
+        yield
+    finally:
+        os.close(fd)
 
 
 @contextmanager

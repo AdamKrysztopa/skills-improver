@@ -156,7 +156,7 @@ What gets installed into your project, and why each piece is there:
 | Piece | Default path | What it's for |
 |---|---|---|
 | the queue | `docs/lessons.md` | a short-lived working list. **Empty is healthy.** Entries are written the moment a mistake is caught, not at the end of a session — by then the bug is fixed and the reason is gone |
-| the archive | `docs/LESSONS-ARCHIVE.md` | one dated section per drain, one line per lesson, linked by six edge types. This is the loop's memory |
+| the archive | `docs/LESSONS-ARCHIVE.jsonl` in native mode | one record per drain, with decisions linked by six edge types. Use the installed checker to render it |
 | the hook | `.claude/hooks/session_start_lessons.py` | puts the archive's rules into every session automatically, so nobody has to open a file |
 | the checker | `scripts/lessons_graph.py` | fails (exit 1) on **oscillation** — a rule added, later removed as noise, later re-added — and on a rule **re-learned after it was applied**, which means it's in the wrong place, not that it's wrong. It follows the `reverses` / `recurs` edges Claude declared when draining; it does not discover on its own that two lessons are the same mistake |
 | capture skill | `.claude/skills/lessons/` | fires when a mistake is caught. Writes one entry and **stops** |
@@ -191,8 +191,7 @@ and archive untouched.
 - **An improvement didn't persist** — it was probably written into a plugin
   cache. See "What you get" above: improvements need a durable home.
 - **The lessons hook shows nothing at session start** — that's correct while
-  the archive is empty; it stays silent rather than printing something
-  reassuring. It also stays silent if the ledger is unreadable, by design: a
-  broken ledger must never block the session that was about to fix it.
+  the archive and queue are empty. If a native ledger cannot be read, SessionStart
+  prints a repair diagnostic. A broken ledger must never block the session that was about to fix it.
 - **"an installation is already here" (exit 2)** — nothing was written. Re-run
   with `--upgrade`; your queue and archive are preserved either way.

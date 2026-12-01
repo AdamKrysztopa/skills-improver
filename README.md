@@ -53,12 +53,82 @@ capture → queue → drain → route → archive → SessionStart
 ```
 
 - **Deterministic:** the queue and archive formats, the graph checker, and the
-  SessionStart injection. The checker warns on a single `recurs` edge and fails
-  when a rule has been re-learned 2 or more times, when a reversal is itself
-  reversed (oscillation), or when an edge names an id the archive does not hold.
+  SessionStart injection. The native checker flags two distinct recorded
+  incidents against the same live rule, or a reversal of a reversal. It also
+  rejects invalid archive structure, including missing native edge targets.
 - **The detector decides** only *when* to suggest capturing a lesson.
 - **Claude decides** what the lesson is, where it belongs, and which edges to
   declare; a re-learned rule moves from prose toward a test, hook or CI gate.
+
+## What the loop shows you
+
+Run the report from an installed project's root. The installer adapts the script path to
+the project's layout.
+
+```sh
+python3 scripts/lessons_graph.py report
+python3 scripts/lessons_graph.py report --since 2026-03-01 --format md
+```
+
+The report shows the latest five drains by default. It counts captured entries and
+drain decisions, shows which rules moved to a check, and flags recurrence against
+live rules. Check outcome counts come from instrumented safeguards that you've
+[opted in to record](plugins/skill-improver/skills/skill-improver/references/lessons-loop.md#recording-check-outcomes).
+
+Here is a synthetic report from a project with an imported drain and one native drain.
+
+```text
+Lessons Loop report
+
+Latest five drains · 2 selected
+
+Captured and drained
+  2 recorded captures in the activity window
+  1 pending now · 0 with unknown capture time across the ledger and queue
+  Migrated 2026-03-01 · historical capture and drain-entry totals unknown · 1 decision
+  Native drain 2 · 2026-03-03 · 1 drained entry · 1 decision
+
+Homes and moves
+  Decisions by home · instruction 1, reference 1, test 1
+  1 live rule by home · instruction 1, test 1
+  Migrated 2026-03-01 · 0 moves from prose to a hook, test, or CI check
+  Native drain 2 · 2026-03-03 · 1 move from prose to a hook, test, or CI check (1 retained prose)
+  L1.1 → L2.1 · test · retains prose
+
+Recurrence
+  Migrated 2026-03-01 · 0 of 1 decisions recorded a recurrence
+  Native drain 2 · 2026-03-03 · 1 of 1 decisions recorded a recurrence
+  No findings for live rule versions
+
+Check catches
+  Since native drain 2 at 2026-03-03T11:00:00Z
+  Coverage unknown · no attributable work observations in this window
+```
+
+## Contribute your archive
+
+Export a local snapshot with remapped identifiers and relative weeks.
+
+```sh
+python3 scripts/lessons_graph.py export --output lessons-share.json
+python3 -m json.tool lessons-share.json
+```
+
+Add `--include-catches` to a new export if you want to share aggregate work check
+outcomes. A snapshot of an empty native archive looks like this.
+
+```json
+{
+  "export_schema_version": 1,
+  "cutover_drain_id": null,
+  "unresolved_migrated_rule_ids": [],
+  "drains": []
+}
+```
+
+Review the whole file locally before sharing it. Even remapped structure can be
+recognizable. Contact the maintainer, Adam Krysztopa (`AdamKrysztopa`), to arrange
+submission before attaching an export anywhere.
 
 ## What it does not do
 
@@ -110,6 +180,15 @@ Restart Claude Code, then:
 Or just ask in plain language: "check my skills for updates", "make my
 deck-builder skill best-in-class", "we keep making the same mistake — make this
 project learn from it".
+
+## Upgrading to 1.5
+
+Update the plugin, then run `/skill-improver:seed-lessons --upgrade` in each project.
+The installer preserves existing queue and archive files and migrates supported tables into JSONL.
+The installer merges edits when the shipped base is known and stages files it needs you to review.
+Save each reviewed file as `resolved` in the named staging directory, then run
+`--upgrade --resolve-merge`. The current workflow stays active during review.
+After native cutover, use the installer's printed `report` command.
 
 ## Standalone (no plugin)
 

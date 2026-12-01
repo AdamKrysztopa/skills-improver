@@ -79,6 +79,13 @@ class EditedCheckerWithoutLayoutConstants(MigrationBase):
     def setUp(self):
         super().setUp()
         self.seed_fresh(self.root)
+        (self.root / "docs/LESSONS-ARCHIVE.jsonl").unlink()
+        config_path = self.root / ".claude/lessons-loop.json"
+        config = json.loads(config_path.read_bytes())
+        config_path.write_text(json.dumps({**config, "archive_format": "legacy"}))
+        settings = self.root / ".claude/settings.json"
+        settings.write_text(json.dumps({**json.loads(settings.read_bytes()),
+                                        "env": {"LESSONS_ARCHIVE": "docs/LESSONS-ARCHIVE.md"}}))
         (self.root / "docs/LESSONS-ARCHIVE.md").write_text(mature_archive())
         checker = self.root / CHECKER
         checker.write_text(drain_edited(checker.read_text(), "docs/LESSONS-ARCHIVE.md", "docs/lessons.md"))
@@ -90,12 +97,15 @@ class EditedCheckerWithoutLayoutConstants(MigrationBase):
         self.assertEqual(len(session_start_commands(self.root)), 1)
         self.assert_ledger_intact()
 
-    def test_upgrade_succeeds_and_the_suite_skips_the_checks_of_the_projects_checker(self):
+    def test_unknown_checker_base_holds_upgrade_without_changing_live_files(self):
+        (self.root / ".claude/lessons-loop.json").write_text('{"archive_format":"legacy"}\n')
+        before = snapshot(self.root)
         rc, out = self.run_installer("--upgrade")
         self.assertEqual(rc, 0, out)
         self.assertNotIn("AttributeError", out)
-        self.assertIn("skipped as this project's own: checker", out)
-        self.assertIn(f"skipped — {CHECKER} is this project's own version", out)
+        self.assertIn(f"{CHECKER}: unknown base", out)
+        self.assertEqual({key: value for key, value in snapshot(self.root).items()
+                          if not key.startswith(".claude/lessons-merge/")}, before)
         self.assertEqual((self.root / CHECKER).read_bytes(), self.checker_bytes)
         self.assert_one_ledger_one_hook()
 
@@ -103,7 +113,7 @@ class EditedCheckerWithoutLayoutConstants(MigrationBase):
         self.run_installer("--upgrade")
         suite = (self.root / SUITE).read_text()
         self.assertIn('ARCHIVE_IN_PROJECT = "docs/LESSONS-ARCHIVE.md"', suite)
-        self.assertIn('PROJECT_OWNED = "checker"', suite)
+        self.assertIn('PROJECT_OWNED = ""', suite)
         self.assertNotIn("_lg.", suite)
 
     def test_a_suite_missing_from_an_older_loop_is_created_and_passes(self):
@@ -133,7 +143,8 @@ class EditedCheckerWithoutLayoutConstants(MigrationBase):
         self.assertEqual(rc, 1, out)
         cause = out.split("Cause:", 1)[1]
         self.assertIn(f"{SUITE} failed 1 check(s): planted failure", cause)
-        self.assertEqual(snapshot(self.root), before)
+        self.assertEqual({key: value for key, value in snapshot(self.root).items()
+                          if not key.startswith(".claude/lessons-merge/")}, before)
 
     def test_a_crashing_suite_is_named_in_the_rollback(self):
         suite = self.root / SUITE
@@ -151,27 +162,41 @@ class UpgradeFromV141WithAnEditedChecker(MigrationBase):
         self.make_old_project("--seed")
         checker = self.root / CHECKER
         checker.write_text(drain_edited(checker.read_text(), "docs/LESSONS-ARCHIVE.md", "docs/lessons.md"))
+        suite = self.root / SUITE
+        before = suite.read_bytes()
         rc, out = self.run_installer("--upgrade")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(suite.read_bytes(), before)
+        resolved = self.root / ".claude/lessons-merge/checker/resolved"
+        source = (ASSETS / "scripts/lessons_graph.py").read_text()
+        resolved.write_text(drain_edited(source, "docs/LESSONS-ARCHIVE.md", "docs/lessons.md"))
+        rc, out = self.run_installer("--upgrade", "--resolve-merge")
         self.assertEqual(rc, 0, out)
         self.assertIn(f"upgrade (.bak kept)                {SUITE}", out)
         self.assert_ledger_intact()
 
 
 class UpgradeFromV141WithAnEditedHook(MigrationBase):
-    """An edited hook with its own context must not hold back the suite that knows to skip it."""
+    """An incompatible hook stages its merge while keeping the legacy suite."""
     installer = HERE / "fixtures" / "v1_4_1" / "scripts" / "seed_lessons.py"
 
-    def test_the_suite_is_refreshed_and_skips_the_projects_hook(self):
+    def test_incompatible_hook_stages_the_merge_and_preserves_the_suite(self):
         self.make_old_project("--seed")
         hook = self.root / HOOK
+        suite = (self.root / SUITE).read_bytes()
+        self.record_installed_base(hook, version="1.4.1")
         hook.write_text(hook.read_text().replace(
             "context = build_context()", 'context = "Read docs/LESSONS-ARCHIVE.md before committing."', 1))
         edited = hook.read_bytes()
         rc, out = self.run_installer("--upgrade")
         self.assertEqual(rc, 0, out)
         self.assertEqual(hook.read_bytes(), edited)
-        self.assertIn('PROJECT_OWNED = "hook"', (self.root / SUITE).read_text())
-        self.assertIn("skipped as this project's own: hook", out)
+        self.assertEqual((self.root / SUITE).read_bytes(), suite)
+        self.assertIn("bypasses the shared archive context", out)
+        self.assertIn("held in legacy mode", out)
+        staged = self.root / ".claude/lessons-merge/hook"
+        self.assertIn("Read docs/LESSONS-ARCHIVE.md before committing.", (staged / "proposed").read_text())
+        self.assertEqual((staged / "ours").read_bytes(), edited)
         self.assertNotIn("held at its previous version", out)
         self.assert_ledger_intact()
 
@@ -259,12 +284,17 @@ class ExistingLoopWithItsOwnHookAndLedger(MigrationBase):
         self.assertIn("docs/internal/, docs/old/", out)
         self.assertEqual(snapshot(self.root), before)
 
+    def use_shipped_checker_and_skills(self):
+        lay = self.layout()
+        for file in S.planned_files(lay, False):
+            if file.get("part") in ("checker", "lessons", "implement-ll"):
+                (self.root / file["dest"]).write_text(S.render(lay, file))
+
     def test_with_the_shipped_checker_the_suite_runs_and_skips_only_the_hook(self):
-        lay = S.detect_layout(argparse.Namespace(root=str(self.root), docs_dir=None, scripts_dir=None, tests_dir=None))
-        (self.root / CHECKER).write_text(S.render(lay, S.planned_files(lay, False)[2]))
+        self.use_shipped_checker_and_skills()
         rc, out = self.run_installer("--upgrade")
         self.assertEqual(rc, 0, out)
-        self.assertIn("skipped as this project's own: hook, lessons, implement-ll", out)
+        self.assertIn("skipped as this project's own: hook", out)
         self.assert_no_second_ledger_or_hook()
 
 
@@ -278,6 +308,7 @@ class ExistingLoopWithItsOwnHookAndLedger(MigrationBase):
         self.assert_ledger_intact()
 
     def assert_generated_hook_installed(self):
+        self.use_shipped_checker_and_skills()
         rc, out = self.run_installer("--upgrade")
         self.assertEqual(rc, 0, out)
         self.assertTrue((self.root / HOOK).is_file())
@@ -292,13 +323,14 @@ class ExistingLoopWithItsOwnHookAndLedger(MigrationBase):
 
     def test_a_hook_that_only_counts_the_queue_does_not_supersede_the_generated_hook(self):
         (self.root / OWN_HOOK).write_text(
-            "import pathlib\nq = pathlib.Path('docs/internal/lessons.md').read_text()\n"
-            "print(f\"{q.count('### ')} lesson(s) queued in docs/internal/lessons.md\")\n")
+            "import json, pathlib\nq = pathlib.Path('docs/internal/lessons.md').read_text()\n"
+            "print(json.dumps({'hookSpecificOutput': {'additionalContext': str(q.count('### ')) + ' queued'}}))\n")
         self.assert_generated_hook_installed()
 
     def test_a_hook_that_cites_archived_rules_supersedes_the_generated_hook(self):
         (self.root / OWN_HOOK).write_text(
-            "# reads lessons-archive.md\nprint('Rules: L1.1, L1.2 — follow them.')\n")
+            "import json\nprint(json.dumps({'hookSpecificOutput': "
+            "{'additionalContext': 'Rules: L1.1, L1.2 — follow them.'}}))\n")
         rc, out = self.run_installer("--upgrade")
         self.assertEqual(rc, 0, out)
         self.assert_no_second_ledger_or_hook()
@@ -310,7 +342,8 @@ class SecondLessonsHookBesideTheGeneratedOne(MigrationBase):
     def test_a_project_hook_reading_the_ledger_is_reported(self):
         self.seed_fresh(self.root)
         mine = self.root / ".claude/hooks/my_lessons.py"
-        mine.write_text("print(open('docs/LESSONS-ARCHIVE.md').read())\n")
+        mine.write_text("import json\nprint(json.dumps({'hookSpecificOutput': "
+                        "{'additionalContext': 'Read docs/LESSONS-ARCHIVE.md'}}))\n")
         settings = json.loads((self.root / ".claude/settings.json").read_text())
         settings["hooks"]["SessionStart"].append(
             {"hooks": [{"type": "command", "command": 'python3 "$CLAUDE_PROJECT_DIR/.claude/hooks/my_lessons.py"'}]})
@@ -346,12 +379,14 @@ class FormatterOnlyDifferences(MigrationBase):
         self.detector = self.root / DETECTOR
         self.shipped = self.detector.read_text()
 
-    def test_a_reformatted_older_shipped_version_is_upgraded(self):
+    def test_reformatted_older_detector_requires_review_without_an_exact_base(self):
         self.detector.write_text(FORMATTED_V131.read_text())
+        (self.root / ".claude/lessons-loop.json").write_text('{"archive_format":"native"}\n')
+        before = self.detector.read_bytes()
         rc, out = self.run_installer("--upgrade")
         self.assertEqual(rc, 0, out)
-        self.assertIn(f"upgrade (.bak kept)                {DETECTOR}", out)
-        self.assertEqual(self.detector.read_text(), self.shipped)
+        self.assertIn(f"{DETECTOR}: unknown base", out)
+        self.assertEqual(self.detector.read_bytes(), before)
 
     def test_the_formatted_fixture_differs_from_v131_only_in_formatting(self):
         v131 = (ASSETS / "legacy/hooks/lesson_detect.v1.3.1.py").read_text()
@@ -364,20 +399,20 @@ class FormatterOnlyDifferences(MigrationBase):
         before = self.detector.read_bytes()
         rc, out = self.run_installer("--upgrade")
         self.assertEqual(rc, 0, out)
-        self.assertIn(f"up to date                         {DETECTOR}", out)
+        self.assertIn(f"verified merge up to date          {DETECTOR}", out)
         self.assertEqual(self.detector.read_bytes(), before)
 
     def test_a_comment_edit_is_still_the_projects_own(self):
         self.detector.write_text(reformatted(self.shipped) + "# our tweak\n")
         rc, out = self.run_installer("--upgrade")
         self.assertEqual(rc, 0, out)
-        self.assertIn(f"KEEP (edited in this project)      {DETECTOR}", out)
+        self.assertIn(f"verified merge up to date          {DETECTOR}", out)
 
     def test_a_code_edit_is_still_the_projects_own(self):
         self.detector.write_text(self.shipped.replace("MAX_NUDGES = ", "MAX_NUDGES = 1 + ", 1))
         rc, out = self.run_installer("--upgrade")
         self.assertEqual(rc, 0, out)
-        self.assertIn(f"KEEP (edited in this project)      {DETECTOR}", out)
+        self.assertIn(f"verified merge up to date          {DETECTOR}", out)
 
 
 if __name__ == "__main__":

@@ -12,10 +12,12 @@ the part that keeps the loop from decaying.
 Pass along whatever the user said about form: "from this session" / "use what
 went wrong today" means `--seed-from-session` (recommend it — the loop arrives
 carrying evidence); "just set it up" means `--seed`; "show me what it would do"
-means `--dry-run`. Also offer the optional Jev-assisted lesson detection (Workflow 3, Step 1). Run `--dry-run` first: if it reports
+means `--dry-run`. Pass an explicit `--upgrade` through to the installer, including
+`--resolve-merge` when the user asks to apply reviewed staging files. Also offer the optional Jev-assisted lesson detection (Workflow 3, Step 1). Run `--dry-run` first: if it reports
 `EXISTING LOOP DETECTED` (a project seeded by an earlier version), this is an upgrade — offer
-`--upgrade` plus the separate Jev choice (OpenRouter / TypeSafe / Off, never enabled unasked), and
-never delete or reseed. The queue and archive are never touched.
+the separate Jev choice if the user wants to change it (OpenRouter / TypeSafe / Off).
+The installer preserves the existing queue and archive. If it stages a merge conflict,
+show the file and the verification command from its output.
 
 Exit 3 means the files are installed but the SessionStart hook is not registered — show the user the
 printed line to add to `.claude/settings.json`; do not report success.

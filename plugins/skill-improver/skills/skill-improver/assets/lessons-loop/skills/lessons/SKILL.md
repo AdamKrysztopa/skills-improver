@@ -26,7 +26,18 @@ known.
 
 ## Write the entry
 
-Append to the `## Open` section of `docs/lessons.md`:
+Check `archive_format` in `.claude/lessons-loop.json`. For `native`, prepare a JSON
+file with a short `title`, a Markdown `body` containing the three bullets below,
+and a UTC `observed_at` if you know it. Use `null` or omit it when unknown.
+
+```sh
+python3 "scripts/lessons_graph.py" capture --entry FILE.json
+```
+
+A successful run prints a receipt. The command assigns the queue ID and capture time.
+
+For `legacy` or an absent format file, append the Markdown entry to `## Open` in
+`docs/lessons.md`.
 
 ```markdown
 ### <short title>
@@ -37,7 +48,7 @@ Append to the `## Open` section of `docs/lessons.md`:
 - **Candidate home:** <a suggestion, explicitly not a decision>
 ```
 
-Do not assign an id. Ids are assigned at drain time.
+In legacy mode the drain assigns the display ID.
 
 ### `Generalises to` is the filter
 

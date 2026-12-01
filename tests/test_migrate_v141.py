@@ -63,17 +63,19 @@ class UpgradeFromV141(MigrationBase):
         self.assertEqual(rc, 0, out)
         self.assert_ledger_intact()
 
-    def test_an_edited_v141_hook_is_kept_and_the_suite_skips_its_checks(self):
+    def test_an_edited_v141_hook_is_merged_and_verified(self):
         self.make_old_project("--seed")
         hook, loop_test = self.root / HOOK, self.root / LOOP_TEST
+        self.record_installed_base(hook, version="1.4.1")
         hook.write_text(hook.read_text() + "\n# MY LOCAL RULE\n")
         edited = hook.read_bytes()
         rc, out = self.run_installer("--upgrade")
         self.assertEqual(rc, 0, out)
-        self.assertIn("KEPT AS YOU LEFT THEM", out)
-        self.assertIn("skipped as this project's own: hook", out)
-        self.assertEqual(hook.read_bytes(), edited)
-        self.assertIn('PROJECT_OWNED = "hook"', loop_test.read_text())
+        self.assertIn("merge cleanly (.bak kept)", out)
+        self.assertIn("Active archive format: native", out)
+        self.assertIn("# MY LOCAL RULE", hook.read_text())
+        self.assertEqual(hook.with_suffix(".py.bak").read_bytes(), edited)
+        self.assertIn('PROJECT_OWNED = ""', loop_test.read_text())
         self.assert_ledger_intact()
 
     def test_upgraded_machinery_is_identical_to_a_fresh_install(self):

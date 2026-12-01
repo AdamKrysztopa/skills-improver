@@ -51,7 +51,7 @@ LOCK_TIMEOUT_S = 1.0
 STALE_S = 10
 STATE_TTL_S = 86400
 PAUSE_S = 1800
-STATE_VERSION = 1
+STATE_VERSION = 2
 EVAL_ENV = "SKILL_IMPROVER_JEV_EVAL"
 EVENTS = (("PostToolUse", "Bash|Edit|Write|MultiEdit"), ("PostToolUseFailure", None), ("UserPromptSubmit", None))
 PROJECT_SETTINGS = (".claude/settings.json", ".claude/settings.local.json")
@@ -104,6 +104,49 @@ def _tool_key(tool: str, tool_input: dict, cwd: object) -> tuple[str, str]:
     return redact(f"{tool}:{target}", 200), target
 
 
+_GRAPH_INVOCATION = re.compile(r"""(?:^|[\s/'"])(?:lessons_graph\.py|-[IBESsu]*m\s+['"]?lessons_graph)['"]?(?=\s|$)([^;&|\n]*)""")
+_CAPTURE_ARGUMENT = re.compile(r"""(?:^|\s)['"]?(?:capture|--entry)['"]?(?=\s|=|$)""")
+_CAPTURE_RECEIPT = re.compile(r"LESSONS_CAPTURE_V1 (q-[0-9a-f]{32}) (.{2,962})")
+
+
+def capture_invocation(command):
+    if not isinstance(command, str):
+        return False
+    command = command.replace(chr(92) + chr(10), "")
+    return any(_CAPTURE_ARGUMENT.search(match[1]) for match in _GRAPH_INVOCATION.finditer(command))
+
+
+def is_capture_command(payload):
+    tool_input = payload.get("tool_input")
+    return (payload.get("tool_name") == "Bash" and isinstance(tool_input, dict)
+            and capture_invocation(tool_input.get("command")))
+
+
+def capture_receipt(payload):
+    result = payload.get("tool_response")
+    if isinstance(result, dict):
+        if result.get("interrupted") or result.get("exitCode", 0) != 0:
+            return None
+        result = result.get("stdout")
+    if not isinstance(result, str):
+        return None
+    match = _CAPTURE_RECEIPT.fullmatch(result.rstrip("\r\n"))
+    if not match:
+        return None
+    try:
+        title = json.loads(match[2])
+    except ValueError:
+        return None
+    if isinstance(title, str) and 1 <= len(title) <= 160 and len(title.splitlines()) == 1:
+        return match[1], title
+    return None
+
+
+def is_capture_event(event, payload):
+    return is_capture_command(payload) or (event == "PostToolUse" and payload.get("tool_name") == "Bash"
+                                           and capture_receipt(payload) is not None)
+
+
 def normalize(event: str, payload: dict) -> dict | None:
     """Reduce a hook payload to the compact event Jev sees, or None to skip it.
 
@@ -121,6 +164,8 @@ def normalize(event: str, payload: dict) -> dict | None:
             return None
         return {"k": "prompt", "text": redact(prompt.strip(), 300)}
 
+    if is_capture_event(event, payload):
+        return None
     tool = payload.get("tool_name")
     tool_input = payload.get("tool_input")
     if not isinstance(tool, str) or not isinstance(tool_input, dict):
@@ -155,7 +200,7 @@ def build_body(model: str, window: list[dict], trigger: str) -> dict:
     """The Jev request body: one compact window, one yes/no question."""
     return {
         "model": model,
-        "state": {"trigger": trigger, "events": window},
+        "state": {"trigger": trigger, "events": [ev for ev in window if not capture_invocation(ev.get("cmd"))]},
         "questions": {"worthy": {"type": "noul", "instructions": QUESTION}},
     }
 
@@ -323,14 +368,18 @@ def new_state() -> dict:
 
 
 def load_state(path: Path, *, now: float) -> dict:
-    """Load a session's state; missing, stale, corrupt or foreign-version files give a fresh one."""
+    """Load session state, discarding event text saved before capture suppression."""
     try:
         if now - path.stat().st_mtime > STATE_TTL_S:
             return new_state()
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return new_state()
-    if not isinstance(data, dict) or data.get("v") != STATE_VERSION:
+    if not isinstance(data, dict):
+        return new_state()
+    if data.get("v") == 1:
+        return {**new_state(), **data, "v": STATE_VERSION, "window": []}
+    if data.get("v") != STATE_VERSION:
         return new_state()
     return {**new_state(), **data}
 
@@ -557,12 +606,22 @@ def run(event: str, payload: dict, provider: str, *, env: dict, project_dir: Pat
         The hook's JSON output, or None when there is nothing to say. Without writable state
         the caps cannot be enforced, so the detector stays inactive rather than call unbounded.
     """
+    session = re.sub(r"[^\w.-]", "_", str(payload.get("session_id") or "nosession"))[:64]
+    if is_capture_event(event, payload):
+        if event == "PostToolUse" and env.get(EVAL_ENV):
+            receipt = capture_receipt(payload)
+            if receipt:
+                queue_id, title = receipt
+                eval_logger(env, project_dir, session[:36], now)(
+                    {"e": "queue_write", "queue_id": queue_id, "titles": [redact(title, 80)]}
+                )
+        return None
+
     key = find_key(provider, env, project_dir)
     ev = normalize(event, payload) if key else None
     if ev is None:
         return None
     ev = _scrub(ev, key)
-    session = re.sub(r"[^\w.-]", "_", str(payload.get("session_id") or "nosession"))[:64]
     path = state_dir / (session + ".json")
     with locked(path) as ok:
         if not ok:

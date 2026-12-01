@@ -99,6 +99,9 @@ class SeedJevTests(unittest.TestCase):
     def test_seed_from_session_and_typesafe(self):
         rc, out = self.seed("--seed-from-session", "--jev-provider", "typesafe", env={"TYPESAFE_API_KEY": KEY})
         self.assertEqual(rc, 0, out)
+        self.assertIn('capture --entry FILE.json', out)
+        self.assertEqual(json.loads((self.root / ".claude/lessons-loop.json").read_text())["archive_format"], "native")
+        self.assertEqual((self.root / "docs/LESSONS-ARCHIVE.jsonl").read_bytes(), b"")
         cmd = self.read_local()["hooks"]["PostToolUseFailure"][0]["hooks"][0]["command"]
         self.assertTrue(cmd.endswith("lesson_detect.py\" typesafe || true"))
         self.probe.assert_called_once_with("typesafe", KEY)

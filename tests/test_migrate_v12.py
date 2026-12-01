@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -97,6 +98,20 @@ class MigrationBase(unittest.TestCase):
                               env=self.env(), capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
+    def record_installed_base(self, *files, version="1.4.2"):
+        path = self.root / ".claude/lessons-loop.json"
+        config = json.loads(path.read_bytes()) if path.exists() else {"archive_format": "legacy"}
+        installed = config.setdefault("components", {})
+        for item in files:
+            dest = Path(item)
+            if dest.is_absolute():
+                dest = dest.relative_to(self.root)
+            installed[dest.as_posix()] = {
+                "sha256": hashlib.sha256((self.root / dest).read_bytes()).hexdigest(),
+                "version": version,
+            }
+        path.write_text(json.dumps(config), encoding="utf-8")
+
     def seed_fresh(self, root: Path, *args):
         with mock.patch.dict(os.environ, self.env()), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(S.main(["--root", str(root), "--seed", *args]), 0)
@@ -156,11 +171,11 @@ class MigrationBase(unittest.TestCase):
             (fresh / name).mkdir()
         self.seed_fresh(fresh, *fresh_args)
         migrated, pristine = self.tree_without_baks(), snapshot(fresh)
-        data = {"docs/lessons.md", "docs/LESSONS-ARCHIVE.md"}
+        data = {"docs/lessons.md", "docs/LESSONS-ARCHIVE.md", "docs/LESSONS-ARCHIVE.jsonl"}
         for rel, content in pristine.items():
             if rel not in data:
                 self.assertEqual(migrated.get(rel), content, rel)
-        self.assertEqual(set(migrated) - set(pristine), set())
+        self.assertEqual(set(migrated) - set(pristine) - data, set())
 
 
 class InstallLeavesNoBytecode(MigrationBase):
@@ -326,26 +341,27 @@ class UpgradeFromV12(MigrationBase):
         self.assertIn("0 carry your own edits", out)
         self.assertNotIn("KEEP", out)
 
-    def test_a_file_the_project_amended_is_kept_untouched_and_reported(self):
+    def test_amended_files_merge_once_when_their_base_is_identified(self):
         implement = self.root / ".claude/skills/implement-ll/SKILL.md"
         hook = self.root / ".claude/hooks/session_start_lessons.py"
-        loop_test = self.root / LOOP_TEST
+        self.record_installed_base(implement, hook, version="1.2.0")
         implement.write_text(implement.read_text() + "\n- Learned rule: always rerun the nightly job twice.\n")
         hook.write_text(hook.read_text() + "\n# MY LOCAL TWEAK\n")
-        edited = {p: p.read_bytes() for p in (implement, hook)}
-        for args in (("--upgrade",), ("--upgrade", "--jev-provider", "openrouter"), ("--upgrade",)):
-            rc, out = self.run_installer(*args)
-            self.assertEqual(rc, 0, out)
-            self.assertIn("KEPT AS YOU LEFT THEM", out)
-            self.assertIn(".claude/skills/implement-ll/SKILL.md", out)
-            self.assertNotIn("held at its previous version", out)
-            for path, content in edited.items():
-                self.assertEqual(path.read_bytes(), content)
-            self.assertIn('PROJECT_OWNED = "hook implement-ll"', loop_test.read_text())
-        self.assertTrue((self.root / DETECTOR).exists())
-        dry = self.run_installer("--dry-run")[1]
-        self.assertIn("KEEP (edited in this project)", dry)
-        self.assertNotIn("HELD", dry)
+        edited = {path: path.read_bytes() for path in (implement, hook)}
+        rc, out = self.run_installer("--upgrade")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Active archive format: native", out)
+        self.assertIn("nightly job twice", implement.read_text())
+        self.assertIn("publish --drain", implement.read_text())
+        self.assertIn("MY LOCAL TWEAK", hook.read_text())
+        self.assertIn("native_snapshot", hook.read_text())
+        for path, content in edited.items():
+            self.assertEqual(path.with_name(path.name + ".bak").read_bytes(), content)
+        before = snapshot(self.root)
+        rc, out = self.run_installer("--upgrade")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(snapshot(self.root), before)
+        self.assertIn("verified merge up to date", out)
 
     def test_an_amended_loop_test_holds_the_hook_at_its_previous_version(self):
         hook = self.root / ".claude/hooks/session_start_lessons.py"
@@ -359,14 +375,17 @@ class UpgradeFromV12(MigrationBase):
         self.assertIn(f".claude/hooks/session_start_lessons.py held at its previous version because "
                       f"{LOOP_TEST} carries your edits", out)
 
-    def test_an_amended_checker_is_kept_while_the_rest_upgrades(self):
+    def test_an_amended_checker_merges_the_shipped_commands_and_local_edit(self):
         checker = self.root / "scripts/lessons_graph.py"
+        self.record_installed_base(checker, version="1.2.0")
         checker.write_text(checker.read_text() + "\n# MY LOCAL TWEAK\n")
         edited = checker.read_bytes()
         rc, out = self.run_installer("--upgrade")
         self.assertEqual(rc, 0, out)
-        self.assertEqual(checker.read_bytes(), edited)
-        self.assertNotIn("held at its previous version", out)
+        self.assertIn("MY LOCAL TWEAK", checker.read_text())
+        self.assertIn("archive.publish", checker.read_text())
+        self.assertEqual(checker.with_name("lessons_graph.py.bak").read_bytes(), edited)
+        self.assertIn("Active archive format: native", out)
 
     def test_moving_an_amended_file_aside_lets_the_upgrade_install_the_current_one(self):
         hook = self.root / ".claude/hooks/session_start_lessons.py"

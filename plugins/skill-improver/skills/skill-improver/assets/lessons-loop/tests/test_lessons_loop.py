@@ -16,9 +16,11 @@ suite was written against, so its checks are skipped and the skip is printed.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -71,12 +73,12 @@ def check(name: str, condition: bool, detail: str = "") -> None:
         print(f"  FAIL {name}  {detail}")
 
 
-def run_checker(archive: Path, queue: Path | None = None):
+def run_checker(archive: Path, queue: Path | None = None, *, args=(), root=None, data=None):
     env = {**os.environ, "LESSONS_ARCHIVE": str(archive)}
     if queue:
         env["LESSONS_QUEUE"] = str(queue)
-    return subprocess.run([sys.executable, str(CHECKER)], env=env,
-                          capture_output=True, text=True)
+    return subprocess.run([sys.executable, str(CHECKER), *args], env=env, cwd=root,
+                          input=data, capture_output=True, text=True)
 
 
 def make_project(archive_text: str | None, queue_text: str | None) -> Path:
@@ -90,6 +92,8 @@ def make_project(archive_text: str | None, queue_text: str | None) -> Path:
         return dest
 
     place(f"{SCRIPTS_IN_PROJECT}/lessons_graph.py", CHECKER)
+    for dependency in ("lessons_archive.py", "lessons_catch.py", "lessons_report.py", "lessons_export.py"):
+        place(f"{SCRIPTS_IN_PROJECT}/{dependency}", CHECKER.with_name(dependency))
     place(HOOK_IN_PROJECT, HOOK)
     for rel, text in ((ARCHIVE_IN_PROJECT, archive_text), (QUEUE_IN_PROJECT, queue_text)):
         if text is None:
@@ -121,10 +125,10 @@ def gate(root: Path, *homes: str) -> None:
         settings.write_text(json.dumps({"hooks": {"PreToolUse": [{"hooks": commands}]}}), encoding="utf-8")
 
 
-def run_hook(root: Path):
+def run_hook(root: Path, *, env=None):
     proc = subprocess.run(
         [sys.executable, str(root / HOOK_IN_PROJECT)],
-        env={**os.environ, "CLAUDE_PROJECT_DIR": str(root)},
+        env={**os.environ, "CLAUDE_PROJECT_DIR": str(root), **(env or {})},
         capture_output=True, text=True, cwd=str(root),
     )
     context = ""
@@ -197,6 +201,347 @@ def checker_checks() -> None:
     check("missing archive exits zero", missing.returncode == 0)
     check("missing archive reports cleanly, not as a finding",
           "no archive" in missing.stdout and "OSCILLATION" not in missing.stdout)
+
+
+
+def native_decision(seq, ordinal, key, rule, *homes, edges=(), queue_ids=()):
+    return {
+        "id": f"L{seq}.{ordinal}", "rule_key": key, "disposition": "applied",
+        "rule": rule, "reason": None, "homes": [{"kind": k, "path": p} for k, p in homes],
+        "implementation_revision": None, "edges": list(edges), "queue_ids": list(queue_ids),
+    }
+
+
+def native_drain(seq, decisions, *incidents):
+    return {
+        "schema_version": 1, "type": "drain", "provenance": "native",
+        "drain_id": f"{seq:064x}", "drain_seq": seq, "drained_at": f"2026-06-{seq:02d}T12:00:00Z",
+        "workflow_version": "1.5.0", "model": None, "decisions": decisions,
+        "incidents": list(incidents),
+    }
+
+
+def native_incident(queue_id, *targets):
+    return {
+        "queue_id": queue_id, "captured_at": "2026-06-02T10:00:00Z", "observed_at": None,
+        "title": f"Incident {queue_id}", "assessment": {
+            "status": "matched" if targets else "none_found", "targets": list(targets),
+        },
+    }
+
+
+def write_jsonl(path, *records):
+    path.write_text("".join(json.dumps(record) + "\n" for record in signed_records(records)), encoding="utf-8")
+
+
+def signed_records(records):
+    ids = {}
+    for record in records:
+        if record.get("provenance") == "native":
+            fields = ("schema_version", "model", "incidents", "related_queue_ids")
+            candidate = {key: record[key] for key in fields if key in record}
+            candidate["decisions"] = [{k: v for k, v in d.items() if k != "id"} for d in record["decisions"]]
+            canonical = json.dumps(candidate, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n"
+            identifier = hashlib.sha256(canonical.encode()).hexdigest()
+            ids[record["drain_id"]] = identifier
+            yield {**record, "drain_id": identifier}
+        elif record["type"] == "correction":
+            target = record["target_drain_id"]
+            yield {**record, "target_drain_id": ids.get(target, target)}
+        else:
+            yield record
+
+
+def native_checker_checks():
+    print("\nCHECKER — native structure and recorded findings")
+    first = native_drain(1, [native_decision(1, 1, "prior-rule", "Record the original time.",
+                                           ("instruction", "CLAUDE.md"))])
+    recurrence = {"kind": "recurs", "target": "prior-rule", "queue_ids": ["incident-a", "incident-b"]}
+    second = native_drain(2, [native_decision(2, 1, "time-check", "Validate the timestamp.",
+                                            ("test", "tests/test_time.py"), edges=[recurrence],
+                                            queue_ids=["incident-a", "incident-b"])],
+                          native_incident("incident-a", "prior-rule"),
+                          native_incident("incident-b", "prior-rule"))
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "archive.jsonl"
+        write_jsonl(path, first, second)
+        finding = run_checker(path, args=("check",))
+        check("two incidents in one decision flag the live prior version",
+              finding.returncode == 1 and "L1.1" in finding.stdout and "2 recorded incident" in finding.stdout,
+              finding.stdout + finding.stderr)
+        structure = run_checker(path, args=("check", "--structure-only"))
+        check("structure-only permits actionable findings", structure.returncode == 0,
+              structure.stdout + structure.stderr)
+        rendered = run_checker(path, args=("render",))
+        check("render shows display IDs and derived assessments",
+              rendered.returncode == 0 and "L2.1" in rendered.stdout and "would_have_caught" in rendered.stdout
+              and "incident-b" in rendered.stdout, rendered.stdout + rendered.stderr)
+
+        repair = native_drain(3, [native_decision(3, 1, "time-repair", "Verify before storing.",
+                                                ("hook", ".claude/hooks/time.py"), edges=[
+                                                    {"kind": "supersedes", "target": "prior-rule"},
+                                                ])])
+        write_jsonl(path, first, second, repair)
+        retired = run_checker(path, args=("check",))
+        check("retiring a version clears its actionable finding",
+              retired.returncode == 0 and "RECURRENCE" not in retired.stdout, retired.stdout + retired.stderr)
+
+        second["incidents"].append(native_incident("incident-a", "prior-rule"))
+        write_jsonl(path, first, second)
+        reused = run_checker(path, args=("check", "--structure-only"))
+        check("a queue entry cannot be consumed twice",
+              reused.returncode == 2 and "repeated consumption" in reused.stderr, reused.stderr)
+        second["incidents"].pop()
+
+        second["incidents"][1]["assessment"]["targets"] = ["time-check"]
+        write_jsonl(path, first, second)
+        malformed = run_checker(path, args=("check", "--structure-only"))
+        check("assessment and recurrence pairs must agree", malformed.returncode == 2,
+              malformed.stdout + malformed.stderr)
+
+
+def native_publish_checks():
+    print("\nPUBLISH — capture reaches the archive")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        ledger, queue = root / "archive.jsonl", root / "lessons.md"
+        ledger.touch()
+        queue.write_text("## Open\n", encoding="utf-8")
+        capture = run_checker(ledger, queue, args=("capture", "--entry", "-"),
+                              data='{"title":"Publish this","body":"A lesson worth recording."}')
+        check("capture emits a receipt", capture.returncode == 0 and capture.stdout.startswith("LESSONS_CAPTURE_V1 "),
+              capture.stderr)
+        if capture.returncode:
+            return
+        staged = run_checker(ledger, queue, args=("pending",))
+        if staged.returncode:
+            check("pending returns the new entry", False, staged.stderr)
+            return
+        snapshot = json.loads(staged.stdout)
+        incident, = snapshot["incidents"]
+        decision = native_decision(1, 1, "verified-rule", "Record the lesson.",
+                                   ("instruction", "CLAUDE.md"), queue_ids=[incident["queue_id"]])
+        del decision["id"]
+        batch = root / "drain.json"
+        batch.write_text(json.dumps({**snapshot, "model": None, "incidents": [
+            {**incident, "assessment": {"status": "none_found", "targets": []}},
+        ], "decisions": [decision]}), encoding="utf-8")
+        publish = run_checker(ledger, queue, args=("publish", "--drain", str(batch)))
+        check("publish prints a five-line summary", publish.returncode == 0 and len(publish.stdout.splitlines()) == 5,
+              publish.stdout + publish.stderr)
+        if publish.returncode:
+            return
+        record = json.loads(ledger.read_bytes())
+        check("publish archives the captured ID and clears the entry",
+              record["incidents"][0]["queue_id"] == incident["queue_id"] and "Publish this" not in queue.read_text())
+
+
+def native_observation_checks():
+    print("\nOBSERVATION — personal opt-in, coverage and shareable export")
+    root = make_project(None, "## Open\n")
+    try:
+        with tempfile.TemporaryDirectory() as state:
+            path = (root / ARCHIVE_IN_PROJECT).with_suffix(".jsonl")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            config = root / ".claude/lessons-loop.json"
+            config.parent.mkdir(exist_ok=True)
+            config.write_text('{"archive_format":"native"}\n', encoding="utf-8")
+            rule_key = "private-rule-key-canary"
+            rule_text = "private-rule-text-canary"
+            payload = native_drain(1, [native_decision(1, 1, rule_key, rule_text, ("test", "tests/check.py"))])
+            payload["drained_at"] = "2000-01-01T00:00:00Z"
+            write_jsonl(path, payload)
+            env = {"XDG_STATE_HOME": state, "LESSONS_ARCHIVE": str(path),
+                   "CLAUDE_PROJECT_DIR": str(root), "LESSONS_QUEUE": str(root / QUEUE_IN_PROJECT),
+                   "PYTHONPATH": str(root / SCRIPTS_IN_PROJECT), "LESSONS_LOOP_VERIFY": "1"}
+            bin_dir = root / SCRIPTS_IN_PROJECT
+
+            def cli(*args, environment=env):
+                return subprocess.run([sys.executable, *args], env={**os.environ, **environment},
+                                      cwd=root, capture_output=True, text=True)
+
+            proc, ctx = run_hook(root, env=env)
+            check("SessionStart stays quiet about an opt-out", proc.returncode == 0 and "Catch logging" not in ctx, ctx)
+            opt_in = cli(str(bin_dir / "lessons_catch.py"), "--enable")
+            proc, ctx = run_hook(root, env=env)
+            check("SessionStart announces an opt-in with a live count and report pointer",
+                  opt_in.returncode == 0 and proc.returncode == 0
+                  and sum("Catch logging enabled" in line for line in ctx.splitlines()) == 1
+                  and "1 live rules" in ctx and f"{shlex.quote(CHECKER_REL)} report" in ctx, opt_in.stderr + ctx)
+            recorder = f"from lessons_catch import record; assert record({rule_key!r}, %r, 'test', 'work')"
+            verify = cli("-c", recorder % "blocked")
+            graph = str(bin_dir / "lessons_graph.py")
+            unknown = cli(graph, "report")
+            check("verification alone leaves report coverage unknown",
+                  verify.returncode == 0 and unknown.returncode == 0 and "Coverage unknown" in unknown.stdout,
+                  verify.stderr + unknown.stdout + unknown.stderr)
+            work = cli("-c", recorder % "clear", environment={**env, "LESSONS_LOOP_VERIFY": "0"})
+            observed = cli(graph, "report")
+            check("work evaluations can record zero catches",
+                  work.returncode == 0 and observed.returncode == 0 and "0 catches in 1 eligible evaluation" in observed.stdout,
+                  work.stderr + observed.stdout + observed.stderr)
+
+            output = root / "export.json"
+            share = cli(graph, "export", "--output", str(output), "--include-catches")
+            raw = output.read_text(encoding="utf-8") if output.is_file() else ""
+            check("export remaps private values and excludes verification",
+                  share.returncode == 0 and rule_key not in raw and rule_text not in raw
+                  and "tests/check.py" not in raw and '"clear": 1' in raw and '"blocked": 0' in raw, share.stderr)
+    finally:
+        shutil.rmtree(root)
+
+
+def native_history_checks():
+    if shutil.which("git") is None:
+        print("\nSKIP native history check — Git is unavailable")
+        return
+    print("\nCHECKER — append-only history and corrections")
+    first = native_drain(1, [native_decision(1, 1, "old-rule-key", "Original wording.",
+                                           ("reference", "docs/rule.md"))])
+    correction = {
+        "schema_version": 1, "type": "correction", "correction_id": "a" * 64,
+        "target_drain_id": first["drain_id"], "corrected_at": "2026-06-02T12:00:00Z",
+        "reason": "Correct the wording.", "changes": [
+            {"type": "decision", "target": "old-rule-key", "set": {"rule": "Corrected wording."}}
+        ],
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        path = root / "archive.jsonl"
+
+        def git(*args):
+            env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+            subprocess.run(["git", "-C", str(root), *args], env=env, check=True, capture_output=True)
+
+        def compare(ref="HEAD"):
+            return run_checker(path, args=("check", "--structure-only", "--base", ref), root=root)
+
+        git("init", "--quiet")
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "core.hooksPath=" + os.devnull,
+            "commit", "--quiet", "--allow-empty", "-m", "Before the archive")
+        write_jsonl(path, first)
+        proc = compare()
+        check("a trusted base without the archive permits first publication", proc.returncode == 0, proc.stderr)
+        git("add", "archive.jsonl")
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "core.hooksPath=" + os.devnull,
+            "commit", "--quiet", "-m", "First drain")
+
+        prefix = path.read_bytes()
+        write_jsonl(path, first, correction)
+        valid = compare()
+        check("an appended correction preserves the base prefix", valid.returncode == 0, valid.stderr)
+        view = run_checker(path, args=("render",))
+        check("render uses the corrected projection and shows the correction reason",
+              view.returncode == 0 and "Corrected wording." in view.stdout and "Original wording." not in view.stdout
+              and "Correct the wording." in view.stdout, view.stdout + view.stderr)
+        filtered = run_checker(path, args=("render", "--rule", "old-rule"))
+        check("render resolves an unambiguous stable key prefix",
+              filtered.returncode == 0 and "Corrected wording." in filtered.stdout,
+              filtered.stdout + filtered.stderr)
+        check("an unavailable base is invalid", compare("missing-base").returncode == 2)
+
+        path.write_bytes(b" " + prefix)
+        proc = compare()
+        check("a historical byte edit fails even when the JSON is unchanged",
+              proc.returncode == 2 and "committed prefix" in proc.stderr, proc.stderr)
+        path.write_bytes(b"")
+        check("deleting the historical suffix fails the base comparison", compare().returncode == 2)
+        correction["changes"][0]["set"] = {"queue_ids": ["new-incident"]}
+        write_jsonl(path, first, correction)
+        proc = compare()
+        check("a correction cannot change historical consumption",
+              proc.returncode == 2 and "queue_ids" in proc.stderr, proc.stderr)
+
+
+def native_validation_checks():
+    print("\nCHECKER — malformed native data")
+    first = native_drain(1, [native_decision(1, 1, "rule-one", "Check the format.",
+                                           ("test", "tests/test_format.py"))])
+    second = native_drain(2, [
+        native_decision(2, 1, "rule-two", "Read the input first.", ("skill", "skills/read/SKILL.md")),
+        native_decision(2, 2, "rule-three", "Skip blank lines.", ("code", "scripts/read.py"),
+                        edges=[{"kind": "refines", "target": "rule-two"}]),
+    ])
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "archive.jsonl"
+
+        def invalid(name, expected):
+            proc = run_checker(path, args=("check",))
+            check(name, proc.returncode == 2 and expected in proc.stderr, proc.stderr)
+
+        path.write_bytes(b'{"type":"drain","type":"correction"}\n')
+        invalid("duplicate JSON keys are rejected", "duplicate JSON key")
+        path.write_bytes(b'{"type"\n')
+        invalid("malformed JSON is rejected", "line 1")
+        write_jsonl(path, first, second)
+        check("an earlier row in the same drain is a valid structural target", run_checker(path).returncode == 0)
+        second["decisions"][0]["edges"] = [{"kind": "refines", "target": "rule-three"}]
+        write_jsonl(path, first, second)
+        invalid("forward targets in the same drain are rejected", "forward")
+        second["decisions"][0]["edges"] = [{"kind": "move", "target": "rule-one"}]
+        write_jsonl(path, first, second)
+        invalid("unknown edge labels are rejected", "edge kind")
+        second["decisions"][0]["edges"] = [{"kind": "moves", "target": "rule-one", "reason": "failure"}]
+        write_jsonl(path, first, second)
+        invalid("failure moves require recurrence to the same target", "same-target recurrence")
+        second["decisions"][0]["edges"][0].update(reason="refactor", rationale="Move the check next to its parser.")
+        write_jsonl(path, first, second)
+        check("a refactor move can retire a target without a recurrence", run_checker(path).returncode == 0)
+        second["decisions"][0]["rule_key"] = "rule-one"
+        write_jsonl(path, first, second)
+        invalid("duplicate stable rule keys are rejected", "duplicate decision ID or rule key")
+        second["decisions"][0]["rule_key"] = "rule-two"
+        second["drain_seq"] = 1
+        write_jsonl(path, first, second)
+        invalid("a native sequence collision is rejected", "expected drain_seq 2")
+        second["drain_seq"] = 2
+        second["drained_at"] = "2026-02-31T12:00:00Z"
+        write_jsonl(path, first, second)
+        invalid("an invalid publication date is rejected", "drained_at")
+        path.unlink()
+        invalid("a missing native archive is invalid", "archive.jsonl")
+
+
+def native_hook_checks():
+    print("\nSESSIONSTART — native projection and repair")
+    root = make_project(ENFORCED_ARCHIVE, "## Open\n\n### Native queue title\n")
+    try:
+        config = root / ".claude/lessons-loop.json"
+        config.parent.mkdir(exist_ok=True)
+        config.write_text('{"archive_format":"native"}\n', encoding="utf-8")
+        path = (root / ARCHIVE_IN_PROJECT).with_suffix(".jsonl")
+        _, ctx = run_hook(root)
+        check("a missing configured archive yields repair and queue context",
+              "needs repair" in ctx and "Native queue title" in ctx and "Never commit a .env file." not in ctx, ctx)
+
+        first = native_drain(1, [
+            native_decision(1, 1, "old", "Old placement that should disappear.", ("instruction", "CLAUDE.md")),
+            native_decision(1, 2, "refined", "Keep this rule after refinement.", ("instruction", "CLAUDE.md")),
+        ])
+        second = native_drain(2, [
+            native_decision(2, 1, "new", "New rule with two homes.",
+                            ("hook", ".claude/hooks/block_env.py"), ("instruction", "CLAUDE.md"),
+                            edges=[{"kind": "moves", "target": "old", "reason": "refactor", "rationale": "Consolidate."}]),
+            native_decision(2, 2, "other", "Apply the added constraint.", ("hook", ".claude/hooks/not_registered.py"),
+                            edges=[{"kind": "refines", "target": "refined"}]),
+        ])
+        gate(root, ".claude/hooks/block_env.py")
+        write_jsonl(path, first, second)
+        proc, ctx = run_hook(root)
+        check("native projection retires moves and keeps refinements live",
+              proc.returncode == 0 and "Keep this rule after refinement." in ctx
+              and "Old placement that should disappear." not in ctx, ctx)
+        check("mixed homes and unverified hooks stay in context",
+              "New rule with two homes." in ctx and "Apply the added constraint." in ctx, ctx)
+        with path.open("ab") as handle:
+            handle.write(b"{\n")
+        proc, ctx = run_hook(root)
+        check("a corrupt suffix withholds all native rules and preserves the queue",
+              proc.returncode == 0 and "needs repair" in ctx and "Native queue title" in ctx
+              and "New rule with two homes." not in ctx, ctx)
+    finally:
+        shutil.rmtree(root)
+
 
 
 # --------------------------------------------------------------------------
@@ -394,10 +739,18 @@ def run() -> int:
     skipped.clear()
     if not owned_by_project("checker", f"CHECKER ({CHECKER_REL})"):
         checker_checks()
+        native_checker_checks()
+        native_history_checks()
+        native_validation_checks()
+        if not owned_by_project("report", "PUBLISH"):
+            native_publish_checks()
+            if not ({"hook", "catch", "export"} & OWNED):
+                native_observation_checks()
     # The hook parses the archive through the checker, so its checks run against whichever checker is
     # installed: a project checker the shipped hook cannot read is a broken hook, not a skipped one.
     if not owned_by_project("hook", "HOOK / SESSIONSTART"):
         hook_checks()
+        native_hook_checks()
     if not owned_by_project("lessons", "SKILLS — lessons"):
         lessons_skill_checks()
     if not owned_by_project("implement-ll", "SKILLS — implement-ll"):

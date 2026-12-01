@@ -1,25 +1,11 @@
 #!/usr/bin/env python3
-"""SessionStart hook: every session begins already knowing the applied lessons.
-
-This is the part of the loop that removes remembering. Nobody opens a file;
-nobody is asked to recall a convention. The archive's rules and the queue's
-depth are injected into context before the first prompt.
-
-Two guarantees, both learned the hard way:
-
-  * It never invents. An unreadable or missing ledger produces *no output*
-    rather than a reassuring one.
-  * It never breaks the session that was about to fix it. Any failure exits 0
-    silently.
-
-Parsing is delegated to scripts/lessons_graph.py so the hook and the checker
-can never disagree about what the archive says.
-"""
+"""Inject live rules, queue titles and archive diagnostics on SessionStart."""
 
 from __future__ import annotations
 
 import json
 import os
+import shlex
 import sys
 from pathlib import Path
 
@@ -87,30 +73,79 @@ def project_root() -> Path:
 def build_context() -> str:
     root = project_root()
     sys.path.insert(0, str(root / SCRIPTS_REL))
-    import lessons_graph as lg  # noqa: E402  (path must be set first)
+    import lessons_archive as archive
 
-    entries = lg.parse_archive()
-    titles = lg.parse_queue()
+    checker = shlex.quote(f"{SCRIPTS_REL}/lessons_graph.py")
+    repair = None
+    queue_repair = None
+    queue = Path(os.environ.get("LESSONS_QUEUE") or root / QUEUE_REL)
+    findings = 0
+    ledger_label = ARCHIVE_REL
+    titles = []
+    try:
+        path, mode = archive.select_archive(root, root / ARCHIVE_REL)
+        if mode == "native":
+            ledger_label = str(archive.native_path(Path(ARCHIVE_REL)))
+            ledger, queue_text, problem = archive.native_snapshot(path, queue)
+            entries = ledger.entries()
+            findings = len(archive.find_oscillations(entries)) + sum(
+                len(incidents) >= 2 for _, incidents, _ in ledger.recurrences()
+            )
+            try:
+                if problem:
+                    raise problem
+                _, pending = archive.parse_native_queue(queue_text)
+                consumed = archive.consumed_queue_ids(ledger)
+                titles = [entry.incident["title"] for entry in pending if entry.incident.get("queue_id") not in consumed]
+            except (ValueError, RecursionError):
+                queue_repair = f"Lessons queue needs repair. Run `python3 {checker} pending` for details."
+        else:
+            import lessons_graph as lg
 
-    # A decline is a decision, not a rule — it is deliberately not injected.
-    # A rule that was superseded, reversed, or moved elsewhere is no longer live
-    # at its old row; injecting it again would repeat the rule with a stale home.
-    retired = {t for e in entries for k, t in e.edges
-               if k in ("supersedes", "reverses", "moves")}
-    live = [e for e in entries if not e.declined and e.id not in retired]
+            entries = lg.parse_archive()
+            titles = lg.parse_queue()
+            try:
+                findings = (len(lg.find_oscillations(entries))
+                            + sum(r["count"] >= 2 for r in lg.find_recurrences(entries))
+                            + len(lg.find_dangling(entries)))
+            except Exception:
+                pass
+    except archive.ArchiveError:
+        entries = []
+        try:
+            titles = archive.parse_legacy_queue(queue)
+        except (ValueError, RecursionError):
+            pass
+        repair = f"Lessons archive needs repair. Run `python3 {checker} check` for details."
+    live = archive.live_rules(entries)
 
     gated = {e.id for e in live if enforced(e.home, root)}
     advisory = [e for e in live if e.id not in gated]
     mechanical = [e for e in live if e.id in gated]
 
-    if not live and not titles:
+    logging_enabled = False
+    if not repair:
+        try:
+            from lessons_catch import enabled
+
+            logging_enabled = enabled(root)
+        except Exception:
+            pass
+
+    if not live and not titles and not repair and not queue_repair and not logging_enabled:
         return ""
 
     out: list[str] = ["## Lessons this project has already learned", ""]
 
+    if logging_enabled:
+        out.extend((f"Catch logging enabled · {len(live)} live rules · run `python3 {checker} report`", ""))
+    if repair:
+        out.extend((repair, ""))
+    if queue_repair:
+        out.extend((queue_repair, ""))
     if advisory:
         out.append(
-            f"These are applied rules from `{ARCHIVE_REL}`. They are doctrine here — "
+            f"These are applied rules from `{ledger_label}`. They are doctrine here — "
             f"follow them without being asked."
         )
         out.append("")
@@ -122,7 +157,7 @@ def build_context() -> str:
         out.append(
             f"{len(mechanical)}{' more' if advisory else ''} applied rule(s) are enforced by a "
             f"registered hook, so they are not restated here:{', '.join(e.id for e in mechanical)}. If one of those checks fires, "
-            f"its row in `{ARCHIVE_REL}` says why it exists."
+            f"its row in `{ledger_label}` says why it exists."
         )
         out.append("")
 
@@ -146,12 +181,6 @@ def build_context() -> str:
         )
         out.append("")
 
-    try:
-        findings = (len(lg.find_oscillations(entries))
-                    + sum(1 for r in lg.find_recurrences(entries) if r["count"] >= 2)
-                    + len(lg.find_dangling(entries)))
-    except Exception:
-        findings = 0
     if findings:
         out.append(
             f"⚠ `{SCRIPTS_REL}/lessons_graph.py` reports {findings} finding(s) — run it "
@@ -170,9 +199,9 @@ def main() -> int:
     try:
         context = build_context()
     except Exception:
-        return 0          # never break the session that was about to fix the ledger
+        return 0
     if not context.strip():
-        return 0          # never invent
+        return 0
     json.dump({
         "hookSpecificOutput": {
             "hookEventName": "SessionStart",

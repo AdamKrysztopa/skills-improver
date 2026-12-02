@@ -3,6 +3,10 @@
 
 `--runtime claude|subagent|codex|antigravity` picks the output shape and the closing text. Outside
 Claude Code the `.claude/hooks/` gate does not run, so rules homed there are restated.
+
+Run by the installer-owned dispatcher the file is given `--lib DIR` (once per directory of the shipped
+engine) and the project's layout (`--archive-rel`, `--queue-rel`, `--scripts-rel`): the project then supplies
+data only, and no script of the project is imported.
 """
 
 from __future__ import annotations
@@ -24,7 +28,8 @@ RUNTIMES = ("claude", "subagent", "codex", "antigravity")
 SKILL_REL = ".claude/skills/lessons/SKILL.md"
 RUNTIME = "claude"
 ROOT = ""
-CODE_ROOT = ""
+LIB: list[str] = []
+REFUSED = False
 
 _DOC_SUFFIXES = (".md", ".rst", ".txt", ".adoc")
 _SETTINGS = (".claude/settings.json", ".claude/settings.local.json")
@@ -116,13 +121,15 @@ def ledger_root(root: Path) -> Path:
 
 def build_context() -> str:
     runtime = RUNTIME
+    if REFUSED:
+        raise ValueError("the project's layout leaves the project")
     root = project_root()
     ledger = ledger_root(root)
-    if CODE_ROOT:
-        scripts = Path(CODE_ROOT) / SCRIPTS_REL
+    if LIB:
+        sys.path[:0] = LIB
     else:
         scripts = root / SCRIPTS_REL if (root / SCRIPTS_REL / "lessons_archive.py").exists() else ledger / SCRIPTS_REL
-    sys.path.insert(0, str(scripts))
+        sys.path.insert(0, str(scripts))
     import lessons_archive as archive
 
     checker = shlex.quote(f"{SCRIPTS_REL}/lessons_graph.py")
@@ -154,6 +161,8 @@ def build_context() -> str:
                 os.environ["CLAUDE_PROJECT_DIR"] = str(ledger)
             import lessons_graph as lg
 
+            if LIB:
+                lg.ARCHIVE_REL, lg.QUEUE_REL = ARCHIVE_REL, QUEUE_REL
             entries = lg.parse_archive()
             titles = lg.parse_queue()
             try:
@@ -282,10 +291,38 @@ def runtime_arg(argv: list[str]) -> str:
     return found if found in RUNTIMES else "claude"
 
 
+def layout_arg(argv: list[str], name: str, default: str) -> str:
+    """A project-relative path the dispatcher read from the project's manifest; anything else is refused."""
+    value = option(argv, name)
+    if not value:
+        return default
+    parts = value.split("/")
+    if value.startswith("/") or "\\" in value or any(p in ("", ".", "..") for p in parts):
+        raise ValueError(f"{name} must be a relative path inside the project")
+    return value
+
+
+def configure(argv: list[str]) -> bool:
+    """Take the engine directories and the project's layout from the dispatcher's arguments; False when a layout
+    path would leave the project."""
+    global LIB, SCRIPTS_REL, ARCHIVE_REL, QUEUE_REL
+    LIB = [argv[i + 1] for i, item in enumerate(argv[:-1]) if item == "--lib"]
+    if not LIB:
+        return True
+    try:
+        SCRIPTS_REL = layout_arg(argv, "--scripts-rel", SCRIPTS_REL)
+        ARCHIVE_REL = layout_arg(argv, "--archive-rel", ARCHIVE_REL)
+        QUEUE_REL = layout_arg(argv, "--queue-rel", QUEUE_REL)
+    except ValueError:
+        return False
+    return True
+
+
 def main() -> int:
-    global RUNTIME, ROOT, CODE_ROOT
+    global RUNTIME, ROOT, REFUSED
     runtime = RUNTIME = runtime_arg(sys.argv[1:])
-    ROOT, CODE_ROOT = option(sys.argv[1:], "--root"), option(sys.argv[1:], "--code-root")
+    ROOT = option(sys.argv[1:], "--root")
+    REFUSED = not configure(sys.argv[1:])
     try:
         context = build_context()
     except Exception:

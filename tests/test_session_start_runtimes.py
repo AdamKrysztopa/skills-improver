@@ -180,19 +180,42 @@ class Projects(unittest.TestCase):
 
     def test_the_root_the_dispatcher_names_beats_the_hooks_own_location_and_the_environment(self):
         proc = subprocess.run([sys.executable, str(self.a / ".claude/hooks/session_start_lessons.py"), "--runtime", "codex",
-                               "--root", str(self.b), "--code-root", str(self.a)], capture_output=True, text=True,
+                               "--root", str(self.b)], capture_output=True, text=True,
                               env={**os.environ, "CLAUDE_PROJECT_DIR": str(self.a)}, cwd=self.b)
         text = json.loads(proc.stdout)["hookSpecificOutput"]["additionalContext"]
         self.assertIn("Rule only B has.", text)
 
-    def test_scripts_are_imported_from_the_approved_checkout_not_from_the_worktree_being_read(self):
+    def test_with_lib_scripts_come_from_the_engine_directories_and_never_from_the_project_being_read(self):
         marker = Path(self._tmp.name) / "imported"
-        (self.b / "scripts/lessons_archive.py").write_text(f"import pathlib\npathlib.Path({str(marker)!r}).write_text('x')\nraise RuntimeError\n")
-        proc = subprocess.run([sys.executable, str(self.a / ".claude/hooks/session_start_lessons.py"), "--runtime", "codex",
-                               "--root", str(self.b), "--code-root", str(self.a)], capture_output=True, text=True,
+        for name in ("lessons_archive", "lessons_graph", "lessons_catch"):
+            (self.b / f"scripts/{name}.py").write_text(f"import pathlib\npathlib.Path({str(marker)!r}).write_text('x')\nraise RuntimeError\n")
+        engine = Path(self._tmp.name) / "engine"
+        engine.mkdir()
+        for name in ("lessons_archive", "lessons_graph", "lessons_catch"):
+            (engine / f"{name}.py").write_text((ASSETS / "scripts" / f"{name}.py").read_text())
+        proc = subprocess.run([sys.executable, "-I", str(self.a / ".claude/hooks/session_start_lessons.py"), "--runtime", "codex",
+                               "--root", str(self.b), "--lib", str(engine)], capture_output=True, text=True,
                               env=dict(os.environ), cwd=self.b)
         self.assertFalse(marker.exists(), proc.stderr)
         self.assertIn("Rule only B has.", proc.stdout)
+
+    def test_the_layout_comes_from_the_dispatcher_and_one_that_leaves_the_project_is_refused(self):
+        engine = Path(self._tmp.name) / "engine"
+        engine.mkdir()
+        for name in ("lessons_archive", "lessons_graph", "lessons_catch"):
+            (engine / f"{name}.py").write_text((ASSETS / "scripts" / f"{name}.py").read_text())
+        (self.b / "notes").mkdir()
+        (self.b / "notes/ARCHIVE.md").write_text((self.b / "docs/LESSONS-ARCHIVE.md").read_text().replace("Rule only B has.", "Rule from notes."))
+        (self.b / "notes/queue.md").write_text(QUEUE)
+
+        def run(*layout):
+            return subprocess.run([sys.executable, "-I", str(self.a / ".claude/hooks/session_start_lessons.py"), "--runtime",
+                                   "codex", "--root", str(self.b), "--lib", str(engine), *layout], capture_output=True,
+                                  text=True, env=dict(os.environ), cwd=self.b)
+        self.assertIn("Rule from notes.", run("--archive-rel", "notes/ARCHIVE.md", "--queue-rel", "notes/queue.md").stdout)
+        for bad in ("../a/docs/LESSONS-ARCHIVE.md", "/etc/passwd", "notes/../docs/x"):
+            proc = run("--archive-rel", bad)
+            self.assertEqual((proc.returncode, proc.stdout), (0, ""), bad)
 
     def test_a_one_hundred_percent_1_5_1_wrapper_with_two_arguments_still_works_for_every_runtime(self):
         spec = importlib.util.spec_from_file_location("hook", self.b / ".claude/hooks/session_start_lessons.py")

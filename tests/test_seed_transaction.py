@@ -11,6 +11,8 @@ import tempfile
 import unittest
 from unittest import mock
 
+from lessons_env import isolate
+
 SKILL = Path(__file__).resolve().parent.parent / "plugins" / "skill-improver" / "skills" / "skill-improver"
 _spec = importlib.util.spec_from_file_location("seed_lessons", SKILL / "scripts" / "seed_lessons.py")
 S = importlib.util.module_from_spec(_spec)
@@ -28,6 +30,7 @@ class Transaction(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name).resolve()
         (self.root / "README.md").write_text("host project\n")
+        isolate(self, S)
 
     def main(self, *args):
         out = io.StringIO()

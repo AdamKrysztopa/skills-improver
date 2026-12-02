@@ -17,6 +17,10 @@ import stat
 from pathlib import Path
 
 CONTRACT = 3
+ENGINE_VERSION = "1.6.0"
+DATA_CONTRACT = 1
+ENGINE_FILES = ("lessons_dispatch.py", "lessons_runtime.py", "lesson_providers.py", "lesson_detect.py",
+                "session_start_lessons.py", "lessons_archive.py", "lessons_catch.py", "lessons_graph.py")
 RUNTIMES = ("claude", "codex", "antigravity")
 STATE_NAME = "lessons-loop"
 LOOP_MARKERS = (".claude/hooks/lesson_detect.py", ".claude/lessons-loop.json",

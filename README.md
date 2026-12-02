@@ -213,17 +213,29 @@ first Python process never imports anything from the checkout it runs in. The ho
 change, so a trusted Codex hook stays trusted when the dispatcher is updated. Hooks are registered for a tool
 only when it is installed and a detector provider is chosen or you ask with `--user-hooks`.
 `--no-user-hooks` leaves both hooks files alone. `--uninstall-user-hooks` removes only entries that are
-exactly the ones the installer wrote, in every profile it registered them in, and then the dispatcher
-(which stays while any registration still names it); with `--dry-run` it only says what it would remove.
-Codex keys its trust on a group's position, so ours are appended and a removal leaves an empty group
+exactly the ones the installer wrote, in every profile it registered them in, and then the dispatcher and
+its engine (which stay while any registration still names them); with `--dry-run` it only says what it would
+remove. Codex keys its trust on a group's position, so ours are appended and a removal leaves an empty group
 behind when another group follows it.
 
-Your consent binds to code, not to a path. The installer records, outside the repository, which repository
-the config is for and the sha256 of every hook file it installed. The dispatcher runs a repository's hooks
-only when the config exists and those files still hash to what you approved; a clone, a worktree or a
-branch with other files runs nothing (the primary checkout's approved files run instead where they match),
-and you get one notice per session. Run `--upgrade` again to approve changed files. Without a provider in
-the config nothing is ever sent; the config alone only allows the session-start text.
+**What runs, and whose code it is.** Codex, Antigravity and the Claude Code plugin run the shipped engine
+and nothing else: the detector, the provider and runtime modules, the session-start hook and the scripts that
+read the ledger. The installer copies the engine to `~/.local/share/skill-improver/lib/<version>/` (the
+plugin runs its own copy of the same files), and the dispatcher starts it with `python3 -I -B`, so no
+module, script or cached bytecode of the repository is ever imported. A repository supplies data only: its
+queue, its archive, and the manifest `.claude/lessons-loop.json` with the data contract and the layout. Your
+consent is your own installer run: it is recorded outside the repository for that repository's identity (git
+common directory and seeded root), and a clone, a worktree or a drain that rewrites the project's hooks
+changes nothing about it. Local edits to a project's `.claude/hooks` apply to the project's own Claude Code
+registrations in `.claude/settings*.json`, exactly as before, and to nothing started by the dispatcher;
+`--status` says so. Without a provider in the config nothing is ever sent; the config alone only allows the
+session-start text.
+
+A project whose loop is from before 1.6, or whose manifest this engine does not know, gets one notice per
+session in each tool ("run `seed_lessons.py --upgrade` here") instead of silence. A project's own
+registration that already serves an event wins and the dispatcher stays quiet for it, but only an active
+one counts: a Codex entry you have trusted, an enabled Antigravity set, a Claude registration whose matcher
+covers the event.
 
 Choose the detector explicitly. It sends bounded, redacted event snippets to the provider you name, so the
 installer never picks one for you; without a choice it lists which API keys are visible (names only) and the

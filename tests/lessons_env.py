@@ -30,6 +30,7 @@ def isolate(case, installer, *, tools=(), home: Path | None = None):
     patch = mock.patch.dict(os.environ, env)
     patch.start()
     case.addCleanup(patch.stop)
+    os.environ.pop("CLAUDE_CONFIG_DIR", None)
     for name, value in (("USER_CLAUDE_DIR", paths.claude),
                         ("tool_available", lambda runtime, dirs, _tools=frozenset(tools): runtime in _tools),
                         ("ask_codex", mock.Mock(side_effect=OSError("Codex is not available in tests")))):
@@ -39,30 +40,43 @@ def isolate(case, installer, *, tools=(), home: Path | None = None):
     return paths
 
 
-def code_record(root: Path) -> dict:
-    """What an owner approving the loop installed at `root` approves: the digests the installer records."""
-    import hashlib
+ASSETS = Path(__file__).resolve().parent.parent / "plugins" / "skill-improver" / "skills" / "skill-improver" / "assets" / "lessons-loop"
+ENGINE_SOURCES = {"lessons_runtime.py": "hooks", "lesson_providers.py": "hooks", "lesson_detect.py": "hooks",
+                  "session_start_lessons.py": "hooks", "lessons_archive.py": "scripts", "lessons_catch.py": "scripts",
+                  "lessons_graph.py": "scripts"}
 
-    def digests(rels):
-        return {rel: hashlib.sha256((root / rel).read_bytes()).hexdigest() for rel in rels if (root / rel).is_file()}
 
-    detect = digests([".claude/hooks/lesson_detect.py", ".claude/hooks/lessons_runtime.py",
-                      ".claude/hooks/lesson_providers.py"])
-    start = digests([".claude/hooks/session_start_lessons.py", "scripts/lessons_archive.py",
-                     "scripts/lessons_catch.py", "scripts/lessons_graph.py"])
-    found = {}
-    if ".claude/hooks/lesson_detect.py" in detect:
-        found["detect"] = detect
-    if ".claude/hooks/session_start_lessons.py" in start:
-        found["start"] = start
-    return found
+def engine_copy(target: Path, **stubs) -> Path:
+    """A flat engine directory like the installer's `lib/<version>/`: the shipped files, except where a stub
+    (name without `.py` -> source text) takes a file's place. Returns `target`."""
+    target.mkdir(parents=True, exist_ok=True)
+    for name, group in ENGINE_SOURCES.items():
+        text = stubs.get(name[:-3])
+        (target / name).write_text(text if text is not None else (ASSETS / group / name).read_text(encoding="utf-8"),
+                                   encoding="utf-8")
+    return target
+
+
+def write_manifest(root: Path, *, contract=1, archive="docs/LESSONS-ARCHIVE.md", queue="docs/lessons.md",
+                   scripts="scripts", archive_format="native", **extra) -> Path:
+    """The data the installer records for the engine to read: contract and layout (`contract=None` leaves them
+    out, as a loop from before 1.6 does)."""
+    import json
+    path = root / ".claude" / "lessons-loop.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    document = {"archive_format": archive_format, "components": {}, **extra}
+    if contract is not None:
+        document["contract"] = contract
+        document["layout"] = {"archive": archive, "queue": queue, "scripts": scripts}
+    path.write_text(json.dumps(document))
+    return path
 
 
 def write_consent(runtime_module, root: Path, env: dict, **config) -> Path:
-    """Write the private config the installer would for `root`, approving the files installed there now."""
+    """Write the private config the installer would for `root`."""
     import json
     state = runtime_module.ensure_private_dir(runtime_module.state_dir(root, env))
-    record = {"repo": runtime_module.identity(root), "code": code_record(root), **config}
+    record = {"repo": runtime_module.identity(root), **config}
     path = state / "config.json"
     path.write_text(json.dumps(record))
     path.chmod(0o600)

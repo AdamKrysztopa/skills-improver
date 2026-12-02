@@ -217,9 +217,12 @@ class UserWide(unittest.TestCase):
         dispatcher = self.paths.home / ".local" / "share" / "skill-improver" / "lessons_dispatch.py"
         self.assertEqual(dispatcher.read_text(), (SKILL / "assets/lessons-loop/dispatch/lessons_dispatch.py").read_text())
         self.assertTrue(dispatcher.stat().st_mode & stat.S_IXUSR)
-        self.assertEqual((dispatcher.parent / "lessons_runtime.py").read_text(),
-                         (SKILL / "assets/lessons-loop/hooks/lessons_runtime.py").read_text(),
-                         "the dispatcher finds a project's config with its own copy of the state module")
+        engine = dispatcher.parent / "lib" / S.engine_version()
+        for name, source in S.ENGINE_SOURCES.items():
+            self.assertEqual((engine / name).read_text(), source.read_text(),
+                             f"{name}: the installer-owned engine is the shipped file, byte for byte")
+        self.assertEqual(sorted(p.name for p in engine.iterdir()), sorted(S.ENGINE_SOURCES))
+        self.assertFalse((dispatcher.parent / "lessons_runtime.py").exists())
         for skill in (self.paths.home / ".agents/skills/lessons-loop/SKILL.md", self.paths.gemini / "skills/lessons-loop/SKILL.md"):
             text = skill.read_text()
             self.assertIn(S.USER_SKILL_MARK, text)
@@ -262,7 +265,7 @@ class UserWide(unittest.TestCase):
         proc = subprocess.run([sys.executable, str(dispatcher), "codex"], input=json.dumps(prompt), capture_output=True,
                               text=True, env={**os.environ, "OPENROUTER_API_KEY": KEY})
         self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (0, "", ""))
-        self.assertFalse((self.paths.state / "lessons-loop" / "old-detector.json").exists())
+        self.assertFalse((self.paths.state / "lessons-loop" / "skew-notice.json").exists())
 
     def test_a_tool_that_is_not_installed_is_skipped(self):
         with mock.patch.object(S, "tool_available", lambda runtime, dirs: runtime == "codex"):
@@ -361,7 +364,8 @@ class UserWide(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         dispatcher = self.paths.home / ".local/share/skill-improver/lessons_dispatch.py"
         self.assertTrue(dispatcher.is_file(), "the registration that remains still runs it")
-        self.assertTrue((dispatcher.parent / "lessons_runtime.py").is_file())
+        self.assertTrue((dispatcher.parent / "lib" / S.engine_version() / "lesson_detect.py").is_file(),
+                        "the engine the remaining registration runs stays with it")
         self.assertIn("stays at", out)
         self.assertNotIn(S.UserDirs().commands["codex"], (self.paths.codex / "hooks.json").read_text())
         (self.paths.gemini / "hooks.json").write_text("{}")
@@ -381,6 +385,62 @@ class UserWide(unittest.TestCase):
         self.assertNotIn("lessons_dispatch.py", (other / "hooks.json").read_text())
         self.assertNotIn("lessons_dispatch.py", (self.paths.codex / "hooks.json").read_text())
         self.assertFalse((self.paths.home / ".local/share/skill-improver/lessons_dispatch.py").exists())
+
+    def test_the_profile_record_is_written_before_any_hooks_file_so_an_interrupted_install_strands_nothing(self):
+        other = self.paths.home / "other-codex"
+        order = []
+        real_registry, real_hooks = S.record_registry, S.write_hooks_file
+
+        def registry(journal, dirs, registered):
+            order.append("registry")
+            return real_registry(journal, dirs, registered)
+
+        def hooks(journal, row, *, install):
+            order.append("hooks")
+            if len(order) > 2:
+                raise OSError("interrupted")
+            return real_hooks(journal, row, install=install)
+
+        with mock.patch.dict(os.environ, {"CODEX_HOME": str(other)}), mock.patch.object(S, "record_registry", registry), \
+                mock.patch.object(S, "write_hooks_file", hooks):
+            rc, out = self.install("--seed", "--detector-provider", "openrouter")
+        self.assertEqual(order[0], "registry")
+        self.assertEqual(order.count("registry"), 1)
+        self.assertEqual(rc, 1, out)
+
+    def test_an_install_that_dies_between_the_hooks_and_the_end_leaves_a_record_that_finds_them(self):
+        other = self.paths.home / "other-codex"
+        real_verify = S.verify_dispatcher
+        with mock.patch.dict(os.environ, {"CODEX_HOME": str(other)}), \
+                mock.patch.object(S.Journal, "rollback", lambda journal: None), \
+                mock.patch.object(S, "verify_dispatcher", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.install("--seed", "--detector-provider", "openrouter")
+        self.assertIn("lessons_dispatch.py", (other / "hooks.json").read_text(), "the hooks were published")
+        self.assertIn(str(other / "hooks.json"), (self.paths.home / ".local/share/skill-improver/registered.json").read_text())
+        rc, out = self.uninstall()
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("lessons_dispatch.py", (other / "hooks.json").read_text())
+
+    def test_the_uninstall_finds_the_hooks_of_this_profile_by_exact_command_when_there_is_no_record(self):
+        self.install("--seed", "--detector-provider", "openrouter")
+        (self.paths.home / ".local/share/skill-improver/registered.json").unlink()
+        self.assertIn(S.UserDirs().commands["codex"], (self.paths.codex / "hooks.json").read_text())
+        rc, out = self.uninstall()
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("lessons_dispatch.py", (self.paths.codex / "hooks.json").read_text())
+        self.assertNotIn("lessons_dispatch.py", (self.paths.gemini / "hooks.json").read_text())
+        self.assertFalse((self.paths.home / ".local/share/skill-improver/lib").exists())
+
+    def test_upgrading_replaces_the_engine_of_the_old_version_and_keeps_the_dispatchers_path(self):
+        self.install("--seed", "--detector-provider", "openrouter")
+        lib = self.paths.home / ".local/share/skill-improver/lib"
+        stale = lib / "0.0.1"
+        stale.mkdir()
+        (stale / "lesson_detect.py").write_text("old")
+        rc, out = self.install("--upgrade", "--detector-provider", "openrouter")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual([p.name for p in lib.iterdir()], [S.engine_version()])
 
     def test_a_removal_that_would_move_a_foreign_trusted_group_leaves_an_empty_slot_and_says_so(self):
         self.install("--seed", "--detector-provider", "openrouter")

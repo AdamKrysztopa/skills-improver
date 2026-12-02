@@ -223,10 +223,11 @@ DOTENV_MAX_BYTES = 256 * 1024
 def _read_dotenv(path: Path) -> str:
     """The text of a regular `.env` file of at most DOTENV_MAX_BYTES, else "".
 
-    Opened non-blocking and without following a link, then checked on the descriptor, so a FIFO, device,
-    symlink or huge file cannot stall a hook before its request deadline applies.
+    A symlink is followed (worktrees often link the primary checkout's `.env`); what it reaches is opened
+    non-blocking and checked on the descriptor, so a FIFO, device or huge file, linked or not, cannot stall
+    a hook before its request deadline applies.
     """
-    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
     try:
         fd = os.open(str(path), flags)
     except OSError:

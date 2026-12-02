@@ -3,20 +3,19 @@
 
     python3 -I lessons_dispatch.py claude|codex|antigravity     (hook payload JSON on stdin)
 
-The command line registered with each tool never changes; this file may. It finds the project
-the payload belongs to, and unless that project has the Lessons Loop installed it prints nothing
-and exits, without starting git or reading anything else. For a project with the loop it runs the
-project's own installed hook: `lesson_detect.py --runtime X` for detection events and
-`session_start_lessons.py --runtime X` for session starts. A project that still has the detector
-from before 1.6 gets one notice per session asking for an upgrade. Always exits 0; Antigravity
-always gets valid JSON.
+The command line registered with each tool never changes; this file may. It finds the project the
+payload belongs to, and unless that project has the Lessons Loop installed it prints nothing and exits,
+without starting git or reading anything else.
 
-Consent binds to code. The installer, run by the owner, records outside the repository the loop's
-identity and the sha256 of every hook file it installed. Nothing from a repository runs unless its
-config exists, names this repository, and the files about to run still hash to what the owner
-approved; the first checkout (the worktree, then the primary checkout) whose files match is the one
-that runs. Where the config lives is worked out by the `lessons_runtime.py` beside this file or in
-the plugin, never by the repository's copy, so a cloned repository cannot start itself.
+Nothing here runs code from a repository. The engine (detector, providers, runtime, session start, and the
+scripts that read the ledger) is the installer-owned copy in `lib/<version>/` beside this file, or, when this
+file runs from the plugin, the plugin's own shipped copies. A project supplies data only: its manifest
+(`.claude/lessons-loop.json`: data contract and layout), its queue and its archive. Consent, config and state
+live in the owner's XDG state directory, keyed by repository identity. Local edits to a project's
+`.claude/hooks` apply to the project's own Claude Code registrations and to nothing started from here.
+
+A project whose loop is from before 1.6, or whose manifest this engine does not understand, gets one
+notice per session asking for an upgrade. Always exits 0; Antigravity always gets valid JSON.
 """
 
 import os
@@ -28,26 +27,35 @@ sys.path[:] = [p for p in sys.path if p and os.path.isabs(p) and os.path.realpat
 
 import hashlib
 import json
+import re
 import stat
 import time
 
 sys.dont_write_bytecode = True
 
+ENGINE_VERSION = "1.6.0"
+SUPPORTED_CONTRACTS = (1,)
 RUNTIMES = ("claude", "codex", "antigravity")
 DETECT_EVENTS = ("UserPromptSubmit", "PostToolUse", "PostToolUseFailure", "Stop", "PreInvocation")
 START_EVENTS = ("SessionStart", "SubagentStart")
-CARRIERS = {"claude": ("UserPromptSubmit",), "codex": ("UserPromptSubmit",), "antigravity": ("PreInvocation",)}
+NOTICE_EVENTS = {"claude": ("SessionStart", "SubagentStart", "UserPromptSubmit"),
+                 "codex": ("SessionStart", "UserPromptSubmit"),
+                 "antigravity": ("SessionStart", "PreInvocation")}
+MANIFEST = ".claude/lessons-loop.json"
 MARKERS = (".claude/hooks/lessons_runtime.py", ".claude/hooks/lesson_detect.py",
-           ".claude/hooks/session_start_lessons.py", ".claude/lessons-loop.json")
+           ".claude/hooks/session_start_lessons.py", MANIFEST)
 HOOKS_REL = ".claude/hooks"
 DETECT_MARKER = ("lesson_detect.py",)
-START_MARKERS = ("session_start_lessons.py", "lessons_for_agents.py")
+START_MARKERS = ("session_start_lessons.py", "lessons_for_agents.py", "project-lessons.py")
+SERVES = {"project-lessons.py": "lessons_for_agents.py"}
 HOOK_TIMEOUT_S = 6
 NOTICE_KEEP_S = 7 * 86400
 NOTICE_LOCK_S = 0.5
 MAX_PAYLOAD = 1 << 20
-MAX_HOOK_FILE = 4 << 20
+MAX_MANIFEST = 256 * 1024
+MAX_TOML = 1 << 20
 OWN_SET = "skill-improver"
+NOTICE_STATE = "skew-notice.json"
 CODEX_KEYS = {"hookSpecificOutput", "systemMessage", "decision", "reason", "continue", "stopReason", "suppressOutput"}
 AGY_KEYS = {"injectSteps", "decision"}
 
@@ -85,7 +93,7 @@ def _main_top(top):
 
 
 def locate(start):
-    """(seeded root, [checkouts that may hold the loop's files]) for `start`, or None.
+    """(seeded root, [checkouts that may hold the loop's data]) for `start`, or None.
 
     A linked worktree lacks the loop's untracked files, so the same relative path in the primary
     checkout counts too and comes after the worktree's own.
@@ -148,18 +156,57 @@ def quiet(runtime, event):
     return b'{"decision":""}\n' if event == "Stop" else b"{}\n"
 
 
-def _trusted_runtime():
-    """The state-location module that ships with this dispatcher, or None when it is not there."""
-    import importlib.util
+# --- the engine: code the installer or the plugin ships, never the project's ------------------------------
+
+def engine_dirs():
+    """The directories the shipped engine lives in, or [] when this dispatcher has none beside it.
+
+    Installed by the installer: one flat directory `lib/<version>/` next to this file. Run from the plugin:
+    the `hooks/` and `scripts/` directories of the plugin's own assets.
+    """
     here = os.path.dirname(os.path.realpath(__file__))
-    for path in (os.path.join(here, "lessons_runtime.py"), os.path.join(here, "..", "hooks", "lessons_runtime.py")):
+    flat = os.path.join(here, "lib", ENGINE_VERSION)
+    if os.path.isfile(os.path.join(flat, "lesson_detect.py")):
+        return [flat]
+    hooks, scripts = os.path.normpath(os.path.join(here, "..", "hooks")), os.path.normpath(os.path.join(here, "..", "scripts"))
+    if os.path.isfile(os.path.join(hooks, "lesson_detect.py")):
+        return [hooks, scripts]
+    return []
+
+
+def _engine_file(engine, name):
+    for directory in engine:
+        path = os.path.join(directory, name)
         if os.path.isfile(path):
-            spec = importlib.util.spec_from_file_location("lessons_runtime", path)
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
-            return module
+            return path
     return None
 
+
+def _engine_trusted(engine):
+    """Whether every engine directory belongs to this user and cannot be written by everyone."""
+    for directory in engine:
+        try:
+            info = os.stat(directory)
+        except OSError:
+            return False
+        if info.st_uid != os.getuid() or info.st_mode & 0o002:
+            return False
+    return bool(engine)
+
+
+def _runtime_module(engine):
+    """The engine's state-location module, or None when it is not there."""
+    import importlib.util
+    path = _engine_file(engine, "lessons_runtime.py")
+    if path is None:
+        return None
+    spec = importlib.util.spec_from_file_location("lessons_runtime", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+# --- consent ------------------------------------------------------------------------------------------------
 
 def _config(runtime_module, project, env):
     """The project's config.json, or None unless it is a private regular file of this user."""
@@ -193,38 +240,7 @@ def _detecting(config, runtime):
     return isinstance(provider, str) and provider not in ("", "off") and _enabled(config, runtime)
 
 
-def _sha256(path):
-    try:
-        with open(path, "rb") as handle:
-            data = handle.read(MAX_HOOK_FILE + 1)
-    except OSError:
-        return None
-    return None if len(data) > MAX_HOOK_FILE else hashlib.sha256(data).hexdigest()
-
-
-def approved_base(config, group, script, bases):
-    """The first checkout in `bases` whose files all hash to what the owner approved for `group`, or None.
-
-    `group` is "detect" or "start"; the approved set must name `script` itself.
-    """
-    approved = (config.get("code") or {}).get(group) if isinstance(config.get("code"), dict) else None
-    if not isinstance(approved, dict) or f"{HOOKS_REL}/{script}" not in approved:
-        return None
-    for base in bases:
-        if all(isinstance(rel, str) and isinstance(digest, str) and not os.path.isabs(rel) and ".." not in rel.split("/")
-               and _sha256(os.path.join(base, rel)) == digest for rel, digest in approved.items()):
-            return base
-    return None
-
-
-def _takes_runtime(path):
-    """Whether the installed SessionStart hook understands --runtime (1.6 and later)."""
-    try:
-        with open(path, "rb") as handle:
-            return b"--runtime" in handle.read()
-    except OSError:
-        return False
-
+# --- the project's data contract ----------------------------------------------------------------------------
 
 def _json_file(path):
     try:
@@ -235,67 +251,186 @@ def _json_file(path):
     return data if isinstance(data, dict) else None
 
 
-def _commands(data):
-    """[(owner, event, command)] for every command in a Claude, Codex or Antigravity hooks document.
+def _manifest(bases):
+    """The manifest of the first checkout that has a readable one (a worktree lacks the untracked file), or None."""
+    for base in bases:
+        try:
+            fd = os.open(os.path.join(base, MANIFEST), os.O_RDONLY | os.O_NONBLOCK)
+        except OSError:
+            continue
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_MANIFEST:
+                continue
+            data = json.loads(os.read(fd, MAX_MANIFEST + 1).decode("utf-8", "replace"))
+        except (OSError, ValueError, RecursionError):
+            continue
+        finally:
+            os.close(fd)
+        if isinstance(data, dict):
+            return data
+    return None
 
-    `owner` is the name of an Antigravity set, else "".
-    """
-    found = []
 
-    def walk(owner, event, node):
-        if isinstance(node, dict):
-            if isinstance(node.get("command"), str):
-                found.append((owner, event, node["command"]))
-            for child in node.values():
-                if isinstance(child, (dict, list)):
-                    walk(owner, event, child)
-        elif isinstance(node, list):
-            for child in node:
-                walk(owner, event, child)
+def _relative(value):
+    if not isinstance(value, str) or not value or value.startswith("/") or "\\" in value or "\0" in value:
+        return None
+    return value if not any(p in ("", ".", "..") for p in value.split("/")) else None
 
+
+def contract(manifest):
+    """("ok", layout) when this engine reads the project's data, ("old", None) for a loop from before 1.6,
+    ("unknown", None) for data written to a contract or format this engine does not know."""
+    if not isinstance(manifest, dict) or "contract" not in manifest:
+        return "old", None
+    number = manifest["contract"]
+    layout = manifest.get("layout")
+    if (isinstance(number, bool) or number not in SUPPORTED_CONTRACTS or manifest.get("archive_format") not in ("legacy", "native")
+            or not isinstance(layout, dict)):
+        return "unknown", None
+    found = {key: _relative(layout.get(key)) for key in ("archive", "queue", "scripts")}
+    return ("ok", found) if all(found.values()) else ("unknown", None)
+
+
+# --- routes that already serve an event ---------------------------------------------------------------------
+
+def _hook_entries(data):
+    """(event, matcher, command, group index, handler index) for a Claude or Codex hooks document."""
+    hooks = data.get("hooks") if isinstance(data.get("hooks"), dict) else {}
+    for event, groups in hooks.items():
+        if not isinstance(groups, list):
+            continue
+        for g, group in enumerate(groups):
+            inner = group.get("hooks") if isinstance(group, dict) else None
+            if not isinstance(inner, list):
+                continue
+            matcher = group.get("matcher") if isinstance(group.get("matcher"), str) else ""
+            for h, hook in enumerate(inner):
+                if isinstance(hook, dict) and isinstance(hook.get("command"), str):
+                    yield event, matcher, hook["command"], g, h
+
+
+def _agy_entries(data):
+    """(event, matcher, command) for every handler of an enabled Antigravity set other than ours."""
     top = data.get("hooks") if isinstance(data.get("hooks"), dict) else data
-    for key, child in top.items():
-        if isinstance(child, dict):
-            for event, groups in child.items():
-                walk(key, event, groups)
-        else:
-            walk("", key, child)
-    return found
+    for name, spec in top.items():
+        if name == OWN_SET or not isinstance(spec, dict) or spec.get("enabled") is False:
+            continue
+        for event, items in spec.items():
+            for item in items if isinstance(items, list) else ():
+                grouped = isinstance(item, dict) and isinstance(item.get("hooks"), list)
+                matcher = item.get("matcher") if grouped and isinstance(item.get("matcher"), str) else ""
+                for hook in item["hooks"] if grouped else [item]:
+                    if isinstance(hook, dict) and isinstance(hook.get("command"), str):
+                        yield event, matcher, hook["command"]
 
 
-def _registered(path, event, markers):
-    data = _json_file(path)
-    if data is None:
+def _subject(runtime, event, payload):
+    """What a matcher is tried against at this event, or None where the host ignores matchers."""
+    if event in ("PostToolUse", "PostToolUseFailure"):
+        if runtime == "antigravity":
+            call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
+            return call.get("name") if isinstance(call.get("name"), str) else ""
+        return payload.get("tool_name") if isinstance(payload.get("tool_name"), str) else ""
+    if runtime != "antigravity" and event in ("SessionStart", "SubagentStart"):
+        key = "source" if event == "SessionStart" else "agent_type"
+        return payload.get(key) if isinstance(payload.get(key), str) else ""
+    return None
+
+
+def _covers(matcher, runtime, event, payload):
+    """Whether a registration's matcher lets it run at this event."""
+    if matcher in ("", "*"):
+        return True
+    subject = _subject(runtime, event, payload)
+    if subject is None:
+        return True
+    try:
+        return bool(subject) and re.fullmatch(matcher, subject) is not None
+    except re.error:
         return False
-    return any(ev == event and owner != OWN_SET and "lessons_dispatch.py" not in command
-               and any(m in command for m in markers) for owner, ev, command in _commands(data))
 
 
-def _local_route(root, event, markers):
-    """True when this checkout's own Claude settings run `markers` at `event`: that route works without the plugin."""
-    return any(_registered(os.path.join(root, ".claude", name), event, markers)
-               for name in ("settings.json", "settings.local.json"))
+def _snake(event):
+    return re.sub(r"(?<!^)(?=[A-Z])", "_", event).lower()
 
 
-def _legacy_owner(runtime, root, bases, event, env, markers):
-    """True when a hook of the project, or an Antigravity or Codex set the owner wrote earlier, already runs
-    `markers` at this event for a script this project has; the dispatcher then leaves the event to it."""
+def _codex_trusted(config_toml, path, event, group, handler):
+    """Whether Codex has a trusted record for this entry: a `[hooks.state."<file>:<event>:<group>:<handler>"]`
+    table in its config.toml that holds a `trusted_hash` and does not switch the entry off.
+
+    Codex 0.172.0 writes the file's real path, the event in snake case and the two indices. The hash itself is not
+    compared (its recipe is Codex's), so an entry edited after it was trusted still counts until Codex says otherwise."""
+    try:
+        with open(config_toml, encoding="utf-8", errors="replace") as handle:
+            text = handle.read(MAX_TOML)
+    except OSError:
+        return False
+    suffix = f":{_snake(event)}:{group}:{handler}"
+    for file in {path, os.path.realpath(path)}:
+        key = file + suffix
+        start = text.find(key)
+        while start >= 0:
+            begin = text.rfind("\n", 0, start) + 1
+            end = text.find("\n", start)
+            end = len(text) if end < 0 else end
+            if text[begin:end].lstrip().startswith("["):
+                nxt = re.search(r"\n\s*\[", text[end:])
+                block = text[end:end + nxt.start()] if nxt else text[end:]
+                if "trusted_hash" in block and not re.search(r"^\s*enabled\s*=\s*false\b", block, re.M):
+                    return True
+            elif "trusted_hash" in text[begin:end] and not re.search(r"enabled\s*=\s*false\b", text[begin:end]):
+                return True
+            start = text.find(key, start + 1)
+    return False
+
+
+def active_route(runtime, event, payload, root, bases, env, markers):
+    """True when a registration that is active for this runtime already runs `markers` at this event.
+
+    Counted: the project's own Claude settings whose matcher covers the event; Codex entries (the project's, and
+    the owner's user-wide file for a script this project has) that Codex has trusted; enabled Antigravity sets and
+    the project's own file. A disabled set, an untrusted Codex entry or a matcher that excludes the event serves
+    nothing, so it does not hold the dispatcher back.
+    """
     home = env.get("HOME") or os.path.expanduser("~")
 
-    def own(marker):
-        return any(os.path.exists(os.path.join(b, HOOKS_REL, marker)) for b in bases)
+    def has(marker):
+        return any(os.path.exists(os.path.join(b, HOOKS_REL, SERVES.get(marker, marker))) for b in bases)
 
+    shared = [m for m in markers if has(m)]
+
+    def runs(command, wanted):
+        return "lessons_dispatch.py" not in command and any(m in command for m in wanted)
+
+    if runtime == "claude":
+        for name in ("settings.json", "settings.local.json"):
+            data = _json_file(os.path.join(root, ".claude", name))
+            for ev, matcher, command, _, _ in (_hook_entries(data) if data else ()):
+                if ev == event and runs(command, markers) and _covers(matcher, runtime, event, payload):
+                    return True
+        return False
     if runtime == "codex":
-        project = [os.path.join(root, ".codex", "hooks.json")]
-        shared = [os.path.join(env.get("CODEX_HOME") or os.path.join(home, ".codex"), "hooks.json")]
-    else:
-        project = [os.path.join(root, ".agents", "hooks.json")]
-        shared = [os.path.join(home, ".gemini", "config", "hooks.json")]
-    if any(_registered(path, event, markers) for path in project):
-        return True
-    present = [m for m in markers if own(m)]
-    return bool(present) and any(_registered(path, event, present) for path in shared)
+        codex_home = env.get("CODEX_HOME") or os.path.join(home, ".codex")
+        toml = os.path.join(codex_home, "config.toml")
+        for path, wanted in ((os.path.join(root, ".codex", "hooks.json"), markers),
+                             (os.path.join(codex_home, "hooks.json"), shared)):
+            data = _json_file(path) if wanted else None
+            for ev, matcher, command, g, h in (_hook_entries(data) if data else ()):
+                if ev == event and runs(command, wanted) and _covers(matcher, runtime, event, payload) \
+                        and _codex_trusted(toml, path, ev, g, h):
+                    return True
+        return False
+    for path, wanted in ((os.path.join(root, ".agents", "hooks.json"), markers),
+                         (os.path.join(home, ".gemini", "config", "hooks.json"), shared)):
+        data = _json_file(path) if wanted else None
+        for ev, matcher, command in (_agy_entries(data) if data else ()):
+            if ev == event and runs(command, wanted) and _covers(matcher, runtime, event, payload):
+                return True
+    return False
 
+
+# --- notices ------------------------------------------------------------------------------------------------
 
 def _state_base(env):
     base = env.get("XDG_STATE_HOME") or ""
@@ -313,7 +448,7 @@ def _first_notice(kind, runtime, root, session, now, env):
         info = os.lstat(directory)
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
             return False
-        fd = os.open(os.path.join(directory, "old-detector.json"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        fd = os.open(os.path.join(directory, NOTICE_STATE), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     except (ImportError, OSError):
         return False
     try:
@@ -365,48 +500,27 @@ def _upgrade_hint():
             "in Codex or Antigravity")
 
 
-def _enables_old_detector(bases):
-    """True when a base's personal Claude settings (untracked, ours) register the detector of before 1.6."""
-    for base in bases:
-        path = os.path.join(base, ".claude", "settings.local.json")
-        try:
-            info = os.stat(path)
-        except OSError:
-            continue
-        if info.st_uid != os.getuid() or info.st_mode & 0o022:
-            continue
-        data = _json_file(path)
-        if data is not None and any(any(m in command for m in DETECT_MARKER) for _, _, command in _commands(data)):
-            return True
-    return False
+def _skew_text(state, runtime, root):
+    name = os.path.basename(root) or root
+    if state == "old":
+        return (f"The Lessons Loop in {name} is from before 1.6. Codex, Antigravity and the Claude Code plugin run "
+                f"the shipped 1.6 engine, which does not read it, so this {runtime} session is not covered. "
+                f"Upgrade the loop in this project: {_upgrade_hint()}.")
+    return (f"The Lessons Loop in {name} was written in a data format the shipped engine (v{ENGINE_VERSION}) does "
+            f"not know, so this {runtime} session is not covered. Update skill-improver, then upgrade the loop in "
+            f"this project: {_upgrade_hint()}.")
 
 
-def _notice(kind, runtime, event, root, payload, now, env, text):
-    if event not in CARRIERS[runtime]:
+def _skew_notice(state, runtime, event, root, payload, now, env):
+    if event not in NOTICE_EVENTS[runtime]:
         return None
     session = payload.get("conversationId" if runtime == "antigravity" else "session_id") or "nosession"
-    if not _first_notice(kind, runtime, root, session, now, env):
+    if not _first_notice(state, runtime, root, session, now, env):
         return None
-    return (json.dumps(_notice_output(runtime, event, text)) + "\n").encode("utf-8")
+    return (json.dumps(_notice_output(runtime, event, _skew_text(state, runtime, root))) + "\n").encode("utf-8")
 
 
-def _old_detector_notice(runtime, event, root, bases, payload, now, env):
-    if not _enables_old_detector(bases):
-        return None
-    name = os.path.basename(root) or root
-    return _notice("old", runtime, event, root, payload, now, env,
-                   f"Lesson detection in {name} still runs the detector from before 1.6, so this {runtime} session "
-                   "is not covered and the 1.6 budget and notices are off. Upgrade the loop in this project: "
-                   f"{_upgrade_hint()}.")
-
-
-def _changed_notice(runtime, event, root, payload, now, env):
-    name = os.path.basename(root) or root
-    return _notice("changed", runtime, event, root, payload, now, env,
-                   f"The Lessons Loop hook files in {name} are not the ones you approved, so this {runtime} session "
-                   "did not run them. Review what changed, then approve it: "
-                   f"{_upgrade_hint()}.")
-
+# --- running the engine -------------------------------------------------------------------------------------
 
 def _valid_output(runtime, event, data):
     """Whether a hook's stdout is one JSON object of the shape this runtime accepts for this event."""
@@ -436,11 +550,15 @@ def _run(script, args, raw, env):
     return proc.stdout if proc.returncode == 0 and proc.stdout.strip() else None
 
 
-def dispatch(runtime, raw, env=None, now=None):
-    """The bytes to print for this hook payload, or None for no output. Never raises."""
+def dispatch(runtime, raw, env=None, now=None, engine=None):
+    """The bytes to print for this hook payload, or None for no output. Never raises.
+
+    `engine` names the engine directories outright (tests); by default they are the ones beside this file.
+    """
     env = os.environ if env is None else env
     try:
-        return _dispatch(runtime, raw, env, time.time() if now is None else now)
+        return _dispatch(runtime, raw, env, time.time() if now is None else now,
+                         engine_dirs() if engine is None else list(engine))
     except Exception:
         try:
             payload = json.loads(raw)
@@ -449,7 +567,7 @@ def dispatch(runtime, raw, env=None, now=None):
             return quiet(runtime, "")
 
 
-def _dispatch(runtime, raw, env, now):
+def _dispatch(runtime, raw, env, now, engine):
     if runtime not in RUNTIMES:
         return None
     payload = json.loads(raw)
@@ -464,37 +582,33 @@ def _dispatch(runtime, raw, env, now):
     if found is None:
         return quiet(runtime, event)
     root, bases = found
-    module = _trusted_runtime()
+    state, layout = contract(_manifest(bases))
+    module = _runtime_module(engine) if _engine_trusted(engine) else None
     config = _config(module, root, env) if module else None
+    if state != "ok":
+        if config is not None and not _enabled(config, runtime):
+            return quiet(runtime, event)
+        return _skew_notice(state, runtime, event, root, payload, now, env) or quiet(runtime, event)
     if config is None:
-        pre_16 = kind == "detect" and any(
-            os.path.exists(os.path.join(b, HOOKS_REL, "lesson_detect.py"))
-            and not os.path.exists(os.path.join(b, HOOKS_REL, "lessons_runtime.py")) for b in bases)
-        return (_old_detector_notice(runtime, event, root, bases, payload, now, env) if pre_16 else None) \
-            or quiet(runtime, event)
+        return quiet(runtime, event)
     if kind == "detect" and not _detecting(config, runtime) or kind == "start" and not _enabled(config, runtime):
-        return quiet(runtime, event)
-    markers = DETECT_MARKER if kind == "detect" else START_MARKERS
-    if runtime == "claude" and _local_route(root, event, markers):
-        return quiet(runtime, event)
-    if runtime != "claude" and _legacy_owner(runtime, root, bases, event, env, markers):
         return quiet(runtime, event)
     if config.get("repo") != module.identity(root):
         return quiet(runtime, event)
-    script = "lesson_detect.py" if kind == "detect" else "session_start_lessons.py"
-    base = approved_base(config, kind, script, bases)
-    if base is None:
-        return _changed_notice(runtime, event, root, payload, now, env) or quiet(runtime, event)
-    path = os.path.join(base, HOOKS_REL, script)
+    markers = DETECT_MARKER if kind == "detect" else START_MARKERS
+    if active_route(runtime, event, payload, root, bases, env, markers):
+        return quiet(runtime, event)
+    script = _engine_file(engine, "lesson_detect.py" if kind == "detect" else "session_start_lessons.py")
+    if script is None:
+        return quiet(runtime, event)
     args = ["--runtime", "subagent" if event == "SubagentStart" else runtime]
     if kind == "start":
-        if not _takes_runtime(path):
-            return quiet(runtime, event)
-        args += ["--root", root, "--code-root", base]
+        args += ["--root", root, *[a for d in engine for a in ("--lib", d)], "--scripts-rel", layout["scripts"],
+                 "--archive-rel", layout["archive"], "--queue-rel", layout["queue"]]
     child = {k: v for k, v in env.items() if not k.startswith("PYTHON")}
     if runtime != "claude":
         child.pop("CLAUDE_PROJECT_DIR", None)
-    out = _run(path, args, raw, child)
+    out = _run(script, args, raw, child)
     try:
         data = json.loads(out) if out is not None else None
     except ValueError:
@@ -504,30 +618,26 @@ def _dispatch(runtime, raw, env, now):
     return (json.dumps(data) + "\n").encode("utf-8")
 
 
-def check(runtime, start, env=None):
-    """Why this dispatcher would not run the approved hook files of the project at `start`, one line each ([] = it would)."""
+def check(runtime, start, env=None, engine=None):
+    """Why this dispatcher would not run the engine for the project at `start`, one line each ([] = it would)."""
     env = os.environ if env is None else env
+    engine = engine_dirs() if engine is None else list(engine)
     found = locate(start)
     if found is None:
         return ["no Lessons Loop is installed here"]
-    root, bases = found
-    module = _trusted_runtime()
+    root, _ = found
+    if not engine or not _engine_trusted(engine) or _engine_file(engine, "lesson_detect.py") is None \
+            or _engine_file(engine, "session_start_lessons.py") is None:
+        return [f"the shipped engine v{ENGINE_VERSION} is missing or not owned by this user"]
+    module = _runtime_module(engine)
     if module is None:
-        return ["the dispatcher's own state module is missing"]
+        return ["the engine's state module is missing"]
     config = _config(module, root, env)
     if config is None:
         return ["no private consent record for this project"]
     if config.get("repo") != module.identity(root):
         return ["the consent record names another repository"]
-    if not _enabled(config, runtime):
-        return []
-    problems = []
-    for group, script in (("detect", "lesson_detect.py"), ("start", "session_start_lessons.py")):
-        wanted = group == "start" or _detecting(config, runtime)
-        if wanted and isinstance(config.get("code"), dict) and group in config["code"] \
-                and approved_base(config, group, script, bases) is None:
-            problems.append(f"{script} is not the file the owner approved")
-    return problems
+    return []
 
 
 def main(argv):

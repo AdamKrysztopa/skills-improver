@@ -39,8 +39,8 @@ or the `scripts/seed_lessons.py` of a skills-improver clone. Never write the ins
 - The installer writes outside the project: the detector config under `~/.local/state/lessons-loop/`, the
   dispatcher under `~/.local/share/skill-improver/`, the hooks files and skills of Codex and Antigravity. In a
   sandboxed session ask the owner to approve the command with write access to the home directory, or pass
-  `--no-user-hooks` and `--no-user-skills`. Running `--upgrade` approves the hook files now installed, so
-  review `git diff` of `.claude/hooks/` first if the repository changed under you.
+  `--no-user-hooks` and `--no-user-skills`. Codex and Antigravity run only the engine the installer copies to
+  `~/.local/share/skill-improver/lib/<version>/`; the repository's own `.claude/hooks` run for Claude Code only.
 - Do not print, copy or store an API key. The installer reports key names only.
 - `~/.codex/hooks.json` and `~/.gemini/config/hooks.json` are shared with other tools. The installer adds and
   removes only its own entries; `--no-user-hooks` leaves them alone and `--uninstall-user-hooks` removes the

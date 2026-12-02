@@ -113,7 +113,8 @@ RUNTIME_NAMES = ("claude", "codex", "antigravity")
 EVAL_ENV = "SKILL_IMPROVER_JEV_EVAL"
 EVENTS = (("PostToolUse", "Bash|Edit|Write|MultiEdit"), ("PostToolUseFailure", None), ("UserPromptSubmit", None))
 PROJECT_SETTINGS = (".claude/settings.json", ".claude/settings.local.json")
-USER_SETTINGS = Path.home() / ".claude" / "settings.json"
+_DEFAULT_USER_SETTINGS = Path.home() / ".claude" / "settings.json"
+USER_SETTINGS = _DEFAULT_USER_SETTINGS
 CAPTURE_COMMAND = "python3 scripts/lessons_graph.py capture --entry -"
 
 QUESTION = (
@@ -535,10 +536,17 @@ def _send(transport, provider: str, key: str, body: dict, plan) -> float:
 
 # --- configuration as Claude Code sees it -------------------------------------
 
+def claude_config_dir(env: dict | None = None) -> Path:
+    """Claude Code's profile: `CLAUDE_CONFIG_DIR` when it names an absolute path, else `~/.claude`."""
+    value = str((os.environ if env is None else env).get("CLAUDE_CONFIG_DIR") or "")
+    return Path(value) if os.path.isabs(value) else Path.home() / ".claude"
+
+
 def settings_env(project_dir: Path, user_settings: Path | None = None) -> dict:
     """The `env` blocks Claude Code exports to hooks: user, project, then personal project settings."""
     merged: dict = {}
-    for path in (user_settings or USER_SETTINGS, *(Path(project_dir) / rel for rel in PROJECT_SETTINGS)):
+    user = USER_SETTINGS if USER_SETTINGS != _DEFAULT_USER_SETTINGS else claude_config_dir() / "settings.json"
+    for path in (user_settings or user, *(Path(project_dir) / rel for rel in PROJECT_SETTINGS)):
         try:
             block = json.loads(path.read_text(encoding="utf-8")).get("env", {})
         except (OSError, ValueError, AttributeError):
@@ -1836,7 +1844,7 @@ def _age(now: float, then: float) -> str:
 def status_report(provider: str | None, *, env: dict, project_dir: Path, state_dir: Path, now: float,
                   probe: bool, transport=call_jev, user_settings: Path | None = None, codex_hooks=None,
                   codex_home: Path | None = None, gemini_dir: Path | None = None, which=shutil.which,
-                  claude_dir: Path | None = None) -> dict:
+                  claude_dir: Path | None = None, engine_dir: Path | None = None) -> dict:
     """The detector's status for this project over the last 24h, as data: `rc`, `text` and the fields behind them.
 
     Never contains a key or a key fingerprint. Offline unless `probe` is set, and the probe is one counted
@@ -1847,8 +1855,7 @@ def status_report(provider: str | None, *, env: dict, project_dir: Path, state_d
                   "probe": None, "skips": {}}
     registered = registered_events(project_dir)
     config = load_config(state_dir)
-    plugin = claude_plugin(claude_dir or (user_settings.parent if user_settings else Path.home() / ".claude"),
-                           project_dir)
+    plugin = claude_plugin(claude_dir or (user_settings.parent if user_settings else claude_config_dir()), project_dir)
     data["config"] = {"provider": config.get("provider"), "runtimes": config["runtimes"],
                       "include_reply": config["include_reply"]}
     root = R.seeded_root(project_dir) or Path(project_dir)
@@ -1911,6 +1918,14 @@ def status_report(provider: str | None, *, env: dict, project_dir: Path, state_d
             problems += 1
         else:
             lines.append(f"hooks: registered for {provider}")
+    version = getattr(R, "ENGINE_VERSION", "")
+    engine_dir = engine_dir if engine_dir is not None else Path.home() / ".local" / "share" / "skill-improver" / "lib" / version
+    installed = (engine_dir / "lesson_detect.py").is_file()
+    data["engine"] = {"version": version, "dir": str(engine_dir), "installed": installed}
+    wanted = bool(rows["codex"]["registered"] or rows["antigravity"]["registered"])
+    lines.append(f"engine: Codex and Antigravity run the shipped engine v{version} ({engine_dir}, "
+                 f"{'installed' if installed else 'NOT installed' + (' — run seed_lessons.py --upgrade' if wanted else '')}), "
+                 "the Claude plugin its own copy; local edits to .claude/hooks apply to Claude Code only")
     lines.append("config: provider " + str(config.get("provider") or "not set (command line)") + " · runtimes " +
                  ", ".join(f"{name} {'on' if on else 'off'}" for name, on in config["runtimes"].items()) +
                  f" · replies {'sent' if config['include_reply'] else 'not sent'}")

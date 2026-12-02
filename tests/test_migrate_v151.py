@@ -45,9 +45,9 @@ class UpgradeFromV151(MigrationBase):
             "skill-improver@skills-improver": [{"scope": "user", "installPath": str(where), "version": "1.6.0"}]}}))
         (claude / "settings.json").write_text(json.dumps({"enabledPlugins": {"skill-improver@skills-improver": True}}))
         loop = where / "skills" / "skill-improver" / "assets" / "lessons-loop"
-        (loop / "hooks").mkdir(parents=True)
-        shutil.copytree(S.ASSETS / "dispatch", loop / "dispatch")
-        shutil.copy(S.ASSETS / "hooks" / "lessons_runtime.py", loop / "hooks" / "lessons_runtime.py")
+        loop.mkdir(parents=True)
+        for part in ("dispatch", "hooks", "scripts"):
+            shutil.copytree(S.ASSETS / part, loop / part, ignore=shutil.ignore_patterns("__pycache__"))
 
     def config(self):
         return json.loads(S.config_path(self.root).read_text(encoding="utf-8"))
@@ -125,6 +125,31 @@ class UpgradeFromV151(MigrationBase):
                                  "hooks": {"PostToolUse": [{"matcher": "Write", "hooks": [{"type": "command", "command": "fmt.sh"}]}]}})
         self.assertEqual(self.config()["provider"], "openrouter")
         self.assertIn("remove Jev hooks", out)
+
+    def test_with_the_plugin_active_an_unparseable_local_settings_file_still_enables_claude_and_the_report_says_so(self):
+        self.make_old_project("--seed")
+        self.enable_plugin()
+        (self.root / LOCAL).write_text("{oops")
+        for runtimes in ((), ("--runtimes", "claude")):
+            rc, out = self.run_installer("--upgrade", "--detector-provider", "openrouter", *runtimes)
+            self.assertEqual(rc, 0, out)
+            self.assertTrue(self.config()["runtimes"]["claude"], "the plugin's hooks run detection for Claude Code")
+            self.assertNotIn("NOT enabled for Claude Code", out)
+            self.assertNotIn("nothing was recorded", out)
+            self.assertNotIn("It is enabled nowhere", out)
+            self.assertIn("The plugin's hooks run detection for Claude Code regardless", out)
+            self.assertIn("UNPARSEABLE", out)
+            self.assertIn("JEV-ASSISTED LESSON DETECTION", out)
+        self.assertEqual((self.root / LOCAL).read_text(), "{oops")
+
+    def test_the_manifest_records_the_data_contract_and_layout_the_engine_reads(self):
+        self.make_old_project("--seed")
+        rc, out = self.run_installer("--upgrade")
+        self.assertEqual(rc, 0, out)
+        manifest = json.loads((self.root / ".claude/lessons-loop.json").read_text())
+        self.assertEqual(manifest["contract"], S.DATA_CONTRACT)
+        self.assertEqual(manifest["layout"], {"archive": "docs/LESSONS-ARCHIVE.md", "queue": "docs/lessons.md", "scripts": "scripts"})
+        self.assertIn("components", manifest)
 
     def test_the_local_hooks_flag_keeps_the_registration_even_with_the_plugin(self):
         self.make_old_project("--seed", "--jev-provider", "openrouter")

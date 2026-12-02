@@ -168,6 +168,12 @@ archive and checker are unchanged. It changes *when* capture is suggested, nothi
   into a copy git tracks). Codex and Antigravity use one stable dispatcher registered in their user-wide hooks
   files. The detector script is committed and inert, so no commit can turn external calls on for a teammate,
   and `--upgrade` never enables it by itself.
+- **Only installer-owned code runs from the global hooks.** The dispatcher starts the shipped engine
+  (`~/.local/share/skill-improver/lib/<version>/`, or the plugin's own copy) with `python3 -I -B`; the
+  repository supplies data (queue, archive, and the manifest's data contract and layout) and never code, so a
+  drain that rewrites its hooks or scripts, or a clone with other files, changes nothing. Edits to
+  `.claude/hooks` apply to the project's own Claude Code registrations only. A pre-1.6 loop, or a manifest this
+  engine does not know, gets one upgrade notice per session. `--status` prints which engine runs.
 - **Providers:** OpenRouter, TypeSafe, OpenAI (`gpt-6-luna`) and Gemini (`gemini-decision-1`). Each is
   asked one yes/no question and the detector reads the probability that the answer is yes, never a
   confidence. Only `jev-1.13` has a calibrated threshold (0.6); every other model starts at 0.6 marked

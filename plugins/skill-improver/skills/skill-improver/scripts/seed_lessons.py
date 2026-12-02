@@ -17,7 +17,9 @@ and Antigravity (see --detector-provider).
 
 Consent (provider, model, runtimes) is recorded outside the repository, in the XDG state directory. Claude
 Code's hooks come from the plugin when it is active, else from .claude/settings.local.json. Codex and
-Antigravity get one stable dispatcher registered in their user-wide hooks files; --no-user-hooks skips it.
+Antigravity get one stable dispatcher registered in their user-wide hooks files; --no-user-hooks skips it. That
+dispatcher, and the Claude plugin's, run only the shipped engine (copied to ~/.local/share/skill-improver/lib/<version>/):
+a project supplies data, never code.
 
 The queue and the archive are DATA. They are created when absent and never
 overwritten, not even by --upgrade: a half-migrated loop that silently drops the
@@ -88,6 +90,12 @@ JEV_NOT_SENT = {
 LOCAL_SETTINGS = ".claude/settings.local.json"
 FORMAT_NAME = "lessons-loop.json"
 USER_CLAUDE_DIR = Path.home() / ".claude"
+
+
+def claude_dir() -> Path:
+    """Claude Code's profile: `CLAUDE_CONFIG_DIR` when it names an absolute path, else ~/.claude."""
+    value = os.environ.get("CLAUDE_CONFIG_DIR") or ""
+    return Path(value) if os.path.isabs(value) else USER_CLAUDE_DIR
 
 HOOK_COMMENT = (
     "Injects the applied lessons archive into every session. A process improvement "
@@ -805,7 +813,7 @@ def load_detector():
 
 def settings_env(root: Path) -> dict:
     """The `env` blocks Claude Code exports to hooks: user, project, then personal project settings."""
-    return load_detector().settings_env(root, USER_CLAUDE_DIR / "settings.json")
+    return load_detector().settings_env(root, claude_dir() / "settings.json")
 
 
 def find_jev_key(provider: str, root: Path) -> tuple[str | None, str]:
@@ -853,7 +861,7 @@ def _ours(hook: dict) -> bool:
 
 def jev_registration_blocker(lay, local_settings=None):
     events = {event for event, _ in load_detector().EVENTS}
-    for rel in (USER_CLAUDE_DIR / "settings.json", ".claude/settings.json", LOCAL_SETTINGS):
+    for rel in (claude_dir() / "settings.json", ".claude/settings.json", LOCAL_SETTINGS):
         settings = (local_settings if rel == LOCAL_SETTINGS and local_settings is not None
                     else read_hook_settings(lay, rel))
         for event, groups in settings.get("hooks", {}).items():
@@ -1048,6 +1056,11 @@ def report_jev(lay: Layout, provider: str, verdict: str, *, dry_run: bool, mode:
                runtimes: dict | None = None) -> None:
     """The Jev report, or a plain statement that it could not be enabled."""
     if verdict.startswith(("UNPARSEABLE", "REFUSED")):
+        if mode == "plugin" and provider != "off":
+            print(f"\n!! {LOCAL_SETTINGS} {verdict}. The plugin's hooks run detection for Claude Code regardless; any "
+                  "detector you registered in that file by hand would run beside them, so remove it yourself.")
+            jev_report(lay, provider, dry_run=dry_run, mode=mode)
+            return
         if provider != "off":
             others = [n for n, on in (runtimes or {}).items() if on and n != "claude"]
             print("\nJev-assisted lesson detection is NOT enabled for Claude Code (see above)."
@@ -1103,7 +1116,13 @@ def jev_report(lay: Layout, provider: str, *, dry_run: bool, mode: str = "local"
 
 RUNTIME_NAMES = ("claude", "codex", "antigravity")
 DISPATCH_SOURCE = ASSETS / "dispatch" / "lessons_dispatch.py"
-RUNTIME_SOURCE = ASSETS / "hooks" / "lessons_runtime.py"
+ENGINE_SOURCES = {"lessons_runtime.py": ASSETS / "hooks" / "lessons_runtime.py",
+                  "lesson_providers.py": ASSETS / "hooks" / "lesson_providers.py",
+                  "lesson_detect.py": ASSETS / "hooks" / "lesson_detect.py",
+                  "session_start_lessons.py": ASSETS / "hooks" / "session_start_lessons.py",
+                  "lessons_archive.py": ASSETS / "scripts" / "lessons_archive.py",
+                  "lessons_catch.py": ASSETS / "scripts" / "lessons_catch.py",
+                  "lessons_graph.py": ASSETS / "scripts" / "lessons_graph.py"}
 USER_SKILL_SOURCE = ASSETS / "user-skills" / "lessons-loop" / "SKILL.md"
 USER_SKILL_NAME = "lessons-loop"
 USER_SKILL_MARK = "<!-- installed by skill-improver: seed_lessons.py --user-skills -->"
@@ -1114,6 +1133,7 @@ INSTALL_LOCK_WAIT_S = 60
 CODEX_EVENTS = ("SessionStart", "UserPromptSubmit", "PostToolUse", "Stop")
 AGY_EVENTS = ("SessionStart", "PreInvocation", "PostToolUse", "Stop")
 CONFIG_VERSION = 1
+DATA_CONTRACT = 1
 BINARIES = {"claude": "claude", "codex": "codex", "antigravity": "agy"}
 PROPOSED_MODELS = {
     "openrouter": "jev-1.13 (calibrated; other decision models: --list-models)",
@@ -1121,6 +1141,11 @@ PROPOSED_MODELS = {
     "openai": "gpt-6-luna (threshold 0.6, not calibrated)",
     "gemini": "gemini-decision-1 (threshold 0.6, not calibrated)",
 }
+
+
+def engine_version() -> str:
+    """The version of the engine this installer ships: the directory name it is installed under."""
+    return load_detector().R.ENGINE_VERSION
 
 
 class UserDirs:
@@ -1132,13 +1157,14 @@ class UserDirs:
         self.gemini = home / ".gemini" / "config"
         self.data = home / ".local" / "share" / "skill-improver"
         self.dispatcher = self.data / "lessons_dispatch.py"
-        self.runtime_copy = self.data / "lessons_runtime.py"
+        self.lib = self.data / "lib"
+        self.engine = self.lib / engine_version()
         self.registry = self.data / "registered.json"
         self.commands = {name: f"python3 -I {shlex.quote(str(self.dispatcher))} {name}" for name in RUNTIME_NAMES[1:]}
         self.hooks = {"codex": self.codex / "hooks.json", "antigravity": self.gemini / "hooks.json"}
         self.skills = {"codex": home / ".agents" / "skills" / USER_SKILL_NAME / "SKILL.md",
                        "antigravity": self.gemini / "skills" / USER_SKILL_NAME / "SKILL.md"}
-        self.anchors = {"claude": USER_CLAUDE_DIR, "codex": self.codex, "antigravity": self.gemini}
+        self.anchors = {"claude": claude_dir(), "codex": self.codex, "antigravity": self.gemini}
 
 
 def tool_available(runtime: str, dirs: UserDirs) -> bool:
@@ -1151,7 +1177,7 @@ def ask_codex(cwd: Path) -> list:
 
 def claude_plugin(root: Path | None = None) -> dict | None:
     """The plugin Claude Code runs in the project at `root`: installed for it (scope), enabled for it, and 1.6 or later."""
-    return load_detector().claude_plugin(USER_CLAUDE_DIR, root)
+    return load_detector().claude_plugin(claude_dir(), root)
 
 
 def parse_runtimes(text: str | None) -> set | None:
@@ -1227,37 +1253,10 @@ def planned_config(args, effective: str | None, existing: dict | None, runtimes:
     return cfg if cfg != existing else None
 
 
-def code_hashes(lay: Layout) -> dict:
-    """The sha256 of every file a hook of the loop runs or imports, as installed now: {group: {path: digest}}.
-
-    `detect` is what `lesson_detect.py` loads; `start` is what `session_start_lessons.py` loads. The dispatcher
-    runs a group only while every file in it still has the digest the owner approved.
-    """
-    groups = {"detect": (lay.detector, lay.detector_runtime, lay.detector_providers),
-              "start": (lay.hook, lay.reader, f"{lay.scripts}/lessons_catch.py", lay.checker)}
-    found = {}
-    for group, rels in groups.items():
-        digests = {rel: hashlib.sha256((lay.root / rel).read_bytes()).hexdigest() for rel in rels
-                   if (lay.root / rel).is_file()}
-        if rels[0] in digests:
-            found[group] = digests
-    return found
-
-
-def approval_lines(before: dict | None, after: dict) -> list:
-    """What the owner is approving by this run, for the report: the files whose digest is new or different."""
-    old = (before or {}).get("code") if isinstance((before or {}).get("code"), dict) else {}
-    lines = []
-    for group, digests in after["code"].items():
-        for rel, digest in digests.items():
-            if (old.get(group) or {}).get(rel) != digest:
-                lines.append(f"approved {rel} (sha256 {digest[:12]})")
-    return lines
-
-
-def with_approval(lay: Layout, cfg: dict) -> dict:
-    """`cfg` plus the owner's approval of the code now installed: which repository, and which bytes."""
-    return {**cfg, "repo": load_detector().R.identity(lay.root), "code": code_hashes(lay)}
+def with_identity(lay: Layout, cfg: dict) -> dict:
+    """`cfg` plus the repository it consents for (git common dir and seeded root). Consent is the owner's own
+    installer run; no code of the repository is part of it, because nothing from a repository is run."""
+    return {**{k: v for k, v in cfg.items() if k != "code"}, "repo": load_detector().R.identity(lay.root)}
 
 
 def write_config(journal: Journal, root: Path, cfg: dict, expected) -> Path:
@@ -1527,14 +1526,33 @@ def user_side_plan(dirs: UserDirs, runtimes: list, *, install: bool) -> dict:
                    "skill": skill_action(dirs, name, install=install)} for name in runtimes}
 
 
+def engine_files(dirs: UserDirs) -> list:
+    """[(path, text, mode)] of the engine copy Codex and Antigravity run: the dispatcher goes last, so it never
+    points at a half-written engine."""
+    files = [(dirs.engine / name, source.read_text(encoding="utf-8"), 0o644) for name, source in ENGINE_SOURCES.items()]
+    return files + [(dirs.dispatcher, dispatcher_text(), 0o755)]
+
+
+def record_registry(journal: Journal, dirs: UserDirs, registered: list) -> None:
+    """Remember the hooks files this installer registered itself in, so that an uninstall finds them in any profile."""
+    known = read_registry(dirs)
+    merged = known + [item for item in registered if item not in known]
+    if merged != known:
+        journal.write(dirs.registry, json.dumps({"files": [{"runtime": r, "path": str(p)} for r, p in merged]},
+                                                indent=2) + "\n", backup=False, mode=0o600,
+                      expected=existing_bytes(dirs.registry))
+
+
 def apply_user_side(journal: Journal, dirs: UserDirs, plan: dict, *, install: bool, hooks: bool = True,
                     skills: bool = True) -> list:
     """Write the planned user-wide changes; returns lines for the report. A file that cannot be written is
-    reported and left as it was, because the base loop must not depend on a tool's private config."""
+    reported and left as it was, because the base loop must not depend on a tool's private config.
+
+    The profile record is written before any hooks file, so an interrupted install cannot leave a registration
+    that an uninstall would not look for."""
     lines = []
     if install and hooks:
-        for path, wanted, mode in ((dirs.runtime_copy, RUNTIME_SOURCE.read_text(encoding="utf-8"), 0o644),
-                                   (dirs.dispatcher, dispatcher_text(), 0o755)):
+        for path, wanted, mode in engine_files(dirs):
             found = existing_bytes(path)
             if found == wanted.encode("utf-8"):
                 continue
@@ -1544,7 +1562,8 @@ def apply_user_side(journal: Journal, dirs: UserDirs, plan: dict, *, install: bo
             except OSError as exc:
                 lines.append(f"!! {path} could not be written ({exc}); Codex and Antigravity hooks stay off")
                 return lines
-    registered = []
+        record_registry(journal, dirs, [(name, row["hooks"]["path"]) for name, row in plan.items()
+                                        if not row["hooks"]["problem"]])
     for name, row in plan.items():
         if hooks:
             hooks_row = row["hooks"]
@@ -1555,8 +1574,6 @@ def apply_user_side(journal: Journal, dirs: UserDirs, plan: dict, *, install: bo
                 line = write_hooks_file(journal, hooks_row, install=install)
                 if line:
                     lines.append(line)
-                if install and not (line or "").startswith("!!"):
-                    registered.append((name, hooks_row["path"]))
                 lines.extend(hooks_row["notes"])
         skill = dirs.skills[name]
         if skills and row["skill"] in ("create", "refresh"):
@@ -1572,20 +1589,30 @@ def apply_user_side(journal: Journal, dirs: UserDirs, plan: dict, *, install: bo
                 skill.parent.rmdir()
             except OSError:
                 pass
-    if registered:
-        known = read_registry(dirs)
-        merged = known + [item for item in registered if item not in known]
-        if merged != known:
-            journal.write(dirs.registry, json.dumps({"files": [{"runtime": r, "path": str(p)} for r, p in merged]},
-                                                    indent=2) + "\n", backup=False, mode=0o600,
-                          expected=existing_bytes(dirs.registry))
     return lines
+
+
+def prune_engines(dirs: UserDirs) -> None:
+    """Remove the engine copies of other versions once the current one is in place and registered."""
+    try:
+        for old in dirs.lib.iterdir():
+            if old != dirs.engine and old.is_dir() and not old.is_symlink():
+                shutil.rmtree(old, ignore_errors=True)
+    except OSError:
+        pass
 
 
 def verify_dispatcher(dirs: UserDirs) -> list:
     """Run the installed dispatcher on an empty payload for each runtime: it must exit 0 and, for
     Antigravity, print valid JSON. Returns why not, one line per cause."""
     causes = []
+    try:
+        proc = subprocess.run([sys.executable, "-I", "-B", str(dirs.engine / "lesson_detect.py"), "--check"],
+                              capture_output=True, text=True, timeout=30, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+        if proc.returncode or proc.stdout.strip() != "ok":
+            raise ValueError(f"exit {proc.returncode}")
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        causes.append(f"the installed engine {dirs.engine} failed its self-check ({exc})")
     for runtime in RUNTIME_NAMES[1:]:
         try:
             proc = subprocess.run([sys.executable, "-I", "-B", str(dirs.dispatcher), runtime], input=b"{}",
@@ -1636,7 +1663,7 @@ def uninstall_user_side(dirs: UserDirs, *, dry_run: bool = False) -> tuple:
                     lines.append(f"{row['path']}: would remove {', '.join(row['changed'])}")
                 lines.extend(row["notes"])
             lines += [f"{dirs.skills[name]}: would remove" for name, action in skills.items() if action == "remove"]
-            lines.append("the dispatcher would be removed last, and kept if any registration is left")
+            lines.append("the dispatcher and the engine copy would be removed last, and kept if any registration is left")
             return (lines, 0)
         try:
             for _, row in rows:
@@ -1666,12 +1693,15 @@ def uninstall_user_side(dirs: UserDirs, *, dry_run: bool = False) -> tuple:
                          "a registration could not be removed") + " still names it. Fix that, then run this again.")
         else:
             try:
-                for owned in (dirs.dispatcher, dirs.runtime_copy, dirs.registry):
+                for owned in (dirs.dispatcher, dirs.registry):
                     if existing_bytes(owned) is not None:
                         owned.unlink()
                         lines.append(f"{owned} (removed)")
+                if dirs.lib.is_dir() and not dirs.lib.is_symlink():
+                    shutil.rmtree(dirs.lib)
+                    lines.append(f"{dirs.lib} (removed)")
             except OSError as exc:
-                lines.append(f"!! could not remove {owned}: {exc}")
+                lines.append(f"!! could not remove {exc.filename or dirs.data}: {exc.strerror or exc}")
     shutil.rmtree(dirs.data / "__pycache__", ignore_errors=True)
     try:
         dirs.data.rmdir()
@@ -1702,7 +1732,7 @@ def visible_keys(lay: Layout) -> dict:
 
 def duplicates_of(lay: Layout, dirs: UserDirs) -> list:
     return load_detector().find_duplicates(lay.root, codex_home=dirs.codex, gemini_dir=dirs.gemini,
-                                           claude_dir=USER_CLAUDE_DIR)
+                                           claude_dir=claude_dir())
 
 
 def codex_trust_text(lay: Layout, dirs: UserDirs, registered: bool) -> str:
@@ -1776,6 +1806,8 @@ def print_runtime_rows(rows: list, heading: str) -> None:
             print(f"  {'':<12} remove: {item['step']}")
         if row["action"]:
             print(f"  {'':<12} owner: {row['action']}")
+    print(f"  engine       Codex, Antigravity and the Claude plugin run the shipped engine v{engine_version()}; "
+          "local edits to .claude/hooks apply to Claude Code only")
 
 
 def report_proposals(lay: Layout) -> None:
@@ -2651,11 +2683,16 @@ def revoke(lay: Layout, new_cfg: dict | None, existing_raw, verdict: str, merged
             journal.rollback()
             print(f"!! {LOCAL_SETTINGS} could not be rewritten ({exc}): a detector registered there keeps running "
                   "until you remove it.")
-    print("DETECTION OFF — nothing is sent from any runtime from now on.")
-    left = [row for row in load_detector().find_duplicates(lay.root, codex_home=UserDirs().codex, gemini_dir=UserDirs().gemini,
-                                                           claude_dir=USER_CLAUDE_DIR) if "lesson_detect.py" in row["what"]]
+    dirs = UserDirs()
+    left = [row for row in load_detector().find_duplicates(lay.root, codex_home=dirs.codex, gemini_dir=dirs.gemini,
+                                                           claude_dir=claude_dir()) if "lesson_detect.py" in row["what"]]
+    if not left:
+        print("DETECTION OFF — nothing is sent from any runtime from now on.")
+        return 0
+    print("DETECTION OFF in the loop's config, but NOT everywhere: the route(s) below belong to a detector from before "
+          "1.6, which never reads that config, and they KEEP SENDING until you remove them.")
     for row in left:
-        print(f"!! still registered: {row['what']} in {row['where']}; a detector from before 1.6 ignores `off` — {row['step']}")
+        print(f"!! STILL SENDING — still registered: {row['what']} in {row['where']}. Remove it: {row['step']}")
     return 0
 
 
@@ -2909,11 +2946,9 @@ def install_project(args, reader):
                        jev_verdict if local_provider else "", journal, expected)
         base_cfg = new_cfg if new_cfg is not None else existing_cfg
         if base_cfg is not None:
-            approved = with_approval(lay, base_cfg)
-            if approved != existing_cfg:
-                print(f"  {write_config(journal, lay.root, approved, existing_raw)} (detector config)")
-                for line in approval_lines(existing_cfg, approved):
-                    print(f"  {line}")
+            recorded = with_identity(lay, base_cfg)
+            if recorded != existing_cfg:
+                print(f"  {write_config(journal, lay.root, recorded, existing_raw)} (detector config)")
         if do_user_hooks:
             user_lines += apply_user_side(journal, dirs, user_side_plan(dirs, user_targets, install=True),
                                           install=True, hooks=True, skills=False)
@@ -2950,6 +2985,8 @@ def install_project(args, reader):
             scripts["claude"] = Path(plugin["path"]) / "skills" / "skill-improver" / "assets" / "lessons-loop" / \
                 "dispatch" / "lessons_dispatch.py"
         causes = verify_routes(lay, scripts)
+    if not causes and do_user_hooks:
+        prune_engines(dirs)
     if not causes:
         try:
             for file in files:
@@ -2963,7 +3000,9 @@ def install_project(args, reader):
                     journal.write(receipt, json.dumps({"sha256": digest}) + "\n", backup=False, mode=0o600)
             next_mode = "native" if staging else archive_format
             updated = {**config, "archive_format": next_mode,
-                       "components": install_manifest(lay, files, states, manifest)}
+                       "components": install_manifest(lay, files, states, manifest),
+                       "contract": DATA_CONTRACT,
+                       "layout": {"archive": lay.archive, "queue": lay.queue, "scripts": lay.scripts}}
             if staging:
                 baseline, data, original, create = staging
                 verify_queue_layout(reader.read_queue(lay.root / lay.queue), reader)

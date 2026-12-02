@@ -383,5 +383,36 @@ class StatusCli(unittest.TestCase):
         self.assertIn("key: found for openrouter", out)
 
 
+class Engine(unittest.TestCase):
+    def test_the_status_says_which_engine_codex_and_antigravity_run_and_that_local_edits_are_claude_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            engine = tmp / "lib" / D.R.ENGINE_VERSION
+            report = D.status_report(None, env={}, project_dir=tmp, state_dir=tmp / "state", now=NOW, probe=False,
+                                     user_settings=NO_HOME, codex_home=tmp / "codex", gemini_dir=tmp / "gemini",
+                                     which=lambda name: None, engine_dir=engine)
+            self.assertIn(f"engine: Codex and Antigravity run the shipped engine v{D.R.ENGINE_VERSION}", report["text"])
+            self.assertIn("local edits to .claude/hooks apply to Claude Code only", report["text"])
+            self.assertFalse(report["engine"]["installed"])
+            engine.mkdir(parents=True)
+            (engine / "lesson_detect.py").write_text("")
+            again = D.status_report(None, env={}, project_dir=tmp, state_dir=tmp / "state", now=NOW, probe=False,
+                                    user_settings=NO_HOME, codex_home=tmp / "codex", gemini_dir=tmp / "gemini",
+                                    which=lambda name: None, engine_dir=engine)
+            self.assertTrue(again["engine"]["installed"])
+            self.assertIn("installed)", again["text"])
+
+    def test_settings_env_and_the_default_profile_follow_claude_config_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = Path(tmp) / "profile"
+            profile.mkdir()
+            (profile / "settings.json").write_text(json.dumps({"env": {"OPENAI_API_KEY": "from-the-profile"}}))
+            with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(profile)}):
+                self.assertEqual(D.claude_config_dir(), profile)
+                self.assertEqual(D.settings_env(Path(tmp) / "project")["OPENAI_API_KEY"], "from-the-profile")
+            with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "not/absolute"}):
+                self.assertEqual(D.claude_config_dir(), Path.home() / ".claude")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 import unittest
+from unittest import mock
 
 import test_detector_consent as consent
 import test_migrate_v151 as v151
@@ -159,6 +160,22 @@ class PluginScope(consent.Base):
     def test_a_project_setting_can_switch_a_user_plugin_off_for_this_project_only(self):
         self.plugin({"scope": "user"}, {"skill-improver@m": True}, project_settings={"skill-improver@m": False})
         self.assertIsNone(self.found())
+
+    def test_claude_config_dir_names_the_profile_whose_records_decide_whether_the_plugin_is_active(self):
+        self.plugin({"scope": "user"}, {})
+        self.assertIsNone(S.claude_plugin(self.root), "not enabled in the default profile")
+        other = self.paths.home / "profile2"
+        (other / "plugins").mkdir(parents=True)
+        (other / "plugins" / "installed_plugins.json").write_text(
+            (self.paths.claude / "plugins" / "installed_plugins.json").read_text())
+        (other / "settings.json").write_text(json.dumps({"enabledPlugins": {"skill-improver@m": True}}))
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(other)}):
+            self.assertIsNotNone(S.claude_plugin(self.root), "enabled in the profile Claude Code actually uses")
+            self.assertEqual(S.claude_dir(), other)
+            self.assertEqual(DETECT.claude_config_dir(), other)
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "relative/dir"}):
+            self.assertEqual(S.claude_dir(), self.paths.claude, "only an absolute path names a profile")
+            self.assertIsNone(S.claude_plugin(self.root))
 
     def test_upgrading_a_project_the_plugin_does_not_cover_keeps_its_local_registration(self):
         self.run_installer("--seed", "--detector-provider", "openrouter")

@@ -66,6 +66,14 @@ class RealInstall(MigrationBase):
     def tools(self, *names):
         return mock.patch.object(S, "tool_available", lambda runtime, dirs: runtime in names)
 
+    def trust_codex_entry(self, hooks_file, event, group=0, handler=0):
+        """What Codex records in its config.toml once the owner trusts one entry of a hooks file."""
+        codex = Path(self.runtime_env()["CODEX_HOME"])
+        codex.mkdir(parents=True, exist_ok=True)
+        key = f"{os.path.realpath(hooks_file)}:{DETECT.re.sub('(?<!^)(?=[A-Z])', '_', event).lower()}:{group}:{handler}"
+        with open(codex / "config.toml", "a", encoding="utf-8") as handle:
+            handle.write(f'[hooks.state."{key}"]\ntrusted_hash = "sha256:0"\n')
+
 
 PROMPT = {"hook_event_name": "UserPromptSubmit", "session_id": "t3", "prompt": "no, that is wrong again, please check it"}
 
@@ -110,6 +118,31 @@ class RustyPptx(RealInstall):
             self.assertIsNotNone(out, runtime)
             self.assertIn("before 1.6", out["hookSpecificOutput"]["additionalContext"])
 
+    def test_a_1_5_1_loop_gets_the_upgrade_notice_on_session_start_in_codex_and_antigravity_too(self):
+        for runtime, key in (("codex", "hook_event_name"), ("antigravity", "hookEventName")):
+            out = self.dispatch(runtime, {key: "SessionStart", "session_id": "t3", "conversationId": "t3"}, self.worktrees[0])
+            text = (out["hookSpecificOutput"]["additionalContext"] if runtime == "codex"
+                    else out["injectSteps"][0]["systemMessage"]["systemMessage"])
+            self.assertIn("from before 1.6", text, runtime)
+            self.assertIn("--upgrade", text)
+
+    def test_after_the_upgrade_worktrees_with_different_hook_edits_and_a_drain_in_the_primary_all_keep_working(self):
+        self.take_shipped()
+        with self.tools("claude", "codex", "antigravity"):
+            rc, out = self.run_installer("--upgrade", "--runtimes", "all", "--user-hooks")
+        self.assertEqual(rc, 0, out)
+        for number, wt in enumerate(self.worktrees):
+            (wt / DETECTOR).write_text(f"# worktree {number} edits its own copy\nraise SystemExit(7)\n")
+            (wt / SESSION).write_text(f"# worktree {number}\n")
+        (self.root / "scripts/lessons_graph.py").write_text("# a drain amended this\n")
+        (self.root / SESSION).write_text("# and this\n")
+        for number, wt in enumerate((self.root, *self.worktrees)):
+            out = self.dispatch("codex", {"hook_event_name": "SessionStart", "session_id": f"s{number}"}, wt)
+            self.assertIsNotNone(out, f"SessionStart in {wt.name} went silent")
+            out = self.dispatch("antigravity", {"hookEventName": "PreInvocation", "conversationId": f"s{number}",
+                                                "lastUserInput": "no, wrong again, please check it"}, wt)
+            self.assertIn("injectSteps", out, wt.name)
+
     def test_off_wins_when_the_ruff_formatted_detector_stages_a_conflict(self):
         rc, out = self.run_installer("--upgrade", "--detector-provider", "off")
         self.assertIn("stage merge conflict", out)
@@ -118,8 +151,11 @@ class RustyPptx(RealInstall):
         settings = json.loads((self.root / LOCAL).read_text()) if (self.root / LOCAL).exists() else {}
         self.assertNotIn("lesson_detect.py", json.dumps(settings), "the local registration of the old detector is gone")
         self.assertIn("DETECTION OFF", out)
-        self.assertIn("still registered: UserPromptSubmit runs lesson_detect.py", out)
+        self.assertNotIn("nothing is sent from any runtime", out, "the old route still sends, so that claim is false")
+        self.assertIn("KEEP SENDING", out)
+        self.assertIn("STILL SENDING — still registered: UserPromptSubmit runs lesson_detect.py", out)
         self.assertIn(".codex/hooks.json", out)
+        self.assertIn("Remove it: remove the hook that runs lesson_detect.py", out)
         for runtime in ("claude", "codex", "antigravity"):
             self.assertEqual(DETECT.effective_provider("openrouter", DETECT.load_config(S.config_path(self.root).parent), runtime), "")
 
@@ -150,7 +186,10 @@ class RustyPptx(RealInstall):
         with self.tools("claude", "codex", "antigravity"):
             self.run_installer("--upgrade", "--runtimes", "all")
         out = self.dispatch("codex", PROMPT, self.root)
-        self.assertIsNone(out, "the project's own Codex hook owns this event; the dispatcher stays quiet")
+        self.assertIsNotNone(out, "Codex has not trusted the project's own hook, so it never runs: the dispatcher serves")
+        self.trust_codex_entry(self.root / ".codex/hooks.json", "UserPromptSubmit")
+        out = self.dispatch("codex", PROMPT, self.root)
+        self.assertIsNone(out, "the project's own Codex hook is trusted and owns this event; the dispatcher stays quiet")
         rc, text = self.run_installer("--dry-run")
         self.assertIn("duplicate: UserPromptSubmit runs lesson_detect.py", text)
         self.assertIn("remove the hook that runs lesson_detect.py", text)
@@ -224,10 +263,24 @@ class PhysEduProj(RealInstall):
             rc, out = self.run_installer("--upgrade", "--user-hooks")
         self.assertEqual(rc, 0, out)
         start = {"hook_event_name": "SessionStart", "session_id": "p"}
+        self.assertIsNotNone(self.dispatch("codex", start, self.root), "the adapter's Codex entry is not trusted yet")
+        self.trust_codex_entry(self.root / ".codex/hooks.json", "SessionStart")
         self.assertIsNone(self.dispatch("codex", start, self.root))
         self.assertEqual(self.dispatch("antigravity", {"hookEventName": "SessionStart", "conversationId": "p"}, self.root), {})
         self.assertIsNone(self.dispatch("claude", {"hook_event_name": "SubagentStart", "session_id": "p"}, self.root))
         self.assertIsNone(self.dispatch("claude", start, self.root), "the project registers the SessionStart hook itself")
+
+    def test_the_real_global_project_lessons_set_that_runs_project_lessons_py_keeps_antigravity_session_start(self):
+        gemini = self.home / ".gemini/config/hooks.json"
+        gemini.write_text(json.dumps({"project-lessons": {"SessionStart": [{
+            "type": "command", "timeout": 20, "command": "python3 /Users/owner/.gemini/config/project-lessons.py"}]}}))
+        with self.tools("claude", "codex", "antigravity"):
+            rc, out = self.run_installer("--upgrade", "--user-hooks")
+        self.assertEqual(rc, 0, out)
+        start = {"hookEventName": "SessionStart", "conversationId": "p"}
+        self.assertEqual(self.dispatch("antigravity", start, self.root), {}, "the set serves this project's adapter")
+        gemini.write_text(json.dumps({"project-lessons": {"enabled": False, **json.loads(gemini.read_text())["project-lessons"]}}))
+        self.assertIn("injectSteps", self.dispatch("antigravity", start, self.root), "a disabled set serves nothing")
 
     def test_the_report_lists_the_adapters_as_duplicates_and_removes_nothing(self):
         with self.tools("claude", "codex", "antigravity"):

@@ -148,11 +148,29 @@ class DotenvHardening(LP.Harness):
         self.assertFalse(blocked, "a FIFO must not be opened for a blocking read")
         self.assertEqual(result, [None])
 
-    def test_a_symlinked_or_oversized_dotenv_is_not_read(self):
+    def test_a_symlink_to_a_regular_dotenv_is_read_but_one_to_a_fifo_or_an_oversized_file_is_not(self):
         line = "OPENAI_API_KEY=" + KEYS["openai"] + "\n"
         real = self.project / "real.env"
         real.write_text(line)
         env = self.project / ".env"
+        env.symlink_to(real)
+        self.assertEqual(P.dotenv_value(env, "OPENAI_API_KEY"), KEYS["openai"], "worktrees often link the primary's .env")
+        env.unlink()
+        fifo = self.project / "fifo.env"
+        os.mkfifo(fifo)
+        env.symlink_to(fifo)
+        result = []
+        worker = threading.Thread(target=lambda: result.append(P.dotenv_value(env, "OPENAI_API_KEY")), daemon=True)
+        worker.start()
+        worker.join(2)
+        blocked = worker.is_alive()
+        if blocked:
+            os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+            worker.join(5)
+        self.assertFalse(blocked, "a link to a FIFO must not be opened for a blocking read")
+        self.assertEqual(result, [None])
+        env.unlink()
+        real.write_text(line + "#" * (1 << 20))
         env.symlink_to(real)
         self.assertIsNone(P.dotenv_value(env, "OPENAI_API_KEY"))
         env.unlink()

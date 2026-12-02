@@ -227,9 +227,11 @@ python3 <skill-dir>/scripts/seed_lessons.py --upgrade --detector-provider openro
 visible key names, duplicate registrations with their removal step). With the plugin active the Claude Code
 hooks come from the plugin; `--claude-local-hooks` registers them in `.claude/settings.local.json` instead.
 Codex needs one trust step: tell the user to open `/hooks` and trust the lessons-loop hooks. `--no-user-hooks`
-leaves `~/.codex/hooks.json` and `~/.gemini/config/hooks.json` alone. The config records the sha256 of the
-installed hook files; changed files run nothing until `--upgrade` approves them again. A consent migrated
-from a 1.5.1 `settings.local.json` covers Claude Code only; extend it with `--runtimes`.
+leaves `~/.codex/hooks.json` and `~/.gemini/config/hooks.json` alone. Codex, Antigravity and the plugin run
+only the engine the installer copied to `~/.local/share/skill-improver/lib/<version>/` (or the plugin's own
+copy); the repository supplies data, so edits to its `.claude/hooks` apply to Claude Code's own registrations
+only. A consent migrated from a 1.5.1 `settings.local.json` covers Claude Code only; extend it with
+`--runtimes`.
 
 ### Step 1 — Confirm the form
 

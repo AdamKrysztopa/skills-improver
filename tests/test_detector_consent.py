@@ -62,14 +62,12 @@ class Consent(Base):
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
         config = self.config()
-        self.assertEqual({k: v for k, v in config.items() if k not in ("repo", "code")},
+        self.assertEqual({k: v for k, v in config.items() if k != "repo"},
                          {"v": 1, "provider": "openai", "model": "gpt-6-luna", "include_reply": True,
                           "max_calls": 30, "max_nudges": 3,
                           "runtimes": {"claude": True, "codex": True, "antigravity": False}})
         self.assertEqual(config["repo"], DETECT.R.identity(self.root))
-        self.assertIn(".claude/hooks/lesson_detect.py", config["code"]["detect"])
-        self.assertIn(".claude/hooks/session_start_lessons.py", config["code"]["start"])
-        self.assertTrue(all(len(d) == 64 for group in config["code"].values() for d in group.values()))
+        self.assertNotIn("code", config, "consent names a repository, never a set of code files")
         self.assertFalse(str(path).startswith(str(self.root)))
         loaded = DETECT.load_config(path.parent)
         self.assertEqual((loaded["provider"], loaded["model"], loaded["include_reply"]), ("openai", "gpt-6-luna", True))

@@ -17,6 +17,7 @@ D = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(D)
 
 KEY = "sk-or-v1-" + "ef56" * 16
+R = D.R
 HOUR, DAY = 3600.0, 86400.0
 T0 = 1_700_000_000.0
 
@@ -567,6 +568,22 @@ class DotEnv(Harness):
         self.assertEqual(D.find_key("openrouter", {}, wt / "pkg/a/src"), "main-key")
         self.assertEqual(D.find_key("openrouter", {"OPENROUTER_API_KEY": "env-key"}, wt / "pkg/a/src"), "env-key")
 
+    def test_a_nested_env_in_the_agents_working_directory_never_overrides_the_seeded_roots_key(self):
+        main, wt = self.worktree()
+        (wt / "pkg/a/.env").write_text("OPENROUTER_API_KEY=root-key-0123456789abcdef\n")
+        (wt / "pkg/a/src/.env").write_text("OPENROUTER_API_KEY=other-account-0123456789\n")
+        for runtime, event, name in (("codex", {"hook_event_name": "UserPromptSubmit", "session_id": "c",
+                                                "prompt": "no, we use alembic here, not raw sql"}, "codex"),
+                                     ("antigravity", {"hookEventName": "PreInvocation", "conversationId": "g",
+                                                      "workspacePaths": [str(wt)], "lastUserInput": "no, use alembic please",
+                                                      "invocationNum": 1}, "agy")):
+            scores = Scores(0.1)
+            cwd = str(wt / "pkg/a/src")
+            payload = {**event, "cwd": cwd}
+            D.run(None, payload, "openrouter", env={}, project_dir=Path(R.project_dir(runtime, payload, {})),
+                  state_dir=self.tmp / ("state-" + name), now=T0, transport=scores, runtime=runtime)
+            self.assertEqual([c[1] for c in scores.calls], ["root-key-0123456789abcdef"], runtime)
+
     def test_a_subdirectory_finds_the_seeded_roots_env_outside_git_too(self):
         root = self.tmp / "plain"
         (root / ".claude" / "hooks").mkdir(parents=True)
@@ -627,6 +644,20 @@ class Generations(Harness):
                          ["Lesson detection resumed for p."])
         self.assertIn("openrouter:old", doc["blocked"])
 
+    def test_a_late_success_on_the_previous_key_does_not_end_the_new_keys_block_notice(self):
+        doc, session = D.new_state(), D.new_session(T0)
+        old, old_ev = self.reserve(doc, session, "old", 0, key_fp="a")
+        new, new_ev = self.reserve(doc, session, "new", 1, key_fp="b")
+        self.settle(doc, session, new, new_ev, exc=D.JevError("auth"), at=2, key_fp="b")
+        session["told"]["blocked_auth"]["delivered"] = True
+        session["outbox"] = []
+        self.settle(doc, session, old, old_ev, score=0.1, at=3, key_fp="a")
+        self.assertIn("blocked_auth", session["told"], "the success predates the notice it would resolve")
+        self.assertEqual([m for m in session["outbox"] if m["kind"] == "resume"], [])
+        after, after_ev = self.reserve(doc, session, "after", 700, key_fp="a")
+        self.settle(doc, session, after, after_ev, score=0.1, at=701, key_fp="a")
+        self.assertNotIn("blocked_auth", session["told"], "a request made after the notice does confirm the rotation")
+
     def test_a_superseded_block_kind_leaves_one_recovery_line_not_two(self):
         doc, session = D.new_state(), D.new_session(T0)
         a, ev_a = self.reserve(doc, session, "a", 0)
@@ -668,6 +699,44 @@ class Generations(Harness):
         self.assertNotIn("resumed", self.text(typesafe), "a success with another provider settles nothing here")
         session = next(iter(self.doc()["sessions"].values()))
         self.assertIn("no_key:openrouter", session["told"])
+
+
+class StaleStopNotices(Harness):
+    base = None
+
+    def agy(self, kind, **extra):
+        base = {"conversationId": "g", "workspacePaths": [str(self.project)], "cwd": str(self.project),
+                "executionId": "e", "lastUserInput": "fix the build please"}
+        return {**base, "hookEventName": kind, **extra}
+
+    def post(self, n):
+        return self.agy("PostToolUse", error="exit status 1",
+                        toolCall={"id": f"t{n}", "name": "run_command", "args": {"CommandLine": f"make {n}"}})
+
+    def three_transient_failures_on_a_non_carrier(self):
+        for n in range(3):
+            self.hook(None, self.post(n), Scores(error="transient"), n * 700, runtime="antigravity")
+        self.assertGreater(self.doc()["paused_until"], T0 + 1500)
+
+    def test_a_pause_notice_queued_by_a_non_carrier_is_not_printed_after_the_pause_ended(self):
+        self.three_transient_failures_on_a_non_carrier()
+        late = self.hook(None, self.agy("PreInvocation", invocationNum=2), Scores(0.1), 3 * HOUR, runtime="antigravity")
+        self.assertEqual(late, {}, "paused until 30 minutes after the third failure; it is hours later")
+        session = next(iter(self.doc()["sessions"].values()))
+        self.assertEqual(session["outbox"], [])
+
+    def test_a_pause_notice_is_not_printed_after_a_successful_call_ended_the_pause(self):
+        self.three_transient_failures_on_a_non_carrier()
+        probe = D.probe_call("openrouter", KEY, self.state / D.STATE_FILE, limits=D.load_limits(self.state),
+                             now=T0 + 3000, name="p", transport=lambda *a: 0.1)
+        self.assertEqual(probe[0], "ok")
+        soon = self.hook(None, self.agy("PreInvocation", invocationNum=2), Scores(0.1), 3100, runtime="antigravity")
+        self.assertEqual(soon, {})
+
+    def test_a_pause_notice_is_still_delivered_while_the_pause_lasts(self):
+        self.three_transient_failures_on_a_non_carrier()
+        soon = self.hook(None, self.agy("PreInvocation", invocationNum=2), Scores(0.1), 1500 + 10, runtime="antigravity")
+        self.assertIn("paused", soon["injectSteps"][0]["systemMessage"]["systemMessage"])
 
 
 class Leases(Harness):

@@ -420,6 +420,66 @@ class IoTests(unittest.TestCase):
             private(path, json.dumps({"v": version, "calls": 30}))
             self.assertEqual(D.read_state(path, now=self.now), (D.new_state(), "legacy"))
 
+    def test_a_partial_current_document_never_replenishes_the_quota(self):
+        path = self.state_dir / D.STATE_FILE
+        self.state_dir.mkdir(parents=True)
+        full = D.new_state()
+        for missing in ("call_ts", "pending", "errs", "paused_until", "blocked", "sessions"):
+            with self.subTest(missing=missing):
+                private(path, json.dumps({k: v for k, v in full.items() if k != missing}))
+                with self.assertRaises(D.StateError):
+                    D.load_state(path, now=self.now)
+                t = FakeTransport(0.9)
+                self.assertIsNone(self.run_hook("PostToolUseFailure", fail_payload(), t))
+                self.assertEqual(t.bodies, [])
+        for text in ('{"v": 3}', '{"v": 3.0}'):
+            with self.subTest(text=text):
+                private(path, text)
+                with self.assertRaises(D.StateError):
+                    D.load_state(path, now=self.now)
+
+    def test_compaction_never_drops_a_session_with_a_live_nudge_charge_or_a_notice(self):
+        self.state_dir.mkdir(parents=True)
+        path = self.state_dir / D.STATE_FILE
+        doc = D.new_state()
+        capped = D.new_session(self.now - 50_000)
+        capped["nudge_ts"] = [self.now - 100] * D.MAX_NUDGES
+        capped["cooldown_until"] = self.now + 500
+        capped["fired"] = {"sig": self.now - 100}
+        noticed = D.new_session(self.now - 60_000)
+        noticed["outbox"] = [{"id": "n1", "kind": "no_key:openrouter", "ep": "e", "text": "keep me", "t": self.now,
+                              "user": True}]
+        noticed["told"] = {"no_key:openrouter": {"ep": "e", "t": self.now}}
+        doc["sessions"] = {"claude:capped": capped, "claude:noticed": noticed}
+        for i in range(60):
+            idle = D.new_session(self.now - 10_000 - i)
+            idle["fired"] = {f"s{n}": self.now for n in range(40)}
+            idle["seen"] = {f"tool:{n}": self.now for n in range(60)}
+            doc["sessions"][f"claude:idle{i}"] = idle
+        with mock.patch.object(D, "MAX_STATE_BYTES", 6000):
+            D.save_state(path, doc)
+        kept = D.load_state(path, now=self.now)["sessions"]
+        self.assertIn("claude:capped", kept)
+        self.assertIn("claude:noticed", kept)
+        self.assertEqual(len(kept["claude:capped"]["nudge_ts"]), D.MAX_NUDGES)
+        self.assertEqual(kept["claude:noticed"]["outbox"][0]["text"], "keep me")
+        self.assertLess(len(kept), 40, "compaction did drop idle sessions")
+        self.assertFalse(D.eligible("fresh", kept["claude:capped"], now=self.now))
+
+    def test_a_state_that_cannot_be_made_readable_is_not_written_over_the_good_file(self):
+        self.state_dir.mkdir(parents=True)
+        path = self.state_dir / D.STATE_FILE
+        D.save_state(path, D.new_state())
+        before = path.read_bytes()
+        doc = D.new_state()
+        session = D.new_session(self.now)
+        session["outbox"] = [{"id": "x", "kind": "k", "ep": "", "text": "x" * 2000, "t": self.now}] * 800
+        doc["sessions"]["claude:big"] = session
+        with mock.patch.object(D, "LOAD_LIMIT_BYTES", 100_000), mock.patch.object(D, "MAX_STATE_BYTES", 50_000):
+            with self.assertRaises(OSError):
+                D.save_state(path, doc)
+        self.assertEqual(path.read_bytes(), before)
+
     def test_mistyped_advisory_fields_heal_without_wedging_the_hook(self):
         path = self.state_dir / D.STATE_FILE
         self.state_dir.mkdir(parents=True)

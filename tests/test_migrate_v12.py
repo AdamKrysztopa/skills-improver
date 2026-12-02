@@ -265,7 +265,7 @@ class UpgradeFromV12(MigrationBase):
         self.assertTrue((self.root / DETECTOR).exists())
         self.assertEqual(sorted(self.read_local()["hooks"]), ["PostToolUse", "PostToolUseFailure", "UserPromptSubmit"])
         self.assertTrue(all(c.endswith("openrouter || true") for c in self.local_commands()))
-        self.probe.assert_called_once_with("openrouter", KEY)
+        self.probe.assert_called_once_with("openrouter", KEY, self.root.resolve())
         self.assertIn("Connectivity : OK", out)
         self.assertNotIn(KEY, out)
 
@@ -274,7 +274,7 @@ class UpgradeFromV12(MigrationBase):
                                      env={"TYPESAFE_API_KEY": TS_KEY, "OPENROUTER_API_KEY": KEY})
         self.assertEqual(rc, 0, out)
         self.assertTrue(all(c.endswith("typesafe || true") for c in self.local_commands()))
-        self.probe.assert_called_once_with("typesafe", TS_KEY)
+        self.probe.assert_called_once_with("typesafe", TS_KEY, self.root.resolve())
 
     def test_a_later_plain_upgrade_keeps_the_chosen_provider(self):
         self.run_installer("--upgrade", "--jev-provider", "typesafe", env={"TYPESAFE_API_KEY": TS_KEY})

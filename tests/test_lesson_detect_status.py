@@ -36,6 +36,14 @@ def register(root: Path, provider: str, events=None, *, env=None) -> None:
     path.write_text(json.dumps({"hooks": hooks, **({"env": env} if env else {})}))
 
 
+class _Busy:
+    def __enter__(self):
+        return False
+
+    def __exit__(self, *exc):
+        return False
+
+
 class Status(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -213,6 +221,54 @@ class Status(unittest.TestCase):
         rc, text = self.status()
         self.assertEqual(rc, 1)
         self.assertIn("not a private directory", text)
+
+    def test_a_probe_whose_result_cannot_be_recorded_is_not_reported_ok(self):
+        self.write(calls=1, paused_until=NOW + 1500, paused_id="p1", last={"t": int(NOW) - 60, "outcome": "negative"})
+        real = D.locked
+        entered = []
+
+        def second_lock_busy(path, timeout=D.LOCK_TIMEOUT_S):
+            entered.append(1)
+            if len(entered) == 2:
+                return _Busy()
+            return real(path, timeout=timeout)
+
+        with mock.patch.object(D, "locked", second_lock_busy):
+            rc, text = self.status(probe=True, transport=lambda *a: 0.1)
+        self.assertEqual(rc, 1)
+        self.assertIn("probe: sent, but its result could not be recorded", text)
+        self.assertNotIn("probe: ok", text)
+        after = D.load_state(self.state / D.STATE_FILE, now=NOW)
+        self.assertEqual(len(after["pending"]), 1)
+        self.assertGreater(after["paused_until"], NOW)
+
+    def test_a_probe_whose_write_fails_after_the_request_is_not_reported_ok(self):
+        self.write(calls=1, last={"t": int(NOW) - 60, "outcome": "negative"})
+        real, writes = D.save_state, []
+
+        def second_write_fails(path, doc):
+            writes.append(1)
+            if len(writes) == 2:
+                raise OSError("disk full")
+            return real(path, doc)
+
+        with mock.patch.object(D, "save_state", second_write_fails):
+            rc, text = self.status(probe=True, transport=lambda *a: 0.1)
+        self.assertEqual(rc, 1)
+        self.assertIn("could not be recorded", text)
+
+    def test_a_probe_that_loses_its_reservation_is_not_reported_ok(self):
+        self.write(calls=1, last={"t": int(NOW) - 60, "outcome": "negative"})
+
+        def reaped_meanwhile(*args):
+            doc = D.load_state(self.state / D.STATE_FILE, now=NOW)
+            doc["pending"] = []
+            D.save_state(self.state / D.STATE_FILE, doc)
+            return 0.1
+
+        rc, text = self.status(probe=True, transport=reaped_meanwhile)
+        self.assertEqual(rc, 1)
+        self.assertIn("could not be recorded", text)
 
     def test_a_failing_probe_records_a_block_for_the_key_it_used(self):
         self.write(calls=1, last={"t": int(NOW) - 60, "outcome": "negative"})

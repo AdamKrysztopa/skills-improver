@@ -139,6 +139,30 @@ class RepoKey(Tmp):
         self.assertEqual(R.repo_key(wt / "pkg/a/src"), R.repo_key(primary / "pkg/a"))
         self.assertEqual(R.seeded_root(wt / "pkg/a/src"), wt / "pkg" / "a")
 
+    def test_a_quoted_core_worktree_with_spaces_and_hashes_is_read_the_way_git_reads_it(self):
+        parent = git_main(self.tmp / "parent")
+        modules = parent / ".git" / "modules" / "sub"
+        modules.mkdir(parents=True)
+        (modules / "config").write_text('[core]\n\tbare = false\n\tworktree = "../../../sub #2" ; moved\n')
+        primary = parent / "sub #2"
+        seed(primary / "pkg" / "a")
+        (primary / ".git").write_text("gitdir: ../.git/modules/sub\n")
+        meta = modules / "worktrees" / "w"
+        meta.mkdir(parents=True)
+        (meta / "commondir").write_text("../..\n")
+        wt = self.tmp / "sub-wt"
+        (wt / "pkg" / "a" / "src").mkdir(parents=True)
+        (wt / ".git").write_text(f"gitdir: {meta}\n")
+        self.assertEqual(R.main_checkout(wt / "pkg/a/src"), primary / "pkg" / "a")
+        self.assertEqual(R.repo_key(wt / "pkg/a/src"), R.repo_key(primary / "pkg/a"))
+
+    def test_git_config_values_follow_git_quoting_escapes_and_comments(self):
+        read = R._git_config_value
+        self.assertEqual(read('[core]\n worktree = a b # c\n', "core", "worktree"), "a b")
+        self.assertEqual(read('[core]\n worktree = "a\\\\b\\"c"\n', "core", "worktree"), 'a\\b"c')
+        self.assertEqual(read('[remote "x"]\n worktree = no\n[Core]\n WorkTree = yes\n', "core", "worktree"), "yes")
+        self.assertIsNone(read('[core]\n bare = true\n', "core", "worktree"))
+
     def test_a_root_marked_only_by_the_session_start_hook_is_still_found(self):
         root = self.tmp / "old"
         (root / ".claude" / "hooks").mkdir(parents=True)

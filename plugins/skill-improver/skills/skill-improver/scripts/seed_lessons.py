@@ -40,6 +40,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import tokenize
 from pathlib import Path
 
@@ -69,6 +70,12 @@ JEV_STATUS = {
     "auth": "key found, but the provider rejected it — detection stays paused and warns once",
     "transient": "provider unreachable or erroring — detection will retry silently",
     "malformed": "unexpected response from the provider — detection will skip silently",
+}
+JEV_NOT_SENT = {
+    "budget": "not checked — this project has used its rolling 24h allowance of paid calls",
+    "busy": "not checked — the detector state is locked by a running hook; try again",
+    "state": "not checked — the detector state cannot be trusted; run the detector's --status",
+    "unsaved": "checked, but the result could not be recorded; the call counts against the budget",
 }
 LOCAL_SETTINGS = ".claude/settings.local.json"
 FORMAT_NAME = "lessons-loop.json"
@@ -776,11 +783,28 @@ def find_jev_key(provider: str, root: Path) -> tuple[str | None, str]:
     return det.find_key(provider, env, root), source
 
 
-def jev_probe(provider: str, key: str) -> None:
-    """One minimal call: proves the key, the endpoint and the credit. Raises JevError."""
+class ProbeNotSent(Exception):
+    """The connectivity check was not made, or its result could not be recorded; `reason` says why."""
+
+    def __init__(self, reason: str, slot: float | None = None):
+        super().__init__(reason)
+        self.reason, self.slot = reason, slot
+
+
+def jev_probe(provider: str, key: str, root: Path) -> None:
+    """One minimal call, reserved in the project's rolling budget exactly like `--status --probe`.
+
+    Raises JevError when the provider answers with a failure, ProbeNotSent when the call is held back
+    (budget used up, state locked or untrusted) or its result could not be recorded.
+    """
     det = load_detector()
-    body = det.build_body(det.PROVIDERS[provider][1], [{"k": "ok", "key": "probe"}], "fail")
-    det.call_jev(provider, key, body)
+    state = det.R.state_dir(root)
+    outcome, slot = det.probe_call(provider, key, state / det.STATE_FILE, limits=det.load_limits(state),
+                                   now=time.time(), name=det.R.project_name(root), transport=det.call_jev)
+    if outcome in ("budget", "busy", "state", "unsaved"):
+        raise ProbeNotSent(outcome, slot)
+    if outcome != "ok":
+        raise det.JevError(outcome)
 
 
 def jev_command(lay: Layout, provider: str) -> str:
@@ -980,10 +1004,14 @@ def jev_report(lay: Layout, provider: str, *, dry_run: bool) -> None:
         status = "skipped (dry run)"
     elif key:
         try:
-            jev_probe(provider, key)
+            jev_probe(provider, key, lay.root)
             status = "OK"
         except det.JevError as exc:
             status = JEV_STATUS[exc.kind]
+        except ProbeNotSent as exc:
+            status = JEV_NOT_SENT[exc.reason]
+            if exc.reason == "budget" and exc.slot:
+                status += f"; next slot {time.strftime('%d %b %H:%M', time.localtime(exc.slot))}"
     rows = [
         ("Provider", JEV_LABEL[provider]),
         ("Credential", f"found ({source})" if key else

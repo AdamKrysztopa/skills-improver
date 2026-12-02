@@ -74,11 +74,43 @@ def _main_top(common):
         config = (common / "config").read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
-    match = re.search(r"(?m)^\s*worktree\s*=\s*(.+?)\s*$", config)
-    if not match:
+    value = _git_config_value(config, "core", "worktree")
+    if not value:
         return None
-    primary = (common / match[1]).resolve()
+    primary = (common / value).resolve()
     return primary if primary.is_dir() else None
+
+
+_ESCAPES = {"n": "\n", "t": "\t", "b": "\b", "\\": "\\", '"': '"'}
+
+
+def _git_config_value(text, section, name):
+    """The last value of `section.name` in git-config text: quotes, escapes and comments as git reads them."""
+    current, found = "", None
+    for line in text.splitlines():
+        head = re.match(r"\s*\[([^\]\s\"]+)(?:\s+\"[^\"]*\")?\]\s*(.*)$", line)
+        if head:
+            subsection = '"' in line.split("]")[0]
+            current, line = head[1].lower() + ("." if subsection else ""), head[2]
+        key = re.match(rf"\s*{re.escape(name)}\s*(?:=\s*(.*))?$", line, re.I)
+        if current != section or not key:
+            continue
+        raw, value, quoted, i = key[1] or "", "", False, 0
+        while i < len(raw):
+            c = raw[i]
+            if c == "\\" and i + 1 < len(raw):
+                value += _ESCAPES.get(raw[i + 1], raw[i + 1])
+                i += 2
+                continue
+            if c == '"':
+                quoted = not quoted
+            elif not quoted and c in "#;":
+                break
+            else:
+                value += c
+            i += 1
+        found = value.strip()
+    return found
 
 
 def _seeded_root(start, top, main_top=None):

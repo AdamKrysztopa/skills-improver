@@ -298,27 +298,27 @@ def _dotenv_value(path: Path, name: str) -> str | None:
 
 
 def find_key(provider: str, env: dict, project_dir: Path) -> str | None:
-    """Find the provider's API key: the process environment, then `.env` here, then the main checkout's.
+    """Find the provider's API key: the process environment, then the seeded root's `.env`, then the main checkout's.
 
     Args:
         provider: A key of PROVIDERS.
         env: The process environment.
-        project_dir: The project root, where `.env` may live.
+        project_dir: Any directory inside the project; the credential is looked up at its seeded root,
+            never in the directory itself, because an agent's working directory is not the project.
 
     Returns:
         The key, or None. Only the provider's own variable is ever read from `.env`. A linked
-        worktree falls back to the main checkout's `.env`, which git does not copy into it.
+        worktree falls back to the main checkout's counterpart root, which git does not copy into it.
     """
     name = PROVIDERS[provider][2]
     if env.get(name):
         return env[name]
-    places = [Path(project_dir)]
     try:
-        extra = [R.seeded_root(project_dir), R.main_checkout(project_dir)] if R else []
+        root = R.seeded_root(project_dir) if R else None
+        places = [root or Path(project_dir), R.main_checkout(project_dir) if R else None]
     except OSError:
-        extra = []
-    places += [place for place in extra if place is not None and place not in places]
-    for place in places:
+        places = [Path(project_dir)]
+    for place in dict.fromkeys(p for p in places if p is not None):
         value = _dotenv_value(place / ".env", name)
         if value:
             return value
@@ -573,17 +573,17 @@ def read_state(path: Path, *, now: float) -> tuple[dict, str]:
     if not isinstance(data, dict):
         raise StateError(f"{path.name} is not a state document")
     version = data.get("v")
-    if isinstance(version, int) and not isinstance(version, bool) and version in LEGACY_STATE_VERSIONS:
+    if type(version) is int and version in LEGACY_STATE_VERSIONS:
         return new_state(), "legacy"
-    if version != STATE_VERSION or isinstance(version, bool):
+    if type(version) is not int or version != STATE_VERSION:
         raise StateError(f"{path.name} has an unsupported version")
     template = new_state()
     for name in ("call_ts", "pending", "blocked", "sessions"):
-        if not isinstance(data.get(name, template[name]), type(template[name])):
-            raise StateError(f"{path.name} has a damaged {name}")
+        if not isinstance(data.get(name), type(template[name])):
+            raise StateError(f"{path.name} has a missing or damaged {name}")
     for name in ("errs", "paused_until"):
-        if name in data and not _number(data[name]):
-            raise StateError(f"{path.name} has a damaged {name}")
+        if not _number(data.get(name)):
+            raise StateError(f"{path.name} has a missing or damaged {name}")
     state = _coerce(data, template)
     if not all(_number(t) for t in state["call_ts"]) or not all(_valid(p, _PENDING) for p in state["pending"]) \
             or not all(isinstance(k, str) and _valid(b, _BLOCK) for k, b in state["blocked"].items()):
@@ -601,11 +601,19 @@ def load_state(path: Path, *, now: float) -> dict:
     return read_state(path, now=now)[0]
 
 
+def _live(session: dict, reference: float) -> bool:
+    """A session whose accounting still matters: a nudge charge in the rolling day, a cooldown, a queued
+    or acknowledged notice. Dropping it would hand out its allowance again or lose what it was owed."""
+    return bool(session["outbox"] or session["told"] or session["cooldown_until"] > reference
+                or any(reference - t < BUDGET_S for t in session["nudge_ts"]))
+
+
 def _bounded(state: dict) -> dict:
     """The state trimmed to MAX_STATE_BYTES by dropping advisory data only, never charges or blocks.
 
-    Order: event identities, event windows, then whole sessions, least recently seen first. The size
-    limit on save is below the limit on load, so a document written here is always readable.
+    Order: event identities, event windows, then whole sessions with no live accounting, least recently
+    seen first. A session with a live nudge charge, cooldown or notice is never dropped. If that is
+    still too big the caller refuses to replace the readable file (see `save_state`).
     """
     def size() -> int:
         return len(json.dumps(state))
@@ -617,7 +625,10 @@ def _bounded(state: dict) -> dict:
             session[field] = {} if field == "seen" else []
         if size() <= MAX_STATE_BYTES:
             return state
+    reference = max((x["last_seen"] for x in state["sessions"].values()), default=0)
     for key in sorted(state["sessions"], key=lambda k: state["sessions"][k]["last_seen"]):
+        if _live(state["sessions"][key], reference):
+            continue
         del state["sessions"][key]
         if size() <= MAX_STATE_BYTES:
             break
@@ -630,8 +641,11 @@ def save_state(path: Path, state: dict) -> None:
     tmp = path.with_name("%s.%d.%d.tmp" % (path.name, os.getpid(), threading.get_ident()))
     try:
         fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        text = json.dumps(_bounded(state))
+        if len(text) > LOAD_LIMIT_BYTES:
+            raise OSError("state would be too large to read back; the previous file is kept")
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(_bounded(state), handle)
+            handle.write(text)
         os.replace(str(tmp), str(path))
     except OSError:
         tmp.unlink(missing_ok=True)
@@ -857,14 +871,29 @@ def _expire_outbox(session: dict, now: float) -> None:
     session["outbox"] = keep
 
 
-def _flush(session: dict, now: float) -> tuple[list[dict], list[str]]:
+def _still_true(entry: dict, doc: dict, now: float) -> bool:
+    """Whether a queued stop notice still describes the present: a pause not yet over, a block still held."""
+    if entry["kind"] == "paused":
+        return entry["ep"] == doc["paused_id"] and now < doc["paused_until"]
+    if entry["kind"].startswith("blocked_"):
+        return any(b["id"] == entry["ep"] and now < b["retry_at"] for b in doc["blocked"].values())
+    return True
+
+
+def _flush(session: dict, now: float, doc: dict) -> tuple[list[dict], list[str]]:
     """The outbox as messages for this event, leasing each entry for LEASE_S seconds.
 
     An entry stays queued until the caller confirms delivery. A lease keeps a concurrent carrier from
     printing the same entry; if the first carrier dies, the lease lapses and a later one takes over.
     """
     messages, ids = [], []
-    for entry in session["outbox"]:
+    for entry in list(session["outbox"]):
+        if not _still_true(entry, doc, now):
+            session["outbox"].remove(entry)
+            told = session["told"].get(entry["kind"])
+            if told and told["ep"] == entry["ep"]:
+                del session["told"][entry["kind"]]
+            continue
         if (entry.get("lease") or 0) > now:
             continue
         entry["lease"] = now + LEASE_S
@@ -992,7 +1021,7 @@ def _apply_result(doc: dict, reservation: str, provider: str, key_fp: str, score
     if pending is None:
         return None
     doc["pending"].remove(pending)
-    result = {"block": None, "cleared": None, "paused": False}
+    result = {"block": None, "cleared": None, "paused": False, "reserved": pending["t"]}
     if exc is not None:
         doc["last"] = {"t": int(now), "outcome": "error:" + exc.kind}
         if exc.kind in ("credit", "auth"):
@@ -1014,19 +1043,22 @@ def _apply_result(doc: dict, reservation: str, provider: str, key_fp: str, score
 
 
 def recover_after_success(doc: dict, session: dict, provider: str, key_fp: str, cleared: str | None,
-                          name: str, now: float) -> None:
+                          name: str, now: float, reserved: float = 0) -> None:
     """After a successful call: end this session's stop notices that the call really settles, and the
     block-notices of other sessions when the call lifted the block they were told about.
 
     A block this session was told about is over when it was lifted, or when this call used a different
-    credential (a rotation this session confirmed). A stale success that left the block in force settles nothing.
+    credential and was reserved after the notice (a rotation this session confirmed). A success that
+    started before the notice, or that left the block in force, settles nothing.
     """
     here = _block_key(provider, key_fp)
 
     def mine(slot: str, told: dict) -> bool:
         if slot.startswith("no_key"):
             return slot == _told_key("no_key", provider)
-        return told.get("key") != here or active_block(doc, provider, key_fp, now) is None
+        if told.get("key") != here:
+            return reserved > told["t"]
+        return active_block(doc, provider, key_fp, now) is None
 
     _recover(session, name, now, mine)
     if cleared:
@@ -1052,7 +1084,7 @@ def _settle(doc: dict, session: dict, reservation: str, ev: dict, *, provider: s
             _notify(doc, session, "paused", now, ep=doc["paused_id"], **context)
         return []
     log({"e": "call", "trigger": ev["k"], "score": round(score, 3), "outcome": doc["last"]["outcome"]})
-    recover_after_success(doc, session, provider, key_fp, result["cleared"], name, now)
+    recover_after_success(doc, session, provider, key_fp, result["cleared"], name, now, result["reserved"])
     sig = signature(ev)
     if score < WORTHY_MIN or not eligible(sig, session, now=now, max_nudges=limits["max_nudges"]):
         return []
@@ -1164,7 +1196,7 @@ def run_event(event: str | None, payload: dict, provider: str, *, env: dict, pro
                 _notify(doc, session, reason, now, ep=_episode(doc, session, reason, provider, key_fp),
                         blockkey=_block_key(provider, key_fp), **context)
         window = [dict(e) for e in session["window"]]
-        messages, ids = ([], []) if reservation or not ev.carrier else _flush(session, now)
+        messages, ids = ([], []) if reservation or not ev.carrier else _flush(session, now, doc)
         if not _save(path, doc):
             return quiet
     corpus = env.get("SKILL_IMPROVER_JEV_CORPUS")
@@ -1194,7 +1226,7 @@ def run_event(event: str | None, payload: dict, provider: str, *, env: dict, pro
                 session = doc["sessions"].setdefault(skey, new_session(now))
                 earned = _settle(doc, session, reservation, compact, provider=provider, key_fp=key_fp,
                                  runtime=runtime, name=name, score=score, exc=exc, now=now, limits=limits, log=log)
-                messages, ids = _flush(session, now) if ev.carrier else ([], [])
+                messages, ids = _flush(session, now, doc) if ev.carrier else ([], [])
                 for message in earned:
                     if ev.carrier:
                         messages.append(message)
@@ -1249,9 +1281,11 @@ def probe_call(provider: str, key: str, state_path: Path, *, limits: dict, now: 
                transport=call_jev) -> tuple[str, float | None]:
     """One diagnostic call, counted in the rolling budget like any other and settled under the lock.
 
-    Returns (outcome, next slot): "ok", a JevError kind, "budget" when the 24h cap is used up,
-    "busy" when the state lock cannot be taken, or "state" when the state document cannot be trusted.
-    A matching block does not stop the probe; a successful probe lifts it.
+    Returns (outcome, next slot): "ok" (the request succeeded and its result was recorded), a JevError kind
+    (recorded), "budget" when the 24h cap is used up, "busy" when the state lock cannot be taken, "state"
+    when the state document cannot be trusted, or "unsaved" when a request was sent but its result could
+    not be recorded (lock busy, reservation gone, or the write failed). A matching block does not stop the
+    probe; a successful probe lifts it.
     """
     key_fp = key_fingerprint(key)
     try:
@@ -1273,17 +1307,22 @@ def probe_call(provider: str, key: str, state_path: Path, *, limits: dict, now: 
         score = 0.0
     except JevError as exc:
         score, outcome, failure = None, exc.kind, exc
-    with contextlib.suppress(OSError, StateError):
+    try:
         with locked(state_path) as ok:
-            if ok:
-                doc = load_state(state_path, now=now)
-                result = _apply_result(doc, reservation, provider, key_fp, score,
-                                       None if outcome == "ok" else failure, now)
-                if result and result["cleared"]:
-                    for session in doc["sessions"].values():
-                        _recover(session, name, now,
-                                 lambda slot, told: slot.startswith("blocked_") and told["ep"] == result["cleared"])
-                save_state(state_path, doc)
+            if not ok:
+                return "unsaved", None
+            doc = load_state(state_path, now=now)
+            result = _apply_result(doc, reservation, provider, key_fp, score,
+                                   None if outcome == "ok" else failure, now)
+            if result is None:
+                return "unsaved", None
+            if result["cleared"]:
+                for session in doc["sessions"].values():
+                    _recover(session, name, now,
+                             lambda slot, told: slot.startswith("blocked_") and told["ep"] == result["cleared"])
+            save_state(state_path, doc)
+    except (OSError, StateError):
+        return "unsaved", None
     return outcome, None
 
 
@@ -1346,7 +1385,9 @@ def status(provider: str | None, *, env: dict, project_dir: Path, state_dir: Pat
                       "budget": f"probe: not sent, all {limits['max_calls']} calls of the last 24h are used; "
                                 f"next slot {_when(slot or now)}",
                       "busy": "probe: not sent, the state lock is held elsewhere",
-                      "state": "probe: not sent, the state document cannot be trusted"}.get(outcome, f"probe: {outcome}")
+                      "state": "probe: not sent, the state document cannot be trusted",
+                      "unsaved": "probe: sent, but its result could not be recorded (lock busy or write failed); "
+                                 "the call counts against the budget, rerun to confirm"}.get(outcome, f"probe: {outcome}")
         problems += outcome != "ok"
     problem = _directory_problem(Path(state_dir))
     try:

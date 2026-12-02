@@ -1,0 +1,34 @@
+{
+ "id": 2,
+ "result": {
+  "data": [
+   {
+    "cwd": "/work/project",
+    "errors": [],
+    "hooks": [
+     {
+      "additionalContextLimit": null,
+      "async": false,
+      "command": "python3 /home/u/.local/share/skill-improver/lessons_dispatch.py codex",
+      "currentHash": "sha256:74a18967e990f67dc0b0fe529b45b4ab172917bdd7b9ab17a09bf179eb44149d",
+      "displayOrder": 0,
+      "enabled": true,
+      "environmentId": null,
+      "eventName": "userPromptSubmit",
+      "handlerType": "command",
+      "isManaged": false,
+      "key": "/home/u/.codex/hooks.json:user_prompt_submit:0:0",
+      "matcher": null,
+      "pluginId": null,
+      "source": "user",
+      "sourcePath": "/home/u/.codex/hooks.json",
+      "statusMessage": null,
+      "timeoutSec": 5,
+      "trustStatus": "untrusted"
+     }
+    ],
+    "warnings": []
+   }
+  ]
+ }
+}

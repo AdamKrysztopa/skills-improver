@@ -26,12 +26,14 @@ def heuristic(rec: dict) -> dict:
             "latency_ms": (time.perf_counter() - t0) * 1000, "bytes_out": 0}
 
 
-def jev(rec: dict, provider: str = "openrouter") -> dict:
-    key = os.environ[D.PROVIDERS[provider][2]]
-    body = D.build_body(D.PROVIDERS[provider][1], rec["window"], rec["trigger"])
+def jev(rec: dict, provider: str = "openrouter", model: str | None = None) -> dict:
+    """One decision-model call on the provider's own wire; `model` None keeps the provider's default."""
+    plan = D.resolve_plan(provider, {"model": model} if model else None)
+    key = next(os.environ[name] for name in plan.env_vars if os.environ.get(name))
+    body = D.plan_body(plan, rec["window"], rec["trigger"])
     t0 = time.perf_counter()
-    score = D.call_jev(provider, key, body, timeout=10.0)
-    return {"decision": score >= D.WORTHY_MIN, "score": score,
+    score = D.call_jev(provider, key, body, timeout=10.0, plan=plan)
+    return {"decision": score >= plan.threshold, "score": score,
             "latency_ms": (time.perf_counter() - t0) * 1000, "bytes_out": len(json.dumps(body))}
 
 

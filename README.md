@@ -137,7 +137,10 @@ submission before attaching an export anywhere.
   the same mistake.
 - It does not measure whether a safeguard reduced the failure rate.
 - The optional detector sends bounded, redacted event snippets, never the
-  transcript or file contents. Redaction is best-effort regex, not DLP.
+  transcript or file contents. Redaction is best-effort regex, not DLP. The
+  assistant's replies are not sent unless the project's detector config sets
+  `include_reply: true`; then each reply is cut to 240 characters with code
+  blocks replaced by `[code]`.
 - It is not a replacement for Claude Code's auto-memory.
 
 ## Related work

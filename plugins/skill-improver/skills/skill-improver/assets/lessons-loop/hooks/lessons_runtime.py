@@ -16,7 +16,7 @@ import re
 import stat
 from pathlib import Path
 
-CONTRACT = 2
+CONTRACT = 3
 RUNTIMES = ("claude", "codex", "antigravity")
 STATE_NAME = "lessons-loop"
 LOOP_MARKERS = (".claude/hooks/lesson_detect.py", ".claude/lessons-loop.json",
@@ -290,6 +290,9 @@ def _parse_claude(payload):
     name = payload.get("hook_event_name")
     if name not in ("UserPromptSubmit", "PostToolUse", "PostToolUseFailure", "Stop", "SessionStart"):
         return None
+    if name == "Stop":
+        payload = {**payload, "reply": payload.get("last_assistant_message"),
+                   "continuation": payload.get("stop_hook_active") is True}
     return Event("claude", name, _text(payload.get("session_id")), payload,
                  project_dir=_text(payload.get("cwd")), agent=_text(payload.get("agent_id")),
                  tool_use_id=_text(payload.get("tool_use_id")), failed=name == "PostToolUseFailure")
@@ -365,6 +368,10 @@ def _parse_codex(payload):
     if name == "UserPromptSubmit":
         event.payload = {**base, "prompt": payload.get("prompt")}
         return event
+    if name == "Stop":
+        event.payload = {**base, "reply": payload.get("last_assistant_message"),
+                         "continuation": payload.get("stop_hook_active") is True}
+        return event
     if name != "PostToolUse":
         return event
     tool = _text(payload.get("tool_name"))
@@ -428,7 +435,11 @@ def _parse_antigravity(payload):
             event.failed = True
             event.payload["error"] = _agy_error(error)
         return event
-    if name in ("Stop", "SessionStart"):
+    if name == "Stop":
+        event.payload = {**base, "reply": payload.get("finalModelOutput"),
+                         "continuation": payload.get("continuationActive") is True}
+        return event
+    if name == "SessionStart":
         return event
     return None
 

@@ -342,9 +342,11 @@ class StatusCli(unittest.TestCase):
 
     def run_main(self, *args):
         err, out = io.StringIO(), io.StringIO()
-        env = {"CLAUDE_PROJECT_DIR": str(self.root), "OPENROUTER_API_KEY": KEY}
+        env = {"CLAUDE_PROJECT_DIR": str(self.root), "OPENROUTER_API_KEY": KEY, "HOME": str(self.root / "home")}
+        asked = []
         with mock.patch.object(D.sys, "argv", ["lesson_detect.py", *args]), \
                 mock.patch.dict(os.environ, env), \
+                mock.patch.object(D, "_codex_hooks_list", lambda cwd: asked.append(cwd) or []), \
                 mock.patch.object(D, "default_state_dir", return_value=self.state), \
                 mock.patch.object(D, "USER_SETTINGS", NO_HOME), \
                 contextlib.redirect_stderr(err), contextlib.redirect_stdout(out):
@@ -352,7 +354,7 @@ class StatusCli(unittest.TestCase):
         return rc, out.getvalue(), err.getvalue()
 
     def test_an_internal_failure_is_loud_names_only_its_type_and_never_leaks(self):
-        with mock.patch.object(D, "status", side_effect=TypeError("boom " + KEY)):
+        with mock.patch.object(D, "status_report", side_effect=TypeError("boom " + KEY)):
             rc, out, err = self.run_main("--status")
         self.assertEqual(rc, 1)
         self.assertIn("status: internal error (TypeError)", err)
@@ -363,6 +365,17 @@ class StatusCli(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("status: unknown argument --probee", err)
         self.assertEqual(out, "")
+
+    def test_json_output_is_one_object_without_any_key_or_fingerprint(self):
+        rc, out, _ = self.run_main("--status", "openrouter", "--json")
+        report = json.loads(out)
+        self.assertEqual(rc, 0)
+        self.assertEqual(report["provider"]["model"], "jev-1.13")
+        self.assertTrue(report["provider"]["calibrated"])
+        self.assertEqual(sorted(report["runtimes"]), ["antigravity", "claude", "codex"])
+        self.assertNotIn(KEY, out)
+        self.assertNotIn(D.key_fingerprint(KEY), out)
+        self.assertNotIn("text", report)
 
     def test_a_clean_run_prints_the_report(self):
         rc, out, _ = self.run_main("--status", "openrouter")

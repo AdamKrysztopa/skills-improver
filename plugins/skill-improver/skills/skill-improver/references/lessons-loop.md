@@ -164,20 +164,28 @@ archive and checker are unchanged. It changes *when* capture is suggested, nothi
   writes no backup of it (it may hold a key), and refuses to register into a copy git tracks. The
   script is committed and inert, so no commit can turn external calls on for a teammate, and
   `--upgrade` never enables it by itself.
-- **Credential, never in config:** `OPENROUTER_API_KEY` or `TYPESAFE_API_KEY`, from the process
+- **Providers:** OpenRouter, TypeSafe, OpenAI (`gpt-6-luna`) and Gemini (`gemini-decision-1`). Each is
+  asked one yes/no question and the detector reads the probability that the answer is yes, never a
+  confidence. Only `jev-1.13` has a calibrated threshold (0.6); every other model starts at 0.6 marked
+  uncalibrated. An OpenRouter loop keeps its `systemone` endpoint and `jev-1.13` until a model is chosen;
+  other OpenRouter models use the decisions endpoint with data collection denied.
+- **Credential, never in config:** `OPENROUTER_API_KEY`, `TYPESAFE_API_KEY`, `OPENAI_API_KEY` or
+  `GEMINI_API_KEY` (then `GOOGLE_API_KEY`), from the process
   environment (shell profile, or an `env` block in a Claude Code settings file) or a project `.env`
   (git-ignore it; the installer warns if it isn't). The installer reports whether the key was found
   and makes one connectivity call; a missing or bad key never fails the install.
 - **What it sends:** bounded, redacted event snippets, never the transcript or file contents: at
   most the last 8 events, truncated, secret-shaped values redacted, paths relative. Redaction is
-  best-effort regex, not DLP. This is an external inference call. Per-session state
-  lives in the OS temp dir, not the repo.
+  best-effort regex, not DLP. This is an external inference call. The assistant's last reply is
+  sent only with `include_reply: true` in the detector config (default off), cut to 240 characters with
+  code replaced by `[code]`. State lives under `$XDG_STATE_HOME/lessons-loop/<repo key>/`, shared by
+  every worktree of the repository, not in the repo.
 - **Failure:** the hook always exits 0. No key, timeouts, 429s, malformed replies: silent no-op
   (three transient failures in a row pause calls for 30 minutes). A key that is present but out of
   credit or rejected pauses detection for the session and warns once per session with the
   fix and how to turn it off. Off never warns.
-- **Volume control:** one nudge per distinct problem, 10 minutes apart, 3 per session, 30 Jev calls
-  per session. `WORTHY_MIN` and the other constants sit at the top of the hook; they were set on a
+- **Volume control:** one nudge per distinct problem, 10 minutes apart, 3 per session and 30 paid calls
+  per project, both over a rolling 24 hours. `WORTHY_MIN` and the other constants sit at the top of the hook; they were set on a
   synthetic replay, so recalibrate against your own sessions.
 
 ### Measuring whether Claude acts on a nudge

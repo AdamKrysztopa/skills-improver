@@ -89,6 +89,7 @@ class SeedJevTests(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertEqual(checked, [HOOK_REL])
         self.assertTrue((self.root / ".claude/hooks/lessons_runtime.py").is_file())
+        self.assertTrue((self.root / ".claude/hooks/lesson_providers.py").is_file())
         proc = subprocess.run([sys.executable, "-I", str(self.root / HOOK_REL), "--check"], capture_output=True,
                               text=True, timeout=30)
         self.assertEqual((proc.returncode, proc.stdout.strip()), (0, "ok"), proc.stderr)

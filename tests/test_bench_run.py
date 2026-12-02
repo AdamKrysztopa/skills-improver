@@ -118,6 +118,12 @@ class RunTests(unittest.TestCase):
                 R.main(["--corpus", str(self.corpus), "--detectors", "openrouter_llm", "--out", str(self.out)])
         self.assertFalse((self.out / "summary.json").exists())
 
+    def test_the_calibration_tool_names_the_keys_a_chosen_provider_needs(self):
+        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "", "GOOGLE_API_KEY": ""}):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()) as err:
+                R.main(["--detectors", "jev", "--provider", "gemini", "--corpus", str(self.corpus)])
+        self.assertIn("GEMINI_API_KEY or GOOGLE_API_KEY", err.getvalue())
+
     def test_missing_provider_key_and_unknown_detector_fail_before_any_call(self):
         with contextlib.redirect_stderr(io.StringIO()), mock.patch.dict(os.environ, {}, clear=True):
             for detectors in ("jev", "claude_haiku", "nonsense"):

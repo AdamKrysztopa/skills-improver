@@ -68,7 +68,7 @@ class Registered(unittest.TestCase):
 
     def test_the_rendered_markers_still_find_a_seeded_root(self):
         lay = S.Layout(self.root, "docs", "scripts", ".claude/hooks", ".claude/skills", "tests")
-        for name in ("lessons_runtime.py", "lesson_detect.py"):
+        for name in ("lessons_runtime.py", "lesson_providers.py", "lesson_detect.py"):
             f = next(f for f in S.planned_files(lay, True, with_jev=True) if f["dest"].endswith(name))
             dest = self.root / f["dest"]
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -83,7 +83,7 @@ class Registered(unittest.TestCase):
 
     def test_verification_proves_the_detector_and_its_runtime_load_together(self):
         lay = S.Layout(self.root, "docs", "scripts", ".claude/hooks", ".claude/skills", "tests")
-        for name in ("lessons_runtime.py", "lesson_detect.py"):
+        for name in ("lessons_runtime.py", "lesson_providers.py", "lesson_detect.py"):
             f = next(f for f in S.planned_files(lay, True, with_jev=True) if f["dest"].endswith(name))
             dest = self.root / f["dest"]
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -102,7 +102,7 @@ class Registered(unittest.TestCase):
         if shown.returncode:
             self.skipTest("commit 8816577 is not in this clone")
         lay = S.Layout(self.root, "docs", "scripts", ".claude/hooks", ".claude/skills", "tests")
-        for name in ("lessons_runtime.py", "lesson_detect.py"):
+        for name in ("lessons_runtime.py", "lesson_providers.py", "lesson_detect.py"):
             f = next(f for f in S.planned_files(lay, True, with_jev=True) if f["dest"].endswith(name))
             dest = self.root / f["dest"]
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -119,10 +119,25 @@ class Registered(unittest.TestCase):
         self.assertEqual(once, 'a ".claude/hooks/session_start_lessons.py" b ".claude/hooks/session_start_lessons.py" c')
         self.assertEqual(S.retarget(once, lay), once)
 
-    def test_the_runtime_module_installs_before_the_detector(self):
+    def test_the_runtime_and_provider_modules_install_before_the_detector(self):
         order = [f["dest"] for f in S.planned_files(S.Layout(self.root, "docs", "scripts", ".claude/hooks",
                                                              ".claude/skills", "tests"), True, with_jev=True)]
-        self.assertLess(order.index(".claude/hooks/lessons_runtime.py"), order.index(".claude/hooks/lesson_detect.py"))
+        for sibling in ("lessons_runtime.py", "lesson_providers.py"):
+            self.assertLess(order.index(".claude/hooks/" + sibling), order.index(".claude/hooks/lesson_detect.py"))
+
+    def test_a_missing_or_stale_provider_module_is_not_accepted_as_the_pair(self):
+        lay = S.Layout(self.root, "docs", "scripts", ".claude/hooks", ".claude/skills", "tests")
+        for name in ("lessons_runtime.py", "lesson_providers.py", "lesson_detect.py"):
+            f = next(f for f in S.planned_files(lay, True, with_jev=True) if f["dest"].endswith(name))
+            dest = self.root / f["dest"]
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(S.render(lay, f), encoding="utf-8")
+        self.assertEqual(S.verify_detector(lay), [])
+        providers = self.root / ".claude/hooks/lesson_providers.py"
+        providers.write_text(providers.read_text().replace("CONTRACT = 1", "CONTRACT = 10", 1))
+        self.assertIn("provider module", S.verify_detector(lay)[0])
+        providers.unlink()
+        self.assertIn("provider module", S.verify_detector(lay)[0])
 
     def test_the_capture_command_in_notices_follows_the_projects_script_directory(self):
         lay = S.Layout(self.root, "docs", ".claude/scripts", ".claude/hooks", ".claude/skills", "tests")

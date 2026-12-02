@@ -525,7 +525,7 @@ class _Validation:
             raise ArchiveError(f"duplicate decision ID or rule key {display} ({key})")
         if migrated:
             legacy = decision["legacy"]
-            _fields(legacy, ("line", "edge_text", "home_text") if "home_text" in legacy else ("line", "edge_text"))
+            _fields(legacy, ("line", "edge_text"), ("home_text", "homes_corrected"))
             if "home_text" in legacy and not isinstance(legacy["home_text"], str):
                 raise ArchiveError(f"invalid source row for {display}")
             _positive(legacy["line"], "legacy row line")
@@ -580,6 +580,9 @@ def _correct(drain, correction):
         if not fields:
             raise ArchiveError(f"empty correction for {target}")
         entity.update(fields)
+        if "homes" in fields and isinstance(entity.get("legacy"), dict):
+            entity["legacy"].pop("home_text", None)
+            entity["legacy"]["homes_corrected"] = True
 
 
 class NativeArchive:
@@ -716,11 +719,12 @@ def validate_native(data: bytes) -> NativeArchive:
 
 def _derive_migrated_kinds(decision):
     """1.5.0 migrations stored one home with kind None for every compound v1.4 cell; read its kinds now."""
-    if len(decision["homes"]) != 1 or decision["homes"][0]["kind"] is not None:
+    if (len(decision["homes"]) != 1 or decision["homes"][0]["kind"] is not None
+            or decision["legacy"].get("homes_corrected")):
         return
     text = decision["homes"][0]["path"]
-    raw = f"`{text}`" if text.count("`") % 2 else text
-    homes = legacy_homes(raw)
+    # _clean() stripped an unknown number of outer backticks; read every restoration, keep the richest.
+    homes = max((legacy_homes(raw) for raw in (text, f"`{text}`", f"`{text}", f"{text}`")), key=len)
     if homes:
         decision["homes"] = homes
         decision["legacy"] = {**decision["legacy"], "home_text": text}
@@ -844,13 +848,15 @@ def path_home_kind(path):
 
 
 LEGACY_TOKEN = re.compile(r"`([^`]+)`")
-LEGACY_BARE = re.compile(r"(?<![\w/.:-])((?:\.?[\w-]+/)+[\w.-]+\.[A-Za-z0-9]+|[\w-]+\.(?:py|sh|md|toml|ts|js|rs)|Makefile|justfile)(?![\w/])")
+LEGACY_BARE = re.compile(r"(?<![\w/.:-])((?:~/|\.?[\w-]+/)(?:[\w.-]+/)*[\w.-]+\.[A-Za-z0-9]+|[\w-]+\.(?:py|sh|md|toml)|Makefile|justfile)(?![\w/])")
 CODE_SUFFIXES = (".py", ".sh", ".ts", ".tsx", ".js", ".mjs", ".rs", ".go", ".rb", ".toml", ".json", ".yml", ".yaml")
 
 
 def _token_kind(token):
     name = Path(token).name
     low = token.lower()
+    if low.startswith("~/"):
+        low = low[2:]
     if "://" in token:
         return None
     if (low.startswith((".claude/hooks/", ".git/hooks/", ".githooks/")) or "/hooks/" in low
@@ -859,7 +865,7 @@ def _token_kind(token):
     if low.startswith(".github/workflows/") or name in ("Makefile", "justfile", "noxfile.py", "tox.ini"):
         return "ci"
     if (low.startswith(("tests/", "test/")) or "/tests/" in low or name.startswith("test_")
-            or name.endswith(("_test.py", ".test.ts", ".test.js", ".spec.ts")) or name == "conftest.py"):
+            or name.endswith(("_test.py", "_tests.py", ".test.ts", ".test.js", ".spec.ts")) or name == "conftest.py"):
         return "test"
     if name == "SKILL.md" or (low.startswith((".claude/skills/", ".claude/agents/", ".claude/commands/"))
                               and low.endswith(".md")):
@@ -894,14 +900,18 @@ def legacy_homes(raw_cell):
         kind = _token_kind(first)
         if kind:
             add(first, kind)
-        elif span.strip() == "make gate":
-            add("make gate", "ci")
+        elif re.fullmatch(r"make (?:gate|check|test|ci|lint|verify)", span.strip()):
+            add(span.strip(), "ci")
+    if not spans and raw_cell.strip() and not any(c.isspace() for c in raw_cell.strip()):
+        kind = _token_kind(raw_cell.strip())
+        if kind:
+            add(raw_cell.strip(), kind)
     for match in LEGACY_BARE.finditer(outside):
         kind = _token_kind(match.group(1))
         if kind:
             add(match.group(1), kind)
-    if re.search(r"\bmake gate\b", outside):
-        add("make gate", "ci")
+    for target in re.findall(r"\bmake (gate|check|test|ci|lint|verify)\b", outside):
+        add(f"make {target}", "ci")
     return homes
 
 

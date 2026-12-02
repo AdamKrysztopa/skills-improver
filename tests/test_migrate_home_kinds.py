@@ -88,5 +88,29 @@ class ReviewedCells(unittest.TestCase):
                 self.assertEqual([h["kind"] for h in archive.legacy_homes(cell)], expected)
 
 
+class NeonVerification(unittest.TestCase):
+    def test_more_real_cells(self):
+        for cell, expected in {"`~/.claude/hooks/owner_away_guard.py`": ["hook"],
+                               "`scripts/kb/test_cite_tests.py`": ["test"],
+                               "`tools/lanes_tests.py`": ["test"],
+                               "`~/.claude/skills/codex-fire/SKILL.md`": ["skill"],
+                               "`scripts/style.py` run by `make check` + `CLAUDE.md`": ["code", "ci", "instruction"]}.items():
+            with self.subTest(cell=cell):
+                self.assertEqual([h["kind"] for h in archive.legacy_homes(cell)], expected)
+
+    def test_a_homes_correction_drops_the_migrated_display_text(self):
+        cell = "`scripts/check.py` + `.claude/skills/x/SKILL.md`"
+        ledger = archive.migrate_table(TABLE.format(rows=f"| L1.1 | Run the checker. | {cell} | abc1234 | — |\n").encode())
+        (drain,) = ledger.drains
+        correction = {"schema_version": archive.SCHEMA_VERSION, "type": "correction", "correction_id": "c" * 64,
+                      "target_drain_id": drain["drain_id"], "corrected_at": "2026-02-01T00:00:00Z",
+                      "reason": "the checker moved",
+                      "changes": [{"type": "decision", "target": "legacy-L1.1",
+                                   "set": {"homes": [{"kind": "hook", "path": ".claude/hooks/check.py"}]}}]}
+        fixed = archive.validate_native(ledger.data + archive.encode_record(correction))
+        (entry,) = fixed.entries()
+        self.assertEqual(entry.home, ".claude/hooks/check.py")
+
+
 if __name__ == "__main__":
     unittest.main()

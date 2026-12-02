@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import unittest
 from unittest import mock
@@ -43,6 +44,10 @@ class UpgradeFromV151(MigrationBase):
         (claude / "plugins" / "installed_plugins.json").write_text(json.dumps({"version": 2, "plugins": {
             "skill-improver@skills-improver": [{"scope": "user", "installPath": str(where), "version": "1.6.0"}]}}))
         (claude / "settings.json").write_text(json.dumps({"enabledPlugins": {"skill-improver@skills-improver": True}}))
+        loop = where / "skills" / "skill-improver" / "assets" / "lessons-loop"
+        (loop / "hooks").mkdir(parents=True)
+        shutil.copytree(S.ASSETS / "dispatch", loop / "dispatch")
+        shutil.copy(S.ASSETS / "hooks" / "lessons_runtime.py", loop / "hooks" / "lessons_runtime.py")
 
     def config(self):
         return json.loads(S.config_path(self.root).read_text(encoding="utf-8"))
@@ -54,7 +59,9 @@ class UpgradeFromV151(MigrationBase):
         self.assertEqual(rc, 0, out)
         config = self.config()
         self.assertEqual((config["provider"], config["model"]), ("openrouter", "jev-1.13"))
-        self.assertEqual(config["runtimes"], {"claude": True, "codex": True, "antigravity": True})
+        self.assertEqual(config["runtimes"], {"claude": True, "codex": False, "antigravity": False},
+                         "a 1.5.1 consent only ever covered Claude Code")
+        self.assertIn("moves to the detector config", out)
         self.assertEqual((config["max_calls"], config["max_nudges"], config["include_reply"]), (30, 3, False))
         self.assertEqual(S.config_path(self.root).stat().st_mode & 0o777, 0o600)
         plan = DETECT.resolve_plan("openrouter", DETECT.load_config(S.config_path(self.root).parent))
@@ -75,13 +82,18 @@ class UpgradeFromV151(MigrationBase):
         self.assertEqual(self.config()["model"], "jev-1.13.0")
         self.assert_ledger_intact()
 
-    def test_an_enabled_loop_refreshes_the_user_hooks_without_being_told_the_provider_again(self):
+    def test_an_enabled_loop_registers_the_user_hooks_only_for_the_runtimes_the_owner_names(self):
         self.make_old_project("--seed", "--jev-provider", "openrouter")
         with mock.patch.object(S, "tool_available", lambda runtime, dirs: runtime in ("codex", "antigravity")):
             rc, out = self.run_installer("--upgrade")
+            self.assertEqual(rc, 0, out)
+            self.assertFalse((self.home / ".codex/hooks.json").exists(), "the 1.5.1 consent covered Claude Code only")
+            self.assertFalse((self.home / ".gemini/config/hooks.json").exists())
+            rc, out = self.run_installer("--upgrade", "--runtimes", "all")
         self.assertEqual(rc, 0, out)
-        self.assertIn(S.CODEX_COMMAND, (self.home / ".codex/hooks.json").read_text())
-        self.assertIn(S.AGY_COMMAND, (self.home / ".gemini/config/hooks.json").read_text())
+        dirs = S.UserDirs()
+        self.assertIn(dirs.commands["codex"], (self.home / ".codex/hooks.json").read_text())
+        self.assertIn(dirs.commands["antigravity"], (self.home / ".gemini/config/hooks.json").read_text())
         self.assertTrue((self.home / ".local/share/skill-improver/lessons_dispatch.py").is_file())
         self.probe.assert_not_called()
 

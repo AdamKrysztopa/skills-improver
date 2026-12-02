@@ -23,6 +23,8 @@ MAX_QUEUE_TITLES = 12
 RUNTIMES = ("claude", "subagent", "codex", "antigravity")
 SKILL_REL = ".claude/skills/lessons/SKILL.md"
 RUNTIME = "claude"
+ROOT = ""
+CODE_ROOT = ""
 
 _DOC_SUFFIXES = (".md", ".rst", ".txt", ".adoc")
 _SETTINGS = (".claude/settings.json", ".claude/settings.local.json")
@@ -40,7 +42,7 @@ def _hook_commands(root: Path) -> list[str]:
     return commands
 
 
-def enforced(home: str, root: Path, runtime: str = "claude") -> bool:
+def enforced(home: str, root: Path, runtime: str | None = None) -> bool:
     """True only for a single safeguard that exists and is known to run without anyone remembering.
 
     A gate-shaped path is not evidence: a Claude Code hook must be registered in settings, a git
@@ -49,6 +51,7 @@ def enforced(home: str, root: Path, runtime: str = "claude") -> bool:
     it, so their rules are restated. A rule wrongly hidden is lost; a rule wrongly injected only
     costs a line.
     """
+    runtime = RUNTIME if runtime is None else runtime
     raw = home.strip().strip("`").strip()
     h = raw.lower()
     if not h or "," in h or any(c.isspace() for c in h) or h.endswith(_DOC_SUFFIXES):
@@ -66,8 +69,10 @@ def enforced(home: str, root: Path, runtime: str = "claude") -> bool:
 
 
 def project_root() -> Path:
-    """Locate the project root by looking for the ledger, not by counting `..`."""
-    env = os.environ.get("CLAUDE_PROJECT_DIR")
+    """The project root: the one the dispatcher named, else (Claude only) the host's, else wherever the ledger is."""
+    if ROOT:
+        return Path(ROOT)
+    env = os.environ.get("CLAUDE_PROJECT_DIR") if RUNTIME in ("claude", "subagent") else None
     if env:
         return Path(env)
     here = Path(__file__).resolve()
@@ -90,9 +95,10 @@ def primary_counterpart(root: Path):
             text = dot.read_text(encoding="utf-8").strip()
             gitdir = (top / text[len("gitdir:"):].strip()).resolve() if text.startswith("gitdir:") else None
             common = (gitdir / (gitdir / "commondir").read_text(encoding="utf-8").strip()).resolve() if gitdir else None
+            back = (gitdir / (gitdir / "gitdir").read_text(encoding="utf-8").strip()).resolve() if gitdir else None
         except OSError:
             return None
-        if common is None or common.name != ".git":
+        if common is None or common.name != ".git" or back != dot.resolve():
             return None
         found = common.parent / here.relative_to(top)
         return found if found.is_dir() else None
@@ -112,7 +118,10 @@ def build_context() -> str:
     runtime = RUNTIME
     root = project_root()
     ledger = ledger_root(root)
-    scripts = root / SCRIPTS_REL if (root / SCRIPTS_REL / "lessons_archive.py").exists() else ledger / SCRIPTS_REL
+    if CODE_ROOT:
+        scripts = Path(CODE_ROOT) / SCRIPTS_REL
+    else:
+        scripts = root / SCRIPTS_REL if (root / SCRIPTS_REL / "lessons_archive.py").exists() else ledger / SCRIPTS_REL
     sys.path.insert(0, str(scripts))
     import lessons_archive as archive
 
@@ -141,6 +150,8 @@ def build_context() -> str:
             except (ValueError, RecursionError):
                 queue_repair = f"Lessons queue needs repair. Run `python3 {checker} pending` for details."
         else:
+            if ROOT or RUNTIME not in ("claude", "subagent"):
+                os.environ["CLAUDE_PROJECT_DIR"] = str(ledger)
             import lessons_graph as lg
 
             entries = lg.parse_archive()
@@ -160,7 +171,7 @@ def build_context() -> str:
         repair = f"Lessons archive needs repair. Run `python3 {checker} check` for details."
     live = archive.live_rules(entries)
 
-    gated = {e.id for e in live if enforced(e.home, root, runtime)}
+    gated = {e.id for e in live if enforced(e.home, root)}
     advisory = [e for e in live if e.id not in gated]
     mechanical = [e for e in live if e.id in gated]
 
@@ -257,18 +268,24 @@ def handoff_text(checker: str, runtime: str) -> list[str]:
     return lines
 
 
-def runtime_arg(argv: list[str]) -> str:
+def option(argv: list[str], name: str) -> str:
     for i, item in enumerate(argv):
-        if item == "--runtime" and i + 1 < len(argv):
-            return argv[i + 1] if argv[i + 1] in RUNTIMES else "claude"
-        if item.startswith("--runtime="):
-            return item.split("=", 1)[1] if item.split("=", 1)[1] in RUNTIMES else "claude"
-    return "claude"
+        if item == name and i + 1 < len(argv):
+            return argv[i + 1]
+        if item.startswith(name + "="):
+            return item.split("=", 1)[1]
+    return ""
+
+
+def runtime_arg(argv: list[str]) -> str:
+    found = option(argv, "--runtime")
+    return found if found in RUNTIMES else "claude"
 
 
 def main() -> int:
-    global RUNTIME
+    global RUNTIME, ROOT, CODE_ROOT
     runtime = RUNTIME = runtime_arg(sys.argv[1:])
+    ROOT, CODE_ROOT = option(sys.argv[1:], "--root"), option(sys.argv[1:], "--code-root")
     try:
         context = build_context()
     except Exception:

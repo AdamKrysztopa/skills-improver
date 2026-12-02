@@ -260,9 +260,10 @@ def handoff_text(checker: str, runtime: str) -> list[str]:
         )
         lines.append("")
     lines.append(
-        "Working as a subagent or in a separate worktree? End your handoff with a `Lessons` section holding "
-        "the captures or exact pointers to them, or `Lessons: none`. The lead merges duplicates and captures "
-        "each distinct entry once, in the integration checkout."
+        "Working as a subagent or in a separate worktree? End your handoff with a `Lessons` section: for each "
+        "lesson the evidence, the rule in one sentence, a candidate home and a fresh op-id, or `Lessons: none`. "
+        "The lead checks them, merges duplicates, and captures each distinct one once, in the integration "
+        f"checkout, with `capture --entry FILE.json --op-id <op-id>`; the contract is in `{SKILL_REL}`."
     )
     lines.append("")
     return lines

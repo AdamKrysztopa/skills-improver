@@ -214,6 +214,19 @@ After publication in either mode, run `python3 "scripts/lessons_graph.py" check`
 Include any findings in the drain report. Name the lesson IDs and their outcomes
 in the drain commit.
 
+In native mode the drain is not closed until this command exits 0:
+
+```sh
+python3 "scripts/lessons_graph.py" verify-drain --snapshot "$drain_dir/drain.json"
+```
+
+It reads the queue IDs the drain was built from (the candidate, or a `pending` snapshot when every
+entry was drained, or a list with `--ids FILE`) and checks that each one is in the archive and none
+is left in the physical queue. Entries captured after the snapshot must still be pending; it counts
+them. Exit 1 means the drain is not closed: fix what it names and publish again with the same
+candidate. Exit 2 is an error in the files or the archive. Paste its output into the drain report,
+and do not commit the drain or call it done before it exits 0.
+
 One table of what landed where. Then say plainly what was escalated and which home failed it, what
 was declined and why, and any oscillation surfaced as a decision to settle rather than a rule that
 was written.

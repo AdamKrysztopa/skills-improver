@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import os
 import shutil
 import subprocess
@@ -96,7 +97,8 @@ class Parity(unittest.TestCase):
         texts = {runtime: [self.delivered(runtime, r) for r in result[1]] for runtime, result in results.items()}
         self.assertEqual(texts["claude"][0], "")
         self.assertIn("Possible lesson", texts["claude"][1])
-        self.assertEqual(texts["antigravity"][2], texts["claude"][1], "agy delivers at the next PreInvocation")
+        self.assertEqual(re.sub(r"n-[0-9a-f]{12}", "n-ID", texts["antigravity"][2]),
+                         re.sub(r"n-[0-9a-f]{12}", "n-ID", texts["claude"][1]), "agy delivers at the next PreInvocation")
         self.assertEqual(texts["antigravity"][1], "")
 
     def test_codex_prompts_reach_the_same_request_but_its_raw_command_output_is_never_scored(self):

@@ -22,11 +22,18 @@ Three jobs:
    - SessionStart names rules enforced by a registered hook by id instead of
      restating them; a rule homed in a test, a CI workflow, or a missing or
      unregistered safeguard keeps its rule in full.
-   - Optionally, **Jev-assisted lesson detection** (`--jev-provider`) nudges
-     Claude to capture a lesson when a compact window of recent events looks
-     lesson-worthy; Jev only detects, Claude still writes the entry. Off by
-     default. `python3 .claude/hooks/lesson_detect.py --status --probe` checks
-     that its hooks are registered, they have run, and the provider answers.
+   - Optionally, **decision-model lesson detection** (`--detector-provider
+     openrouter|typesafe|openai|gemini`) nudges the agent to capture a lesson
+     when a compact window of recent events looks lesson-worthy, in Claude Code,
+     Codex and Antigravity alike. The model only detects, the agent still writes
+     the entry. Off by default. The budget is a rolling 24 hours, and the session
+     is told once, with the time the next slot opens, whenever detection stops.
+     `python3 .claude/hooks/lesson_detect.py --status --probe` checks, per
+     runtime, that its hooks are registered, they have run, and the provider
+     answers.
+   - `lessons_graph.py capture --op-id` makes a capture safe to repeat, and
+     `verify-drain` checks that a drain archived every entry it was built from
+     and left none in the queue.
    - The installer refuses paths outside the project.
 
    See [`references/lessons-loop.md`](plugins/skill-improver/skills/skill-improver/references/lessons-loop.md).
@@ -74,6 +81,10 @@ The report shows the latest five drains by default. It counts captured entries a
 drain decisions, shows which rules moved to a check, and flags recurrence against
 live rules. Check outcome counts come from instrumented safeguards that you've
 [opted in to record](plugins/skill-improver/skills/skill-improver/references/lessons-loop.md#recording-check-outcomes).
+When detection has been enabled, a final **Detection** section counts what the
+detector did per runtime (events delivered, skipped and why, calls, nudges,
+notices) and how many lessons were captured, linked to a nudge or not. It holds
+counts only; the funnel it reads never contains a prompt, command or lesson.
 
 Here is a synthetic report from a project with an imported drain and one native drain.
 
@@ -136,10 +147,11 @@ submission before attaching an export anywhere.
   relationships Claude declared. It cannot tell on its own that two lessons are
   the same mistake.
 - It does not measure whether a safeguard reduced the failure rate.
-- The optional detector sends bounded, redacted event snippets, never the
-  transcript or file contents. Redaction is best-effort regex, not DLP. The
-  assistant's replies are not sent unless the project's detector config sets
-  `include_reply: true`; then each reply is cut to 240 characters with code
+- The optional detector sends bounded, redacted event snippets from every
+  runtime you enabled to the provider you chose, never the transcript or file
+  contents. Redaction is best-effort regex, not DLP. The assistant's replies are
+  not sent unless the project's detector config sets `include_reply: true`
+  (`--include-reply`); then each reply is cut to 240 characters with code
   blocks replaced by `[code]`.
 - It is not a replacement for Claude Code's auto-memory.
 

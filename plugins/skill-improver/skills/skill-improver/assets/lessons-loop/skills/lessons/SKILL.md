@@ -17,6 +17,13 @@ Write one entry into the queue, now, and stop.
 
 **Announce:** "Using `lessons` to capture this before it's lost."
 
+## Capture it yourself
+
+When you have confirmed a lesson in ordinary work, capture it yourself, now. Do not wait to be
+asked and do not wait for a nudge: the detector only helps, and it can be off, out of budget or
+unable to see the moment. Keep the receipt the command prints (`LESSONS_CAPTURE_V1 q-… "title"`)
+and quote it in your report, so the lead can see the lesson reached the queue.
+
 ## Why now and not later
 
 Writing lessons at the end of a session loses them. By then the bug is fixed, the diff looks
@@ -35,6 +42,15 @@ python3 "scripts/lessons_graph.py" capture --entry FILE.json
 ```
 
 A successful run prints a receipt. The command assigns the queue ID and capture time.
+
+Two optional flags make a capture safe to repeat and let the loop measure itself:
+
+- `--op-id ID` fixes the queue ID from your own operation ID. Running the same command again, even
+  after the entry was drained into the archive, prints the same receipt and adds nothing; the same
+  ID with different text is an error. Without it, a capture whose title and body equal an entry that
+  is still pending also returns that entry's receipt instead of adding a copy.
+- `--nudge-id ID` names the nudge that prompted the capture, if its text carried an ID. Without it
+  the capture is counted as unattributed, which is fine.
 
 For `legacy` or an absent format file, append the Markdown entry to `## Open` in
 `docs/lessons.md`.
@@ -69,6 +85,21 @@ differently from any of its members. Suggest, then let go.
 
 "Found by running it" and "found by a test" are different lessons about the same defect. The
 second is a bug; the first is a gap in the gate.
+
+## Working under a lead: the `Lessons` handoff
+
+A subagent, or a session in a separate worktree that a lead will integrate, does not write into
+the lead's queue. End your final report with a `## Lessons` section:
+
+- One item per lesson: the evidence (what happened and how it was caught, with `path:line` or a
+  quotation), the rule in one sentence (`Generalises to`), a candidate home, and an op-id you make
+  up (any fresh string, such as a UUID). Add the nudge ID when a nudge prompted it.
+- Or the line `Lessons: none` when there is nothing. Say it; silence cannot be told from forgetting.
+
+The lead checks each item against its evidence, merges duplicates, and captures each distinct
+lesson once, in the integration checkout, with `capture --entry FILE.json --op-id <the op-id>`
+(plus `--nudge-id` when given). A repeated handoff then adds nothing, because the same op-id returns
+the same receipt. The lead keeps the receipts and reports them.
 
 ## What is not a lesson
 

@@ -340,7 +340,8 @@ def planned_files(lay: Layout, empty_queue: bool, *, with_jev: bool = False) -> 
          "role": "the graph — one dated section per drain, newest first"},
         {"dest": lay.checker, "src": "scripts/lessons_graph.py", "kind": "code", "part": "checker",
          "role": "the mechanical check — oscillation, recurrence, dangling edges",
-         "legacy": ["legacy/scripts/lessons_graph.v1.4.2.py", "legacy/scripts/lessons_graph.v1.5.0.py"],
+         "legacy": ["legacy/scripts/lessons_graph.v1.4.2.py", "legacy/scripts/lessons_graph.v1.5.0.py",
+                    "legacy/scripts/lessons_graph.v1.5.1.py"],
          "couples": f"{lay.tests}/test_lessons_loop.py",
          "constants": {"ARCHIVE_REL": lay.archive, "QUEUE_REL": lay.queue}},
         {"dest": lay.hook, "src": "hooks/session_start_lessons.py", "kind": "code", "part": "hook",
@@ -354,11 +355,12 @@ def planned_files(lay: Layout, empty_queue: bool, *, with_jev: bool = False) -> 
                        "QUEUE_REL": lay.queue}},
         {"dest": f"{lay.skills}/lessons/SKILL.md", "src": "skills/lessons/SKILL.md",
          "kind": "code", "part": "lessons", "role": "capture — writes one entry and stops",
-         "legacy": ["legacy/skills/lessons/SKILL.v1.2.0.md", "legacy/skills/lessons/SKILL.v1.4.2.md"]},
+         "legacy": ["legacy/skills/lessons/SKILL.v1.2.0.md", "legacy/skills/lessons/SKILL.v1.4.2.md",
+                    "legacy/skills/lessons/SKILL.v1.5.1.md"]},
         {"dest": f"{lay.skills}/implement-ll/SKILL.md",
          "src": "skills/implement-ll/SKILL.md", "kind": "code", "part": "implement-ll",
          "role": "drain — group, route, apply, verify, archive",
-         "legacy": ["legacy/skills/implement-ll/SKILL.v1.4.2.md"]},
+         "legacy": ["legacy/skills/implement-ll/SKILL.v1.4.2.md", "legacy/skills/implement-ll/SKILL.v1.5.1.md"]},
         {"dest": f"{lay.tests}/test_lessons_loop.py", "src": "tests/test_lessons_loop.py",
          "kind": "code", "suite": True, "role": "proves the checker and hook actually fire",
          "legacy": ["legacy/tests/test_lessons_loop.v1.3.1.py",
@@ -382,14 +384,16 @@ def planned_files(lay: Layout, empty_queue: bool, *, with_jev: bool = False) -> 
          "kind": "code", "suite": True, "role": "pristine queue",
          "legacy": ["legacy/docs/lessons.v1.4.2.md"]},
         {"dest": lay.reader, "src": "scripts/lessons_archive.py", "kind": "code", "part": "reader",
-         "role": "shared archive reader and validator", "legacy": ["legacy/scripts/lessons_archive.v1.5.0.py"]},
+         "role": "shared archive reader and validator",
+         "legacy": ["legacy/scripts/lessons_archive.v1.5.0.py", "legacy/scripts/lessons_archive.v1.5.1.py"]},
         {"dest": f"{lay.scripts}/lessons_report.py", "src": "scripts/lessons_report.py", "kind": "code",
-         "part": "report", "role": "structural counts and local report"},
+         "part": "report", "role": "structural counts and local report",
+         "legacy": ["legacy/scripts/lessons_report.v1.5.1.py"]},
         {"dest": f"{lay.scripts}/lessons_catch.py", "src": "scripts/lessons_catch.py", "kind": "code",
          "part": "catch", "role": "opt-in local check outcomes"},
         {"dest": f"{lay.scripts}/lessons_export.py", "src": "scripts/lessons_export.py", "kind": "code",
          "part": "export", "role": "local export with remapped identifiers",
-         "legacy": ["legacy/scripts/lessons_export.v1.5.0.py"]},
+         "legacy": ["legacy/scripts/lessons_export.v1.5.0.py", "legacy/scripts/lessons_export.v1.5.1.py"]},
     ]
     if with_jev:
         files.append({"dest": lay.detector_runtime, "src": "hooks/lessons_runtime.py", "kind": "code",
@@ -1915,7 +1919,7 @@ def code_fingerprint(text: str) -> tuple[str, list[str]] | None:
 
 
 MERGE_DIR = ".claude/lessons-merge"
-INSTALL_VERSION = "1.5.1"
+INSTALL_VERSION = "1.6.0"
 CONFLICT_LABELS = ("<<<<<<< ours", "||||||| base", ">>>>>>> theirs")
 GIT_CONFLICT_MARKER = re.compile(r"(?:<{7,}|>{7,}|\|{7,})(?: .*)?")
 

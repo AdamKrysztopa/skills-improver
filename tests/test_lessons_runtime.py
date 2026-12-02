@@ -457,7 +457,7 @@ class AntigravityContract(Tmp):
         self.assertEqual(R.project_dir("antigravity", {**AGY_BASE, **two}, {}), str(root / "pkg/a/src"))
 
     def test_the_runtime_states_a_contract_version_the_detector_can_check(self):
-        self.assertEqual(R.CONTRACT, 3)
+        self.assertEqual(R.CONTRACT, 4)
 
     def test_unknown_events_are_ignored(self):
         self.assertIsNone(R.parse("antigravity", {**AGY_BASE, "hookEventName": "PostInvocation"}))

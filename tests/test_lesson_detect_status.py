@@ -49,34 +49,82 @@ class Status(unittest.TestCase):
         return D.status(provider, env={"OPENROUTER_API_KEY": KEY} if env is None else env, project_dir=self.root,
                         state_dir=self.state, now=NOW, probe=probe, user_settings=NO_HOME, **kw)
 
-    def write(self, name, **fields):
-        (self.state / f"{name}.json").write_text(json.dumps({**D.new_state(), "project": str(self.root), **fields}))
+    def write(self, *, calls=0, nudges=0, sessions=1, age=60, **fields):
+        doc = {**D.new_state(), "call_ts": [NOW - age] * calls, **fields}
+        for i in range(sessions):
+            session = D.new_session(NOW - age)
+            session["nudge_ts"] = [NOW - age] * (nudges if i == 0 else 0)
+            doc["sessions"][f"claude:s{i}"] = session
+        D.save_state(self.state / D.STATE_FILE, doc)
 
     def test_no_key_is_a_problem(self):
-        self.write("a", calls=1, last={"t": int(NOW) - 60, "outcome": "negative"})
+        self.write(calls=1, last={"t": int(NOW) - 60, "outcome": "negative"})
         rc, text = self.status(env={})
         self.assertEqual(rc, 1)
         self.assertIn("no OPENROUTER_API_KEY", text)
 
     def test_recent_success_is_healthy_and_counts_are_shown(self):
-        self.write("a", calls=4, nudges=1, last={"t": int(NOW) - 60, "outcome": "negative"})
+        self.write(calls=4, nudges=1, last={"t": int(NOW) - 60, "outcome": "negative"})
         rc, text = self.status()
         self.assertEqual(rc, 0, text)
         self.assertIn("4 call(s)", text)
         self.assertIn("1 nudge(s)", text)
         self.assertNotIn(KEY, text)
 
-    def test_blocked_session_is_a_problem(self):
-        self.write("a", calls=1, blocked=True, last={"t": int(NOW) - 60, "outcome": "error:credit"})
+    def test_a_block_is_a_problem_and_names_the_retry(self):
+        block = {"kind": "credit", "since": NOW - 60, "provider": "openrouter", "key_fp": "x", "retry_at": NOW + 3600}
+        self.write(calls=1, blocked=block, last={"t": int(NOW) - 60, "outcome": "error:credit"})
         rc, text = self.status()
         self.assertEqual(rc, 1)
         self.assertIn("error:credit", text)
+        self.assertIn("paused by a credit error from openrouter", text)
+        self.assertIn("retries at", text)
 
-    def test_other_projects_sessions_are_ignored(self):
-        self.write("a", calls=1, last={"t": int(NOW) - 60, "outcome": "negative"})
-        (self.state / "x.json").write_text(json.dumps({**D.new_state(), "project": "/elsewhere", "blocked": True}))
+    def test_an_expired_block_is_not_reported_as_active(self):
+        block = {"kind": "auth", "since": NOW - 90000, "provider": "openrouter", "key_fp": "x", "retry_at": NOW - 60}
+        self.write(calls=1, blocked=block, last={"t": int(NOW) - 60, "outcome": "negative"})
         rc, text = self.status()
         self.assertEqual(rc, 0, text)
+        self.assertNotIn("paused by", text)
+
+    def test_an_exhausted_budget_names_the_next_slot(self):
+        self.write(calls=D.MAX_CALLS, last={"t": int(NOW) - 60, "outcome": "negative"})
+        rc, text = self.status()
+        self.assertEqual(rc, 1)
+        self.assertIn(f"all {D.MAX_CALLS} calls used; next slot", text)
+
+    def test_caps_come_from_the_project_config(self):
+        (self.state / D.CONFIG_FILE).write_text(json.dumps({"max_calls": 5, "max_nudges": 1}))
+        self.write(calls=5, last={"t": int(NOW) - 60, "outcome": "negative"})
+        rc, text = self.status()
+        self.assertEqual(rc, 1)
+        self.assertIn("all 5 calls used", text)
+
+    def test_sessions_older_than_a_day_do_not_count_as_running(self):
+        self.write(calls=1, age=D.BUDGET_S + 60, last={"t": int(NOW) - 60, "outcome": "negative"})
+        rc, text = self.status()
+        self.assertEqual(rc, 1)
+        self.assertIn("no detector hook has run here", text)
+
+    def test_a_state_document_of_another_version_is_reported(self):
+        (self.state / D.STATE_FILE).write_text(json.dumps({"v": 2, "calls": 1}))
+        rc, text = self.status()
+        self.assertEqual(rc, 1)
+        self.assertIn("written by another version", text)
+
+    def test_a_successful_probe_lifts_a_block_on_that_key(self):
+        block = {"kind": "auth", "since": NOW - 60, "provider": "openrouter", "key_fp": D.key_fingerprint(KEY),
+                 "retry_at": NOW + 3600}
+        self.write(calls=1, blocked=block, last={"t": int(NOW) - 60, "outcome": "error:auth"})
+        self.status(probe=True, transport=lambda *a: 0.1)
+        self.assertIsNone(D.load_state(self.state / D.STATE_FILE, now=NOW)["blocked"])
+
+    def test_a_successful_probe_leaves_a_block_on_another_key(self):
+        block = {"kind": "auth", "since": NOW - 60, "provider": "openrouter", "key_fp": "another",
+                 "retry_at": NOW + 3600}
+        self.write(calls=1, blocked=block, last={"t": int(NOW) - 60, "outcome": "error:auth"})
+        self.status(probe=True, transport=lambda *a: 0.1)
+        self.assertIsNotNone(D.load_state(self.state / D.STATE_FILE, now=NOW)["blocked"])
 
     def test_probe_failure_is_reported(self):
         def boom(*a, **k):
@@ -94,7 +142,7 @@ class Status(unittest.TestCase):
         self.assertNotIn("probe: ok", text)
 
     def test_a_named_provider_that_is_not_registered_is_a_problem(self):
-        self.write("a", calls=1, last={"t": int(NOW) - 60, "outcome": "negative"})
+        self.write(calls=1, last={"t": int(NOW) - 60, "outcome": "negative"})
         rc, text = self.status(probe=True, transport=lambda *a: 0.1, env={"OPENROUTER_API_KEY": KEY,
                                                                            "TYPESAFE_API_KEY": KEY},
                                provider="typesafe")
@@ -103,7 +151,7 @@ class Status(unittest.TestCase):
 
     def test_a_partial_registration_is_a_problem(self):
         register(self.root, "openrouter", events={"PostToolUse"})
-        self.write("a", calls=1, last={"t": int(NOW) - 60, "outcome": "negative"})
+        self.write(calls=1, last={"t": int(NOW) - 60, "outcome": "negative"})
         rc, text = self.status()
         self.assertEqual(rc, 1)
         self.assertIn("without PostToolUseFailure, UserPromptSubmit", text)
@@ -115,7 +163,7 @@ class Status(unittest.TestCase):
 
     def test_the_registered_provider_and_its_settings_key_are_used_when_none_is_named(self):
         register(self.root, "typesafe", env={"TYPESAFE_API_KEY": KEY})
-        self.write("a", calls=1, last={"t": int(NOW) - 60, "outcome": "negative"})
+        self.write(calls=1, last={"t": int(NOW) - 60, "outcome": "negative"})
         seen = []
         rc, text = self.status(provider=None, env={"OPENROUTER_API_KEY": "sk-other"}, probe=True,
                                transport=lambda provider, key, body: seen.append((provider, key)) or 0.1)
@@ -132,7 +180,8 @@ class StatusCli(unittest.TestCase):
         self.state = self.root / "state"
         self.state.mkdir()
         register(self.root, "openrouter")
-        (self.state / "a.json").write_text(json.dumps({**D.new_state(), "project": str(self.root), "calls": 1}))
+        D.save_state(self.state / D.STATE_FILE, {**D.new_state(), "call_ts": [time.time()],
+                                                 "sessions": {"claude:a": D.new_session(time.time())}})
 
     def run_main(self, *args):
         err, out = io.StringIO(), io.StringIO()
@@ -145,9 +194,9 @@ class StatusCli(unittest.TestCase):
             rc = D.main()
         return rc, out.getvalue(), err.getvalue()
 
-    def test_a_malformed_state_file_fails_loudly_not_open(self):
-        (self.state / "a.json").write_text(json.dumps({**D.new_state(), "project": str(self.root), "calls": "x"}))
-        rc, out, err = self.run_main("--status")
+    def test_an_internal_failure_is_loud_names_only_its_type_and_never_leaks(self):
+        with mock.patch.object(D, "status", side_effect=TypeError("boom " + KEY)):
+            rc, out, err = self.run_main("--status")
         self.assertEqual(rc, 1)
         self.assertIn("status: internal error (TypeError)", err)
         self.assertNotIn(KEY, out + err)

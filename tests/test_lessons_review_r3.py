@@ -48,9 +48,8 @@ class UpgradeRoundThree(MigrationBase):
         window = [{"k": "ok", "key": "Bash:payload", "cmd": f"payload={marker}"}]
         state.write_text(json.dumps({**D.new_state(), "v": 1, "window": window, "calls": 3}))
         upgraded = D.load_state(state, now=time.time())
-        self.assertEqual(upgraded["calls"], 3)
-        request = D.build_body("probe", upgraded["window"], "fail")
-        self.assertNotIn(marker, json.dumps(request))
+        self.assertEqual(upgraded, D.new_state())
+        self.assertNotIn(marker, json.dumps(upgraded))
 
     def test_overlapping_upgrades_serialize_before_planning(self):
         self.make_old_project()

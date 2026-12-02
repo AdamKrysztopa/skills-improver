@@ -79,17 +79,22 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(a, b)
 
     def test_eligible_applies_dedupe_cooldown_and_cap(self):
-        fresh = {"fired": [], "nudges": 0, "cooldown_until": 0}
-        self.assertTrue(D.eligible("s", dict(fresh), now=0))
-        self.assertFalse(D.eligible("s", {**fresh, "fired": ["s"], "nudges": 1}, now=0))
-        self.assertFalse(D.eligible("t", {**fresh, "nudges": 1, "cooldown_until": 100}, now=50))
-        self.assertTrue(D.eligible("t", {**fresh, "nudges": 1, "cooldown_until": 100}, now=150))
-        self.assertFalse(D.eligible("t", {**fresh, "nudges": D.MAX_NUDGES}, now=0))
+        fresh = {"fired": {}, "nudge_ts": [], "cooldown_until": 0}
+        self.assertTrue(D.eligible("s", dict(fresh), now=1000))
+        self.assertFalse(D.eligible("s", {**fresh, "fired": {"s": 900}, "nudge_ts": [900]}, now=1000))
+        self.assertFalse(D.eligible("t", {**fresh, "nudge_ts": [900], "cooldown_until": 1100}, now=1050))
+        self.assertTrue(D.eligible("t", {**fresh, "nudge_ts": [900], "cooldown_until": 1100}, now=1150))
+        self.assertFalse(D.eligible("t", {**fresh, "nudge_ts": [900] * D.MAX_NUDGES}, now=1000))
+
+    def test_eligible_forgets_a_fired_signature_and_old_nudges_after_a_day(self):
+        session = {"fired": {"s": 1000}, "nudge_ts": [1000] * D.MAX_NUDGES, "cooldown_until": 0}
+        self.assertFalse(D.eligible("s", session, now=1000 + D.FIRED_TTL_S - 1))
+        self.assertTrue(D.eligible("s", session, now=1000 + D.FIRED_TTL_S))
 
     def test_mark_fired_records_signature_and_cooldown(self):
-        st = {"fired": [], "nudges": 0, "cooldown_until": 0}
+        st = D.new_session()
         D.mark_fired(st, "s", now=1000)
-        self.assertEqual((st["fired"], st["nudges"], st["cooldown_until"]), (["s"], 1, 1000 + D.COOLDOWN_S))
+        self.assertEqual((st["fired"], st["nudge_ts"], st["cooldown_until"]), ({"s": 1000}, [1000], 1000 + D.COOLDOWN_S))
 
     def test_body_sends_only_compact_window(self):
         window = [{"k": "fail", "key": "Bash:pytest", "err": "x" * 200}] * D.WINDOW
@@ -144,10 +149,25 @@ class IoTests(unittest.TestCase):
         return out["hookSpecificOutput"]["additionalContext"] if out else ""
 
     # --- credentials -----------------------------------------------------------
-    def test_no_key_means_no_call_and_no_output(self):
+    def test_no_key_means_no_call_and_one_notice_per_session(self):
         t = FakeTransport(0.9)
-        self.assertIsNone(self.run_hook("PostToolUseFailure", fail_payload(), t, env={}))
+        out = self.run_hook("PostToolUseFailure", fail_payload(), t, env={})
+        self.assertIn("no OPENROUTER_API_KEY is visible", self.seen(out))
+        self.assertIsNone(self.run_hook("PostToolUseFailure", fail_payload(err="Exit code 1\nother"), t, env={}))
         self.assertEqual(t.bodies, [])
+        elsewhere = self.run_hook("PostToolUseFailure", fail_payload(sid="s2"), t, env={})
+        self.assertIn("no OPENROUTER_API_KEY is visible", self.seen(elsewhere))
+
+    def test_a_visible_key_after_none_resumes_and_tells_only_the_sessions_told(self):
+        t = FakeTransport(0.1)
+        self.run_hook("PostToolUseFailure", fail_payload(sid="told"), t, env={})
+        self.run_hook("PostToolUseFailure", fail_payload(sid="never"), t, env={"OPENROUTER_API_KEY": KEY})
+        later = self.run_hook("UserPromptSubmit", {"session_id": "told", "prompt": "carry on with the migration"}, t)
+        self.assertIn("resumed", self.seen(later))
+        again = self.run_hook("UserPromptSubmit", {"session_id": "told", "prompt": "and one more request"}, t)
+        self.assertNotIn("resumed", self.seen(again))
+        self.assertNotIn("resumed", self.seen(self.run_hook(
+            "UserPromptSubmit", {"session_id": "never", "prompt": "an unrelated request"}, t)))
 
     def test_key_from_project_dotenv_and_env_wins(self):
         (self.proj / ".env").write_text("# c\nOTHER=1\r\nexport OPENROUTER_API_KEY='from-dotenv'\r\n")
@@ -202,11 +222,15 @@ class IoTests(unittest.TestCase):
             out = self.run_hook("PostToolUseFailure", fail_payload(err="Exit code 1\nerror kind %s" % ("abcdef"[i] * 3)), t,
                                 now=self.now + i * 10_000)
             nudges += bool(out)
-        self.assertEqual(nudges, D.MAX_NUDGES)
+        self.assertEqual(nudges, D.MAX_NUDGES + 1)
+        self.state_dir = Path(self._tmp.name) / "state-calls"
         t2 = FakeTransport(0.1)
-        for i in range(D.MAX_CALLS + 5):
-            self.run_hook("PostToolUseFailure", fail_payload(sid="s2", err="Exit code 1\n%s" % ("x" * i)), t2)
+        outs = [self.run_hook("PostToolUseFailure", fail_payload(sid="s2", err="Exit code 1\n%s" % ("x" * i)), t2)
+                for i in range(D.MAX_CALLS + 5)]
         self.assertEqual(len(t2.bodies), D.MAX_CALLS)
+        notices = [self.seen(o) for o in outs if o]
+        self.assertEqual(len(notices), 1)
+        self.assertIn("all %d calls of the last 24h used" % D.MAX_CALLS, notices[0])
 
     def test_calls_that_cannot_nudge_do_not_spend_the_budget(self):
         t = FakeTransport(0.9)
@@ -242,6 +266,7 @@ class IoTests(unittest.TestCase):
             self.run_hook("PostToolUseFailure", fail_payload(cmd=cmd, err=err, sid="sx"), t, now=self.now + i)
         self.run_hook("UserPromptSubmit", {"session_id": "sx", "prompt": "my token: demo-secret-42 and PASSWORD=\"secret with spaces\""}, t)
         stored = "".join(f.read_text() for f in self.state_dir.glob("*.json"))
+        self.assertTrue(stored)
         for secret in secrets:
             self.assertNotIn(secret, stored)
             self.assertNotIn(secret, json.dumps(t.bodies))
@@ -284,8 +309,9 @@ class IoTests(unittest.TestCase):
             with self.assertRaises(Killed):
                 self.run_hook("PostToolUseFailure", fail_payload(err="Exit code 1\nk%d" % i), killed)
         t = FakeTransport(0.9)
-        self.assertIsNone(self.run_hook("PostToolUseFailure", fail_payload(err="Exit code 1\nafter"), t,
-                                         now=self.now + D.STALE_S))
+        out = self.run_hook("PostToolUseFailure", fail_payload(err="Exit code 1\nafter"), t,
+                            now=self.now + D.STALE_S)
+        self.assertIn("paused", self.seen(out))
         self.assertEqual(t.bodies, [])
 
     def test_save_failure_leaves_no_temp_file_behind(self):
@@ -311,14 +337,15 @@ class IoTests(unittest.TestCase):
                 next_session = self.run_hook("PostToolUseFailure", fail_payload(sid="s9", err="Exit code 1\nthird"), t)
                 self.assertIn("paused", self.seen(next_session))
 
-    def test_transient_and_malformed_failures_are_silent_and_pause_after_three(self):
+    def test_transient_and_malformed_failures_pause_after_three_and_say_so_once(self):
         for kind in ("transient", "malformed"):
             with self.subTest(kind=kind):
                 self.state_dir = Path(self._tmp.name) / ("st-" + kind)
                 t = FakeTransport(error=kind)
-                for i in range(6):
-                    out = self.run_hook("PostToolUseFailure", fail_payload(err="Exit code 1\ne%d" % i), t)
-                    self.assertIsNone(out)
+                outs = [self.run_hook("PostToolUseFailure", fail_payload(err="Exit code 1\ne%d" % i), t)
+                        for i in range(6)]
+                self.assertEqual([bool(o) for o in outs], [False] * 3 + [True] + [False] * 2)
+                self.assertIn("paused", self.seen(outs[3]))
                 self.assertEqual(len(t.bodies), 3)
                 resumed = self.run_hook("PostToolUseFailure", fail_payload(err="Exit code 1\nlater"), t,
                                         now=self.now + D.PAUSE_S + 1)
@@ -326,18 +353,26 @@ class IoTests(unittest.TestCase):
                 self.assertEqual(len(t.bodies), 4)
 
     # --- state -----------------------------------------------------------------
-    def test_corrupt_stale_and_mismatched_state_start_fresh(self):
-        path = self.state_dir / "s1.json"
+    def test_corrupt_foreign_and_mistyped_state_start_fresh_or_heal(self):
+        path = self.state_dir / D.STATE_FILE
         self.state_dir.mkdir(parents=True)
         path.write_text("{not json")
-        self.assertEqual(D.load_state(path, now=self.now)["window"], [])
-        path.write_text(json.dumps({"v": 99, "window": [{"k": "ok"}]}))
-        self.assertEqual(D.load_state(path, now=self.now)["window"], [])
-        D.save_state(path, {**D.new_state(), "window": [{"k": "ok", "key": "x"}]})
-        self.assertEqual(len(D.load_state(path, now=self.now)["window"]), 1)
-        stale = self.now + D.STATE_TTL_S + 5
-        os.utime(path, (self.now, self.now))
-        self.assertEqual(D.load_state(path, now=stale)["window"], [])
+        self.assertEqual(D.load_state(path, now=self.now), D.new_state())
+        path.write_text(json.dumps({"v": 2, "window": [{"k": "ok"}], "calls": 3}))
+        self.assertEqual(D.load_state(path, now=self.now), D.new_state())
+        D.save_state(path, {**D.new_state(), "call_ts": [self.now]})
+        self.assertEqual(D.load_state(path, now=self.now)["call_ts"], [self.now])
+        path.write_text(json.dumps({**D.new_state(), "call_ts": "x", "sessions": {"a": 5, "b": {"window": 7}}}))
+        healed = D.load_state(path, now=self.now)
+        self.assertEqual(healed["call_ts"], [])
+        self.assertEqual(healed["sessions"]["b"]["window"], [])
+
+    def test_sessions_unseen_for_a_week_are_pruned(self):
+        path = self.state_dir / D.STATE_FILE
+        self.state_dir.mkdir(parents=True)
+        old, new = D.new_session(self.now - D.SESSION_TTL_S - 1), D.new_session(self.now - 60)
+        D.save_state(path, {**D.new_state(), "sessions": {"claude:old": old, "claude:new": new}})
+        self.assertEqual(list(D.load_state(path, now=self.now)["sessions"]), ["claude:new"])
 
     def test_state_file_is_private_and_holds_no_key(self):
         t = FakeTransport(0.1)

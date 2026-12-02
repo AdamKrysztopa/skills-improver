@@ -121,6 +121,10 @@ class Layout:
     def detector(self) -> str:
         return f"{self.hooks}/lesson_detect.py"
 
+    @property
+    def detector_runtime(self) -> str:
+        return f"{self.hooks}/lessons_runtime.py"
+
 
 def first_existing(root: Path, candidates, default: str) -> str:
     for c in candidates:
@@ -356,7 +360,10 @@ def planned_files(lay: Layout, empty_queue: bool, *, with_jev: bool = False) -> 
         files.append({"dest": lay.detector, "src": "hooks/lesson_detect.py", "kind": "code",
                       "role": "Jev-assisted detection — Jev scores, Claude still writes the lesson", "part": "detector",
                       "legacy": ["legacy/hooks/lesson_detect.v1.3.0.py",
-                                 "legacy/hooks/lesson_detect.v1.3.1.py", "legacy/hooks/lesson_detect.v1.4.2.py"]})
+                                 "legacy/hooks/lesson_detect.v1.3.1.py", "legacy/hooks/lesson_detect.v1.4.2.py",
+                                 "legacy/hooks/lesson_detect.v1.5.1.py"]})
+        files.append({"dest": lay.detector_runtime, "src": "hooks/lessons_runtime.py", "kind": "code",
+                      "role": "runtime adapters and state locations shared by the detector hooks"})
     return files
 
 

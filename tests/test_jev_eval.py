@@ -156,7 +156,8 @@ class EvalLogTests(unittest.TestCase):
         checker = assets / "scripts/lessons_graph.py"
         hook = assets / "hooks/lesson_detect.py"
         env = {**os.environ, "CLAUDE_PROJECT_DIR": str(project), "LESSONS_ARCHIVE": str(archive),
-               "LESSONS_QUEUE": str(queue), D.EVAL_ENV: "eval.jsonl", "TMPDIR": str(self.tmp)}
+               "LESSONS_QUEUE": str(queue), D.EVAL_ENV: "eval.jsonl", "TMPDIR": str(self.tmp),
+               "XDG_STATE_HOME": str(self.tmp / "xdg")}
         cmd = [sys.executable, str(checker), "capture", "--entry", "-"]
         title = "Cache key " + "x" * 85
         ok = subprocess.run(cmd, input=json.dumps({"title": title, "body": "private candidate body"}),

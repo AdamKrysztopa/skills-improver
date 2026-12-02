@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import stat
 import tempfile
+import time
 from typing import NamedTuple
 from uuid import uuid4
 
@@ -1155,20 +1156,123 @@ def _metadata_line(metadata, newline):
     return QUEUE_COMMENT + encode_record(metadata).decode("utf-8").rstrip("\n") + " -->" + newline
 
 
-def capture(queue, payload):
+OP_ID_RE = re.compile(r"[\x21-\x7e]{1,200}")
+HOOKS_REL = ".claude/hooks"
+
+
+def op_queue_id(op_id):
+    """The queue id a capture with this operation id always gets: the same id, however often it is replayed."""
+    if not isinstance(op_id, str) or not OP_ID_RE.fullmatch(op_id):
+        raise ArchiveError("op-id must be 1 to 200 printable characters without spaces")
+    return "q-" + hashlib.sha256(("lessons-op-v1:" + op_id).encode("utf-8")).hexdigest()[:32]
+
+
+def _same_entry(incident, title, body):
+    return (incident.get("title") == title
+            and incident.get("body", "").replace("\r\n", "\n") == body.replace("\r\n", "\n"))
+
+
+def _receipt(queue_id, title):
+    return f"{CAPTURE_RECEIPT} {queue_id} {json.dumps(title, ensure_ascii=False)}"
+
+
+def _archived_incident(archive_path, queue_id):
+    if archive_path is None or not Path(archive_path).is_file():
+        return None
+    for drain in read_native(Path(archive_path)).drains:
+        for incident in drain["incidents"]:
+            if incident["queue_id"] == queue_id:
+                return incident
+    return None
+
+
+def _pending_entries(archive_path, entries):
+    consumed = set()
+    if archive_path is not None and Path(archive_path).is_file():
+        consumed = consumed_queue_ids(read_native(Path(archive_path)))
+    return [e for e in entries if e.incident.get("queue_id") not in consumed]
+
+
+def _runtime(root):
+    """The detector's runtime module, which knows where this checkout's state lives, or None when not installed."""
+    import importlib.util
+
+    for base in (Path(root) / HOOKS_REL if root else None, Path(__file__).resolve().parent.parent / "hooks"):
+        path = base / "lessons_runtime.py" if base else None
+        if path is not None and path.is_file():
+            try:
+                spec = importlib.util.spec_from_file_location("lessons_runtime_funnel", path)
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                return module
+            except Exception:
+                return None
+    return None
+
+
+def funnel_state(root):
+    """(runtime module, this checkout's state directory) when detection was ever enabled here, else None."""
+    runtime = _runtime(root)
+    if runtime is None or not hasattr(runtime, "funnel_append"):
+        return None
+    try:
+        state = runtime.state_dir(root)
+        return (runtime, state) if runtime.detection_enabled(state) else None
+    except Exception:
+        return None
+
+
+def _funnel_captured(root, queue_id, nudge_id):
+    """Record that a lesson reached the queue. Never raises; writes nothing when detection was never enabled."""
+    try:
+        found = funnel_state(root)
+        if found is None:
+            return
+        runtime, state = found
+        nudge = nudge_id if isinstance(nudge_id, str) and runtime.NUDGE_ID.fullmatch(nudge_id) else ""
+        runtime.funnel_append(state, [{"stage": "captured", "queue_id": queue_id, "nudge": nudge,
+                                       "attribution": "linked" if nudge else "unattributed"}], now=time.time())
+    except Exception:
+        return
+
+
+def capture(queue, payload, *, op_id=None, archive_path=None, root=None, nudge_id=None):
+    """Add one entry to the queue and return its receipt.
+
+    With `op_id` the queue id is derived from it, so a replay returns the same receipt, also after the entry
+    was drained into the archive; the same id with other content is an error. Without it, an entry whose
+    title and body equal a still-pending entry returns that entry's receipt instead of adding a copy;
+    archived entries are never matched, so a recurrence after a drain is recorded again.
+    """
     _fields(payload, ("title", "body"), ("observed_at",))
     title = _text(payload["title"], "title").strip()
     if len(title) > 160 or len(title.splitlines()) != 1:
         raise ArchiveError("capture title must be one line of at most 160 characters")
     body = _text(payload["body"], "body").strip("\r\n")
     observed = payload.get("observed_at")
+    fixed = op_queue_id(op_id) if op_id is not None else None
     with queue_lock(queue):
         text = read_queue(queue)
-        end, _ = parse_native_queue(text)
+        end, entries = parse_native_queue(text)
+        if fixed is not None:
+            for entry in entries:
+                if entry.incident.get("queue_id") == fixed:
+                    if not _same_entry(entry.incident, title, body):
+                        raise ArchiveError(f"op-id {op_id} was already used for a different capture")
+                    return _receipt(fixed, entry.incident["title"])
+            archived = _archived_incident(archive_path, fixed)
+            if archived is not None:
+                if not _same_entry(archived, title, body):
+                    raise ArchiveError(f"op-id {op_id} was already used for a different capture")
+                return _receipt(fixed, archived["title"])
+        else:
+            for entry in _pending_entries(archive_path, entries):
+                if "queue_id" in entry.incident and _same_entry(entry.incident, title, body):
+                    return _receipt(entry.incident["queue_id"], entry.incident["title"])
         newline = _newline(text)
         captured_at = utc_now()
         _incident_times(captured_at, observed)
-        metadata = {"queue_id": "q-" + uuid4().hex, "captured_at": captured_at, "observed_at": observed}
+        metadata = {"queue_id": fixed or "q-" + uuid4().hex, "captured_at": captured_at, "observed_at": observed}
         body = body.replace("\r\n", "\n").replace("\n", newline)
         block = (
             f"### {title}{newline}" + _metadata_line(metadata, newline) + newline
@@ -1183,7 +1287,8 @@ def capture(queue, payload):
         if not prefix.endswith(newline * 2):
             prefix += newline
         replace_bytes(queue, (prefix + block + text[end:]).encode("utf-8"))
-    return f"{CAPTURE_RECEIPT} {metadata['queue_id']} {json.dumps(title, ensure_ascii=False)}"
+    _funnel_captured(root, metadata["queue_id"], nudge_id)
+    return _receipt(metadata["queue_id"], title)
 
 
 def consumed_queue_ids(ledger):

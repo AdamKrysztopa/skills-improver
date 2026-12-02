@@ -10,6 +10,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
@@ -66,8 +67,9 @@ class Session:
 
     def step(self, event, payload):
         self.now += 700
-        return D.run(event, payload, "openrouter", env=self.env, project_dir=self.proj,
-                     state_dir=self.state, now=self.now, transport=self.transport)
+        out = D.run(event, payload, "openrouter", env=self.env, project_dir=self.proj,
+                    state_dir=self.state, now=self.now, transport=self.transport)
+        return out and json.loads(re.sub(r"n-[0-9a-f]{12}", "n-ID", json.dumps(out)))
 
     def script(self):
         return [

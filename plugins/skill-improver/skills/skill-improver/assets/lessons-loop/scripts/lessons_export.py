@@ -14,7 +14,7 @@ from lessons_catch import SOURCES
 from lessons_report import applied_versions, drain_time, work_events
 
 EXPORT_SCHEMA_VERSION = 1
-WORKFLOW_VERSIONS = {"1.5.0", "1.5.1"}
+WORKFLOW_VERSIONS = {"1.5.0", "1.5.1", "1.6.0"}
 RULE_ID = re.compile(r"r-[0-9a-f]{32}")
 DRAIN_ID = re.compile(r"d-[0-9a-f]{32}")
 INCIDENT_ID = re.compile(r"i-[0-9a-f]{32}")

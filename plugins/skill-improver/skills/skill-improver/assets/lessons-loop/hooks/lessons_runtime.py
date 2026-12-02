@@ -9,14 +9,16 @@ function fails soft, because a hook must never break the session it watches.
 
 from __future__ import annotations
 
+import calendar
 import hashlib
 import json
 import os
 import re
 import stat
+import time
 from pathlib import Path
 
-CONTRACT = 3
+CONTRACT = 4
 ENGINE_VERSION = "1.6.0"
 DATA_CONTRACT = 1
 ENGINE_FILES = ("lessons_dispatch.py", "lessons_runtime.py", "lesson_providers.py", "lesson_detect.py",
@@ -191,6 +193,12 @@ def repo_key(project_dir, root=None):
     return hashlib.sha256(os.fsencode(common) + b"\0" + relative.encode("utf-8")).hexdigest()[:16]
 
 
+def linked_worktree(project_dir):
+    """True when `project_dir` sits in a linked git worktree (its `.git` is a file), not the primary checkout."""
+    layout = git_layout(project_dir)
+    return bool(layout) and (layout[0] / ".git").is_file()
+
+
 def main_checkout(project_dir):
     """The seeded root of the main checkout, where untracked files live that a worktree lacks."""
     here = Path(project_dir).resolve()
@@ -230,6 +238,183 @@ def ensure_private_dir(path):
     return path
 
 
+# --- detection funnel ---------------------------------------------------------
+
+FUNNEL_DIR = "funnel"
+FUNNEL_DAYS = 90
+FUNNEL_LINE_MAX = 512
+FUNNEL_STAGES = ("delivered", "skipped", "called", "nudged", "notice", "captured")
+FUNNEL_MODES = ("work", "verification")
+VERIFY_ENV = "LESSONS_LOOP_VERIFY"
+NUDGE_ID = re.compile(r"n-[0-9a-f]{12}")
+_FUNNEL_WORD = re.compile(r"[\w.:/@+-]{1,80}")
+_FUNNEL_SEGMENT = re.compile(r"(\d{4}-\d{2}-\d{2})\.jsonl")
+_FUNNEL_TEXT = ("runtime", "event", "reason", "trigger", "outcome", "provider", "model", "kind", "nudge",
+                "queue_id", "attribution")
+_FUNNEL_OPTIONAL = ("model", "provider", "threshold", "calibrated", "event", "trigger", "reason", "outcome",
+                    "kind", "nudge", "attribution")
+
+
+def funnel_mode(env=None):
+    """`verification` for a deliberate failure or fixture run (LESSONS_LOOP_VERIFY=1), else `work`."""
+    env = os.environ if env is None else env
+    return "verification" if env.get(VERIFY_ENV) == "1" else "work"
+
+
+def funnel_day(now):
+    return time.strftime("%Y-%m-%d", time.gmtime(now))
+
+
+def funnel_line(record, now, mode):
+    """One content-free JSON line (bytes, under FUNNEL_LINE_MAX), or None when the record is not valid.
+
+    Only fixed fields survive and every text field is a short word from a narrow alphabet, so no prompt,
+    command, error text, key or lesson can reach the file. Optional fields are dropped before the line
+    would pass the size limit.
+    """
+    if not isinstance(record, dict) or record.get("stage") not in FUNNEL_STAGES or mode not in FUNNEL_MODES:
+        return None
+    line = {"v": 1, "t": int(now), "mode": mode, "stage": record["stage"]}
+    for name in _FUNNEL_TEXT:
+        value = record.get(name)
+        if value is None or value == "":
+            continue
+        if not isinstance(value, str) or not _FUNNEL_WORD.fullmatch(value):
+            if name in ("nudge", "attribution", "reason", "kind"):
+                continue
+            return None
+        line[name] = value
+    if "nudge" in line and not NUDGE_ID.fullmatch(line["nudge"]):
+        del line["nudge"]
+    threshold = record.get("threshold")
+    if isinstance(threshold, (int, float)) and not isinstance(threshold, bool) and 0 <= threshold <= 1:
+        line["threshold"] = round(float(threshold), 3)
+    if isinstance(record.get("calibrated"), bool):
+        line["calibrated"] = record["calibrated"]
+    for name in _FUNNEL_OPTIONAL:
+        data = json.dumps(line, separators=(",", ":"), sort_keys=True).encode("ascii", "replace") + b"\n"
+        if len(data) < FUNNEL_LINE_MAX:
+            return data
+        line.pop(name, None)
+    data = json.dumps(line, separators=(",", ":"), sort_keys=True).encode("ascii", "replace") + b"\n"
+    return data if len(data) < FUNNEL_LINE_MAX else None
+
+
+def _private_file(info):
+    return stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077
+
+
+def _prune_funnel(directory, today):
+    cutoff = today - FUNNEL_DAYS * 86400
+    for path in directory.iterdir():
+        match = _FUNNEL_SEGMENT.fullmatch(path.name)
+        if not match:
+            continue
+        try:
+            when = calendar.timegm(time.strptime(match[1], "%Y-%m-%d"))
+            if when < cutoff and _private_file(path.lstat()):
+                path.unlink()
+        except (OSError, ValueError, OverflowError):
+            pass
+
+
+def funnel_append(state, records, *, now, env=None):
+    """Append content-free records to today's funnel file under `state`. True when every line was written.
+
+    Fails open: a hook that cannot write its funnel still does its work. The write is one O_APPEND call
+    per file, so concurrent hooks interleave whole lines.
+    """
+    try:
+        env = os.environ if env is None else env
+        mode = funnel_mode(env)
+        lines = [funnel_line(record, now, mode) for record in records]
+        if not lines or None in lines:
+            return False
+        directory = Path(state) / FUNNEL_DIR
+        ensure_private_dir(state)
+        directory.mkdir(mode=0o700, exist_ok=True)
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+            return False
+        if info.st_mode & 0o077:
+            directory.chmod(0o700)
+        path = directory / (funnel_day(now) + ".jsonl")
+        flags = os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK
+        try:
+            fd, fresh = os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o600), True
+        except FileExistsError:
+            fd, fresh = os.open(path, flags), False
+        try:
+            if not _private_file(os.fstat(fd)):
+                return False
+            data = b"".join(lines)
+            written = os.write(fd, data)
+        finally:
+            os.close(fd)
+        if fresh:
+            _prune_funnel(directory, now)
+        return written == len(data)
+    except Exception:
+        return False
+
+
+def funnel_read(state, *, since=None, until=None):
+    """The valid work-or-verification records in the retained segments, oldest first, as dicts.
+
+    `since` and `until` are epoch seconds. A segment or line that does not parse or is not private to this
+    user is skipped, never raised.
+    """
+    directory = Path(state) / FUNNEL_DIR
+    out = []
+    try:
+        names = sorted(p for p in directory.iterdir() if _FUNNEL_SEGMENT.fullmatch(p.name))
+    except OSError:
+        return out
+    for path in names:
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError:
+            continue
+        with os.fdopen(fd, "rb") as handle:
+            try:
+                if not _private_file(os.fstat(handle.fileno())):
+                    continue
+                lines = handle.readlines()
+            except OSError:
+                continue
+        for raw in lines:
+            if len(raw) >= FUNNEL_LINE_MAX or not raw.endswith(b"\n"):
+                continue
+            try:
+                item = json.loads(raw)
+            except ValueError:
+                continue
+            if (not isinstance(item, dict) or item.get("v") != 1 or item.get("stage") not in FUNNEL_STAGES
+                    or item.get("mode") not in FUNNEL_MODES or not isinstance(item.get("t"), int)):
+                continue
+            if (since is not None and item["t"] < since) or (until is not None and item["t"] >= until):
+                continue
+            out.append(item)
+    return out
+
+
+def detection_enabled(state):
+    """True once detection has ever been switched on for the loop that owns `state`: a provider in its
+    config, a detector state document, or a funnel already written. Reads files only, never creates any."""
+    state = Path(state)
+    if (state / "jev-state.json").is_file() or (state / FUNNEL_DIR).is_dir():
+        return True
+    try:
+        fd = os.open(state / "config.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as handle:
+            if not _private_file(os.fstat(handle.fileno())):
+                return False
+            config = json.loads(handle.read(65537))
+    except (OSError, ValueError):
+        return False
+    return isinstance(config, dict) and isinstance(config.get("provider"), str) and bool(config["provider"])
+
+
 # --- events -------------------------------------------------------------------
 
 class Event:
@@ -240,7 +425,7 @@ class Event:
     """
 
     def __init__(self, runtime, name, session, payload, *, project_dir="", agent="", tool_use_id="",
-                 failed=False, prompt_key="", invocation=-1, ambiguous=False, skip="", execution=""):
+                 failed=False, prompt_key="", invocation=-1, ambiguous=False, skip="", execution="", parent=""):
         self.runtime = runtime
         self.name = name
         self.session = session or "nosession"
@@ -254,6 +439,12 @@ class Event:
         self.ambiguous = ambiguous
         self.skip = skip
         self.execution = execution
+        self.parent = parent
+
+    @property
+    def subagent(self):
+        """True for a session some lead started: a Claude or Codex agent id, or an Antigravity parent conversation."""
+        return bool(self.agent or self.parent)
 
     @property
     def effective(self):
@@ -454,7 +645,8 @@ def _parse_antigravity(payload):
     cwd, ambiguous = _agy_project(payload)
     session = _text(payload.get("conversationId"))
     base = {"session_id": session, "cwd": cwd}
-    event = Event("antigravity", name, session, base, project_dir=cwd, ambiguous=ambiguous)
+    event = Event("antigravity", name, session, base, project_dir=cwd, ambiguous=ambiguous,
+                  parent=_text(payload.get("parentConversationId")))
     if name == "PreInvocation":
         prompt = _text(payload.get("lastUserInput"))
         event.payload = {**base, "prompt": prompt}

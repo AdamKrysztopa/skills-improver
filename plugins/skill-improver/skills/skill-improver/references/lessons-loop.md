@@ -34,7 +34,7 @@ of the mistake, and make the capture itself something the workflow refuses to sk
 | the archive | `docs/LESSONS-ARCHIVE.jsonl` | one complete drain per line in native mode |
 | the Markdown ledger | `docs/LESSONS-ARCHIVE.md` | legacy archive and native format reference for fresh installs |
 | the hook | `.claude/hooks/session_start_lessons.py` | injects applied rules + queue depth into every session |
-| command-line entry point | `scripts/lessons_graph.py` | capture, publish, check, render, report and export |
+| command-line entry point | `scripts/lessons_graph.py` | capture, publish, verify-drain, check, render, report and export |
 | catch recorder | `scripts/lessons_catch.py` | record eligible check outcomes after personal opt-in |
 | capture skill | `.claude/skills/lessons/` | writes one entry and stops |
 | drain skill | `.claude/skills/implement-ll/` | groups, routes, applies, verifies, archives |
@@ -151,52 +151,122 @@ implementing one in isolation is the reliable way to land it in the wrong artefa
 
 ## Jev-assisted lesson detection (optional)
 
-The loop only works if someone notices a mistake is worth capturing. This optional hook watches a
-compact window of recent events and asks Jev (TypeSafe's decision model, which returns
-probabilities, not text) one question: does this look like a lesson? **Jev detects; Claude writes.**
-A high score injects a short nudge to run the `lessons` skill; the entry, queue, drain, routing,
-archive and checker are unchanged. It changes *when* capture is suggested, nothing else.
+The loop only works if someone notices a mistake is worth capturing. This optional detector watches a
+compact window of recent events and asks a decision model (Jev and its relatives return probabilities,
+not text) one question: does this look like a lesson? **The model detects; the agent writes.** A high
+score injects a short nudge that names the `lessons` skill, the exact capture command and the skill's
+path; the entry, queue, drain, routing, archive and checker are unchanged. It changes *when* capture is
+suggested, nothing else. Capturing without a nudge is always allowed and expected: the detector can be
+off, out of budget, or blind to the moment.
 
-- **Enable / disable:** `--detector-provider openrouter | typesafe | openai | gemini | off` (alias
-  `--jev-provider`; with `--seed`, `--seed-from-session` or `--upgrade`). Off stops all sending in every
-  runtime at once.
-- **Consent lives outside the repository**, in `$XDG_STATE_HOME/lessons-loop/<repository key>/config.json`
-  (mode 0600): provider, model, `include_reply`, the call and nudge caps and which runtimes may run it.
-  Claude Code's hooks come from the plugin; without the plugin, or with `--claude-local-hooks`, three
-  registrations for `.claude/hooks/lesson_detect.py` go in `.claude/settings.local.json` (personal; the
-  installer adds the file to this clone's `.git/info/exclude`, writes no backup of it and refuses to register
-  into a copy git tracks). Codex and Antigravity use one stable dispatcher registered in their user-wide hooks
-  files. The detector script is committed and inert, so no commit can turn external calls on for a teammate,
-  and `--upgrade` never enables it by itself.
-- **Only installer-owned code runs from the global hooks.** The dispatcher starts the shipped engine
-  (`~/.local/share/skill-improver/lib/<version>/`, or the plugin's own copy) with `python3 -I -B`; the
-  repository supplies data (queue, archive, and the manifest's data contract and layout) and never code, so a
-  drain that rewrites its hooks or scripts, or a clone with other files, changes nothing. Edits to
-  `.claude/hooks` apply to the project's own Claude Code registrations only. A pre-1.6 loop, or a manifest this
-  engine does not know, gets one upgrade notice per session. `--status` prints which engine runs.
-- **Providers:** OpenRouter, TypeSafe, OpenAI (`gpt-6-luna`) and Gemini (`gemini-decision-1`). Each is
-  asked one yes/no question and the detector reads the probability that the answer is yes, never a
-  confidence. Only `jev-1.13` has a calibrated threshold (0.6); every other model starts at 0.6 marked
-  uncalibrated. An OpenRouter loop keeps its `systemone` endpoint and `jev-1.13` until a model is chosen;
-  other OpenRouter models use the decisions endpoint with data collection denied.
-- **Credential, never in config:** `OPENROUTER_API_KEY`, `TYPESAFE_API_KEY`, `OPENAI_API_KEY` or
-  `GEMINI_API_KEY` (then `GOOGLE_API_KEY`), from the process
-  environment (shell profile, or an `env` block in a Claude Code settings file) or a project `.env`
-  (git-ignore it; the installer warns if it isn't). The installer reports whether the key was found
-  and makes one connectivity call; a missing or bad key never fails the install.
-- **What it sends:** bounded, redacted event snippets, never the transcript or file contents: at
-  most the last 8 events, truncated, secret-shaped values redacted, paths relative. Redaction is
-  best-effort regex, not DLP. This is an external inference call. The assistant's last reply is
-  sent only with `include_reply: true` in the detector config (default off), cut to 240 characters with
-  code replaced by `[code]`. State lives under `$XDG_STATE_HOME/lessons-loop/<repo key>/`, shared by
-  every worktree of the repository, not in the repo.
-- **Failure:** the hook always exits 0. No key, timeouts, 429s, malformed replies: silent no-op
-  (three transient failures in a row pause calls for 30 minutes). A key that is present but out of
-  credit or rejected pauses detection for the session and warns once per session with the
-  fix and how to turn it off. Off never warns.
-- **Volume control:** one nudge per distinct problem, 10 minutes apart, 3 per session and 30 paid calls
-  per project, both over a rolling 24 hours. `WORTHY_MIN` and the other constants sit at the top of the hook; they were set on a
-  synthetic replay, so recalibrate against your own sessions.
+### Providers
+
+Four providers, three wire shapes. Each is asked one yes/no question and the detector reads the
+probability that the answer is yes, never a confidence.
+
+| Provider | Endpoint | Default model | Key variable |
+|---|---|---|---|
+| `openrouter` | `/api/v1/systemone` (existing installs) or `/api/alpha/decisions` (other models, data collection denied) | `jev-1.13` | `OPENROUTER_API_KEY` |
+| `typesafe` | `https://api.typesafe.ai/v1/systemone` | `jev-1.13.0` | `TYPESAFE_API_KEY` |
+| `openai` | `https://api.openai.com/v1/decisions` | `gpt-6-luna` | `OPENAI_API_KEY` |
+| `gemini` | `https://generativelanguage.googleapis.com/v1beta/decisions` | `gemini-decision-1` | `GEMINI_API_KEY`, then `GOOGLE_API_KEY` |
+
+Only `jev-1.13` has a calibrated threshold (0.6). Every other model starts at 0.6 and is labelled
+uncalibrated in the status line, the funnel and the report. The OpenAI and Gemini contracts come from
+the vendors' documentation and are checked live only by `--status --probe`. An OpenRouter loop keeps
+its `systemone` endpoint and `jev-1.13` until a model is chosen (`--list-models` shows OpenRouter's
+decision models and their prices).
+
+The credential is never stored in config. It is read from the process environment, then the worktree's
+`.env`, then the main checkout's `.env` (git-ignore it; the installer warns if it isn't); an `env` block in
+a Claude Code settings file counts for Claude Code only. Discovery reports presence, never a value.
+
+### Runtimes
+
+| Runtime | How the hooks arrive | What is scored |
+|---|---|---|
+| Claude Code | the plugin's `hooks/hooks.json`; without the plugin, or with `--claude-local-hooks`, registrations in `.claude/settings.local.json` | prompts and tool failures |
+| Codex | one stable dispatcher in `~/.codex/hooks.json`; Codex asks the owner to trust it once (`/hooks`) | prompts only: Codex passes raw command output without an exit status, so a failure cannot be told from a success |
+| Antigravity | one named key `skill-improver` in `~/.gemini/config/hooks.json` | prompts and tool failures |
+
+Only installer-owned code runs from the global hooks. The dispatcher starts the shipped engine
+(`~/.local/share/skill-improver/lib/<version>/`, or the plugin's own copy) with `python3 -I -B`; the
+repository supplies data (queue, archive, and the manifest's data contract and layout) and never code, so a
+drain that rewrites its hooks or scripts, or a clone with other files, changes nothing. Edits to
+`.claude/hooks` apply to the project's own Claude Code registrations only. It runs nothing for a repository
+without the owner's consent record. A pre-1.6 loop, or a manifest this engine does not know, gets one
+upgrade notice per session. `--status` prints which engine runs.
+
+### Consent
+
+Consent lives outside the repository, in `$XDG_STATE_HOME/lessons-loop/<repository key>/config.json`
+(mode 0600): provider, model, `include_reply`, the call and nudge caps, the runtimes allowed to run it. `--detector-provider openrouter | typesafe | openai | gemini | off`
+(alias `--jev-provider`; with `--seed`, `--seed-from-session` or `--upgrade`) changes it. `off` stops all
+sending in every runtime at once; `--upgrade` never turns detection on by itself, and "never chosen" and
+"chosen off" leave identical artefacts. Without a pick the installer lists the keys it can see and the model
+each provider would use, and changes nothing. `--no-user-hooks` leaves Codex and Antigravity alone;
+`--uninstall-user-hooks` removes only what the installer wrote there.
+
+### What is sent, and what is not
+
+An external inference call, so be exact. The request carries at most the last 8 events, each truncated,
+with secret-shaped values redacted and paths made relative: prompts, command names, and the start of error
+text. Redaction is a best-effort pattern match, not data-loss prevention. The transcript and file contents
+are never sent. **The assistant's last reply is sent only when `include_reply` is true** (`--include-reply`;
+default off), cut to 240 characters with code replaced by `[code]`, and it never triggers a call by
+itself. The credential goes only to the provider's own endpoint, redirects are refused, and error text is
+scrubbed of it.
+
+### Budget and notices
+
+Detection is never silent about stopping. The budget is a rolling 24 hours, not a per-session counter:
+
+- 30 paid calls per project (shared by every worktree, session and runtime of the repository);
+- 3 nudges per session, 10 minutes apart, one per distinct problem, a repeat of the same problem
+  suppressed for 24 hours;
+- three transient failures in a row pause calls for 30 minutes; an auth or credit failure blocks that
+  (provider, key) until the key changes, six hours pass or `--status --probe` succeeds.
+
+When detection stops, the session is told once per episode, in the runtime's own channel, with the scope,
+the reason and the time the next slot opens in local time (for example "Lesson detection paused for
+rusty-pptx: all 30 calls of the last 24h used. Next slot 3 Dec 09:14 CET."), and with the capture command,
+so the agent keeps capturing by hand. A budget notice repeats at most every six hours per session. A
+"detection resumed" line is sent only for stops without a stated time (auth, credit, no key), only after a
+real successful call, and only to sessions that were told. A hook that fails still exits 0 and prints
+nothing a session could trip on; Antigravity always gets valid JSON.
+
+### Status
+
+`python3 .claude/hooks/lesson_detect.py --status [provider] [--probe] [--json]` prints, offline by
+default: the provider, model, threshold and whether it is calibrated; which keys are visible; one row per
+runtime (available, registered, trust, last event, keys visible); the rolling counts and the next slot;
+any episode in progress; why events were skipped. `--probe` makes one counted diagnostic call. For Codex,
+trust comes from `codex app-server`'s `hooks/list`; where that cannot be asked it says `trust unverified`.
+`seed_lessons.py --dry-run` prints the same per runtime before anything changes, with duplicates (a
+project's own detector hook, a `lessons_for_agents.py` group, a global `project-lessons` key) and the exact
+step to remove each.
+
+### The detection funnel
+
+Every event the detector handles leaves content-free lines in
+`$XDG_STATE_HOME/lessons-loop/<repository key>/funnel/YYYY-MM-DD.jsonl` (UTC days, 90 days kept, 0600, each
+line under 512 bytes): `delivered`, `skipped` with a reason, `called` with its outcome, `nudged` with a
+nudge ID, `notice` with its kind, and `captured`, which `lessons_graph.py capture` writes with the new queue
+ID. A line holds the runtime, provider, model, threshold and whether it is calibrated, and short words from
+a fixed alphabet: never a prompt, command, error text, key or lesson. `captured` is written only when
+detection was ever enabled for the checkout, never fails a capture, and is not written for a replay or a
+duplicate. A capture is linked to a nudge only when `--nudge-id` names it; otherwise it counts as
+unattributed. `LESSONS_LOOP_VERIFY=1` marks everything as verification, which the report leaves out.
+`python3 scripts/lessons_graph.py report` ends with a **Detection** section: the period, one row per
+runtime (delivered, skipped by reason, called by outcome, nudged out of called, notices), the models used
+and whether they were calibrated, captures linked and unattributed, and how many nudges were answered.
+
+### A no-cost canary
+
+`SKILL_IMPROVER_JEV_FAKE_SCORE=0.97` in the process environment makes the detector use that score instead
+of calling the provider, with no key and no network, so a real session can prove event, nudge and capture
+receipt end to end at no cost. It does not bypass consent or the budget, and its funnel lines are marked
+verification. A value outside 0 to 1 is ignored.
 
 ### Measuring whether Claude acts on a nudge
 
@@ -224,6 +294,33 @@ mistake in sight → 0/6 under all three. The nudge lifts capture on a real less
 Claude capture non-lessons. The wording was changed because Claude Code's hook documentation says
 text framed as a system command can trip prompt-injection defences; the data did not show the old
 wording failing. Not measured: the PostToolUseFailure path end to end.
+
+## Capturing from a subagent or a worktree
+
+A subagent, or a session in a worktree a lead will integrate, does not write into the lead's queue. It
+ends its report with a `## Lessons` section: one item per lesson (evidence, the rule in one sentence, a
+candidate home, an op-id it made up), or `Lessons: none`. The lead checks each item, merges duplicates,
+and captures each distinct lesson once in the integration checkout:
+
+```sh
+python3 scripts/lessons_graph.py capture --entry FILE.json --op-id <the op-id> [--nudge-id <id>]
+```
+
+`--op-id` makes the queue ID `q-` plus a hash of the op-id, so a replay returns the same receipt from the
+queue, or from the archive after a drain; the same op-id with different text is an error. Without it,
+a capture whose title and body equal a still-pending entry returns that entry's receipt, and an archived
+entry is never matched, so a recurrence after a drain is recorded again. The detector's nudge names this
+command and the skill's path, and for a subagent or worktree session says to return the lesson in the
+handoff. The session-start text says the same on Codex and Antigravity. The lead keeps the receipts.
+
+## Closing a drain
+
+`python3 scripts/lessons_graph.py verify-drain --snapshot FILE` (or `--ids FILE`) reads the queue IDs a
+drain was built from (the candidate, a `pending` snapshot, or a list of IDs) and checks that each one is
+in the archive, naming the drain it landed in, and that none is left in the physical queue. Entries
+captured after the snapshot must still be pending, and it counts them. Exit 0 means closed, 1 means a
+named ID is missing or left behind, 2 means an unreadable file or archive. `implement-ll` requires exit 0
+before the drain is reported or committed. `publish` still prints exactly five lines.
 
 ## Recording check outcomes
 
@@ -267,6 +364,7 @@ shows the retained observation range and says the native boundary is unavailable
 
 | Unit | How it is counted |
 |---|---|
+| Detection | Content-free funnel lines (see the detection funnel above) in the same window, per runtime, with their denominators; verification records left out. |
 | Capture | One distinct queue ID with a recorded `captured_at` in the selected window, across the open queue and archive. Adopted entries with unknown times are shown separately across the ledger and queue. |
 | Drain | Counts entries consumed by the selected drains, including entries captured before the window, and shows decisions separately. Historical entries in migrated Markdown have unknown capture and drain-entry totals. |
 | Homes and moves | Counts each decision or live version once per declared home kind. A move from prose to a hook, test, or CI check counts once per source–target pair. Mixed destinations that retain prose remain visible. |

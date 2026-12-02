@@ -98,7 +98,7 @@ STALE_S = 10
 PAUSE_S = 1800
 STATE_VERSION = 3
 LEGACY_STATE_VERSIONS = (1, 2)
-RUNTIME_CONTRACT = 3
+RUNTIME_CONTRACT = 4
 PROVIDERS_CONTRACT = 1
 LEASE_S = 30
 SEEN_KEEP_S = 600
@@ -116,6 +116,9 @@ PROJECT_SETTINGS = (".claude/settings.json", ".claude/settings.local.json")
 _DEFAULT_USER_SETTINGS = Path.home() / ".claude" / "settings.json"
 USER_SETTINGS = _DEFAULT_USER_SETTINGS
 CAPTURE_COMMAND = "python3 scripts/lessons_graph.py capture --entry -"
+SKILL_PATH = ".claude/skills/lessons/SKILL.md"
+FAKE_ENV = "SKILL_IMPROVER_JEV_FAKE_SCORE"
+FAKE_KEY = "fake-score-no-network"
 
 QUESTION = (
     "Does this event history show a mistake, wrong assumption, drifted document or missing "
@@ -321,17 +324,35 @@ def mark_fired(session: dict, sig: str, *, now: float) -> None:
     session["cooldown_until"] = now + COOLDOWN_S
 
 
-def nudge_text(trigger: str, n_events: int) -> str:
+def nudge_text(trigger: str, n_events: int, *, nudge_id: str = "", handoff: str = "") -> str:
     """The text the agent sees: stated as project fact, because Claude Code documents that text framed
-    as an out-of-band command can trip prompt-injection defences and be shown to the user instead."""
+    as an out-of-band command can trip prompt-injection defences and be shown to the user instead.
+
+    `handoff` is `subagent` or `worktree` when the session is not the lead's own checkout: a subagent
+    returns the lesson to its lead, a worktree session may do either.
+    """
     what = "a tool failure" if trigger == "fail" else "your last prompt"
-    return (
+    text = (
         f"Possible lesson: the lesson detector Jev scored the last {n_events} events, ending at {what}, as "
         "likely worth capturing (Jev only detects; it never writes lessons). This project records a "
         "mistake whose cause would recur with the `lessons` skill, at the moment it is caught: one "
         "queue entry — What happened / Generalises to / Candidate home. The skill's filter applies: a "
         "cause that cannot be written as a one-sentence rule is routine and gets no entry."
     )
+    tag = f" nudge {nudge_id}" if nudge_id else ""
+    option = f" --nudge-id {nudge_id}" if nudge_id else ""
+    command = f"{CAPTURE_COMMAND} --op-id <a fresh id>{option}"
+    if handoff == "subagent":
+        return text + (
+            f" You are a subagent: do not capture into the lead's queue. If it qualifies, return it in your "
+            f"`Lessons` handoff (the evidence, the one-sentence rule, a candidate home, a fresh op-id{tag}) and "
+            f"the lead captures it once, in the integration checkout; the entry format is in `{SKILL_PATH}`.")
+    own = (f" If it qualifies, write it as `{SKILL_PATH}` describes and run `{command}`; keep the receipt it prints.")
+    if handoff == "worktree":
+        return text + own + (" This is a linked worktree: if a lead integrates your work, return it in your "
+                             f"`Lessons` handoff instead (evidence, rule, candidate home, op-id{tag}) and the lead "
+                             "captures it once.")
+    return text + own
 
 
 # --- credentials --------------------------------------------------------------
@@ -898,6 +919,10 @@ def _noop(_record: dict) -> None:
     return None
 
 
+def _quiet(*_args, **_fields) -> None:
+    return None
+
+
 def eval_logger(env: dict, project_dir: Path, session: str, now: float):
     """A function that appends one record to the file SKILL_IMPROVER_JEV_EVAL names, or a no-op.
 
@@ -1006,14 +1031,14 @@ def _drop_pending(session: dict, kind: str) -> None:
     session["outbox"] = [m for m in session["outbox"] if m["kind"] != kind]
 
 
-def _notify(doc: dict, session: dict, kind: str, now: float, *, ep: str, blockkey: str = "", **context) -> None:
-    """Queue one notice for this session, unless it already has one for this episode."""
+def _notify(doc: dict, session: dict, kind: str, now: float, *, ep: str, blockkey: str = "", **context) -> bool:
+    """Queue one notice for this session, unless it already has one for this episode. True when one was queued."""
     slot = _told_key(kind, context["provider"])
     gen = doc["blocked"].get(blockkey, {}).get("gen", 0) if blockkey else 0
     told = session["told"].get(slot)
     if told and told["ep"] == ep and not (kind in _ROLLING and now - told["t"] >= NOTICE_DEBOUNCE_S):
         told["gen"] = gen
-        return
+        return False
     if kind.startswith("blocked_"):
         other = "blocked_credit" if kind == "blocked_auth" else "blocked_auth"
         session["told"].pop(other, None)
@@ -1027,6 +1052,7 @@ def _notify(doc: dict, session: dict, kind: str, now: float, *, ep: str, blockke
         until = next_slot(session["nudge_ts"], context["limits"]["max_nudges"], now)
     _queue(session, slot, _notice(kind, session=session, doc=doc, now=now, **context), now, user=True, ep=ep,
            until=until)
+    return True
 
 
 def _recover(session: dict, name: str, now: float, resolved) -> None:
@@ -1312,8 +1338,10 @@ def recover_after_success(doc: dict, session: dict, provider: str, key_fp: str, 
 
 def _settle(doc: dict, session: dict, reservation: str, ev: dict, *, provider: str, key_fp: str, runtime: str,
             name: str, score: float | None, exc: JevError | None, now: float, limits: dict,
-            log=_noop, threshold: float = WORTHY_MIN) -> list[dict]:
-    """Under the lock, on freshly re-read state: record the outcome and return the messages it earns."""
+            log=_noop, threshold: float = WORTHY_MIN, note=_quiet, handoff: str = "") -> list[dict]:
+    """Under the lock, on freshly re-read state: record the outcome and return the messages it earns.
+
+    `note(stage, **fields)` receives the funnel stages this settles: notices and the nudge."""
     result = _apply_result(doc, reservation, provider, key_fp, score, exc, now, threshold)
     if result is None:
         return []
@@ -1321,10 +1349,12 @@ def _settle(doc: dict, session: dict, reservation: str, ev: dict, *, provider: s
     if exc is not None:
         log({"e": "call", "trigger": ev["k"], "outcome": "error:" + exc.kind})
         if result["block"]:
-            _notify(doc, session, "blocked_" + exc.kind, now, ep=result["block"]["id"],
-                    blockkey=_block_key(provider, key_fp), **context)
+            if _notify(doc, session, "blocked_" + exc.kind, now, ep=result["block"]["id"],
+                       blockkey=_block_key(provider, key_fp), **context):
+                note("notice", kind="blocked_" + exc.kind)
         elif result["paused"]:
-            _notify(doc, session, "paused", now, ep=doc["paused_id"], **context)
+            if _notify(doc, session, "paused", now, ep=doc["paused_id"], **context):
+                note("notice", kind="paused")
         return []
     log({"e": "call", "trigger": ev["k"], "score": round(score, 3), "outcome": doc["last"]["outcome"]})
     recover_after_success(doc, session, provider, key_fp, result["cleared"], name, now, result["seen"])
@@ -1332,8 +1362,11 @@ def _settle(doc: dict, session: dict, reservation: str, ev: dict, *, provider: s
     if score < threshold or not eligible(sig, session, now=now, max_nudges=limits["max_nudges"]):
         return []
     mark_fired(session, sig, now=now)
-    log({"e": "nudge", "trigger": ev["k"], "events": len(session["window"])})
-    return [{"text": nudge_text(ev["k"], len(session["window"])), "user": False}]
+    nudge_id = "n-" + uuid.uuid4().hex[:12]
+    log({"e": "nudge", "trigger": ev["k"], "events": len(session["window"]), "nudge": nudge_id})
+    note("nudged", trigger=ev["k"], nudge=nudge_id)
+    return [{"text": nudge_text(ev["k"], len(session["window"]), nudge_id=nudge_id, handoff=handoff),
+             "user": False}]
 
 
 def _fresh(window: list[dict], now: float) -> list[dict]:
@@ -1361,14 +1394,41 @@ def _event_name(runtime: str, payload: object) -> str:
     return name if isinstance(name, str) else ""
 
 
+def fake_score(env: dict) -> float | None:
+    """The fixed score SKILL_IMPROVER_JEV_FAKE_SCORE names, for a no-cost canary of the whole path; else None."""
+    try:
+        value = float(env.get(FAKE_ENV, ""))
+    except (TypeError, ValueError):
+        return None
+    return value if 0.0 <= value <= 1.0 else None
+
+
 def run_event(event: str | None, payload: dict, provider: str, *, env: dict, project_dir: Path,
               state_dir: Path, now: float, transport=call_jev, runtime: str = "claude",
               limits: dict | None = None) -> tuple[dict | None, list[str]]:
     """Handle one hook event. Returns (hook output, ids of the queued notices that output carries).
 
     The notices stay queued until `acknowledge` is called with their ids, after the output is written:
-    a hook killed before that point repeats them rather than losing them.
+    a hook killed before that point repeats them rather than losing them. Every stage the event passes
+    through is also written, without any content, to the daily funnel next to the state document.
+    A fake score makes the funnel records verification records, so a canary never counts as work.
     """
+    funnel: list[dict] = []
+    try:
+        return _run_event(event, payload, provider, env=env, project_dir=project_dir, state_dir=state_dir,
+                          now=now, transport=transport, runtime=runtime, limits=limits, funnel=funnel)
+    finally:
+        if funnel and R is not None:
+            R.funnel_append(state_dir, funnel, now=now,
+                            env={**env, R.VERIFY_ENV: "1"} if fake_score(env) is not None else env)
+
+
+def _run_event(event, payload, provider, *, env, project_dir, state_dir, now, transport, runtime, limits, funnel):
+    tags: dict = {}
+
+    def note(stage: str, **fields) -> None:
+        funnel.append({"stage": stage, "runtime": runtime, **tags, **fields})
+
     raw = dict(payload) if isinstance(payload, dict) else {}
     if event:
         raw["hookEventName" if runtime == "antigravity" else "hook_event_name"] = event
@@ -1378,7 +1438,9 @@ def run_event(event: str | None, payload: dict, provider: str, *, env: dict, pro
     session_id = re.sub(r"[^\w.-]", "_", str(ev.session))[:64]
     log = eval_logger(env, project_dir, session_id[:36], now)
     quiet = (R.render(runtime, ev.name, []), [])
+    note("delivered", event=ev.name)
     if is_capture_event(ev.name, ev.payload):
+        note("skipped", reason="capture_event")
         if ev.name == "PostToolUse" and env.get(EVAL_ENV):
             receipt = capture_receipt(ev.payload)
             if receipt:
@@ -1389,13 +1451,14 @@ def run_event(event: str | None, payload: dict, provider: str, *, env: dict, pro
     try:
         R.ensure_private_dir(state_dir)
     except OSError:
+        note("skipped", reason="state_unavailable")
         return quiet
     path = Path(state_dir) / STATE_FILE
     config = load_config(state_dir)
     limits = limits or {"max_calls": config["max_calls"], "max_nudges": config["max_nudges"]}
     plan = resolve_plan(provider, config)
-    tags = {"provider": plan.provider, "model": plan.model, "threshold": plan.threshold,
-            "calibrated": plan.calibrated}
+    tags.update({"provider": plan.provider, "model": plan.model, "threshold": plan.threshold,
+                 "calibrated": plan.calibrated})
     plain_log = log
 
     def log(record: dict) -> None:
@@ -1406,6 +1469,9 @@ def run_event(event: str | None, payload: dict, provider: str, *, env: dict, pro
     places = _dotenv_places(project_dir)
     snapshot = credential_snapshot(env, project_dir, places)
     key = find_key(provider, env, project_dir, places, snapshot)
+    canary = fake_score(env)
+    if canary is not None:
+        key, transport = key or FAKE_KEY, lambda *_args, **_kwargs: canary
     key_fp = key_fingerprint(key) if key else ""
     context = {"name": name, "provider": provider, "limits": limits, "runtime": runtime}
     secrets = known_keys(env, project_dir, places, snapshot)
@@ -1415,12 +1481,18 @@ def run_event(event: str | None, payload: dict, provider: str, *, env: dict, pro
     def outgoing(events: list) -> list:
         return [e for e in scrub_value(events, secrets) if replies or e.get("k") != "reply"]
 
+    def skip(doc: dict, reason: str) -> None:
+        _skip(doc, reason)
+        note("skipped", reason=reason)
+
     with locked(path) as ok:
         if not ok:
+            note("skipped", reason="state_locked")
             return quiet
         try:
             doc = load_state(path, now=now)
         except StateError:
+            note("skipped", reason="state_unreadable")
             return quiet
         session = doc["sessions"].setdefault(skey, new_session(now))
         session["last_seen"] = now
@@ -1431,7 +1503,7 @@ def run_event(event: str | None, payload: dict, provider: str, *, env: dict, pro
         repeat = _duplicate(session, ev, now)
         effective, compact, reservation, reason = ev.effective, None, None, None
         if repeat:
-            _skip(doc, "duplicate")
+            skip(doc, "duplicate")
         else:
             if ev.name == "PreInvocation":
                 if ev.execution:
@@ -1445,7 +1517,7 @@ def run_event(event: str | None, payload: dict, provider: str, *, env: dict, pro
                 session["last_prompt_key"], session["last_invocation"] = ev.prompt_key, ev.invocation
                 effective = "UserPromptSubmit" if fresh else "PreInvocation"
             for why in (["workspace_ambiguous"] if ev.ambiguous else []) + ([ev.skip] if ev.skip else []):
-                _skip(doc, why)
+                skip(doc, why)
             if ev.name == "Stop":
                 compact = normalize_reply(ev.payload) if config["include_reply"] and not ev.ambiguous else None
             else:
@@ -1461,13 +1533,15 @@ def run_event(event: str | None, payload: dict, provider: str, *, env: dict, pro
             elif trigger:
                 reservation, reason = _reserve(doc, session, compact, provider, key_fp, limits, now)
         if reason:
-            _skip(doc, reason)
-            if reason != "ineligible":
-                _notify(doc, session, reason, now, ep=_episode(doc, session, reason, provider, key_fp),
-                        blockkey=_block_key(provider, key_fp), **context)
+            skip(doc, reason)
+            if reason != "ineligible" and _notify(
+                    doc, session, reason, now, ep=_episode(doc, session, reason, provider, key_fp),
+                    blockkey=_block_key(provider, key_fp), **context):
+                note("notice", kind=reason)
         window = outgoing(session["window"])
         messages, ids = ([], []) if reservation or not ev.carrier else _flush(session, now, doc, context)
         if not _save(path, doc):
+            note("skipped", reason="state_unwritable")
             return quiet
     corpus = env.get("SKILL_IMPROVER_JEV_CORPUS")
     if corpus and compact is not None and compact["k"] in ("fail", "prompt"):
@@ -1487,6 +1561,9 @@ def run_event(event: str | None, payload: dict, provider: str, *, env: dict, pro
             score = _send(transport, provider, key, plan_body(plan, window, compact["k"]), plan)
         except JevError as caught:
             exc = caught
+        note("called", trigger=compact["k"],
+             outcome="error:" + exc.kind if exc else "positive" if score >= plan.threshold else "negative")
+        handoff = "subagent" if ev.subagent else "worktree" if R.linked_worktree(project_dir) else ""
         with locked(path) as ok:
             if ok:
                 try:
@@ -1496,7 +1573,7 @@ def run_event(event: str | None, payload: dict, provider: str, *, env: dict, pro
                 session = doc["sessions"].setdefault(skey, new_session(now))
                 earned = _settle(doc, session, reservation, compact, provider=provider, key_fp=key_fp,
                                  runtime=runtime, name=name, score=score, exc=exc, now=now, limits=limits, log=log,
-                                 threshold=plan.threshold)
+                                 threshold=plan.threshold, note=note, handoff=handoff)
                 messages, ids = _flush(session, now, doc, context) if ev.carrier else ([], [])
                 for message in earned:
                     if ev.carrier:

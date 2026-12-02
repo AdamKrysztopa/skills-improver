@@ -96,6 +96,29 @@ class Registered(unittest.TestCase):
         (self.root / ".claude/hooks/lessons_runtime.py").unlink()
         self.assertIn("cannot load its runtime module", S.verify_detector(lay)[0])
 
+    def test_a_stale_runtime_module_from_the_first_m1_commit_is_not_accepted_as_the_pair(self):
+        shown = subprocess.run(["git", "show", "8816577:plugins/skill-improver/skills/skill-improver/assets/"
+                                "lessons-loop/hooks/lessons_runtime.py"], cwd=HERE, capture_output=True)
+        if shown.returncode:
+            self.skipTest("commit 8816577 is not in this clone")
+        lay = S.Layout(self.root, "docs", "scripts", ".claude/hooks", ".claude/skills", "tests")
+        for name in ("lessons_runtime.py", "lesson_detect.py"):
+            f = next(f for f in S.planned_files(lay, True, with_jev=True) if f["dest"].endswith(name))
+            dest = self.root / f["dest"]
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(S.render(lay, f), encoding="utf-8")
+        (self.root / ".claude/hooks/lessons_runtime.py").write_bytes(shown.stdout)
+        problems = S.verify_detector(lay)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("cannot load its runtime module", problems[0])
+
+    def test_retargeting_does_not_double_an_already_prefixed_hook_path_and_is_idempotent(self):
+        lay = S.Layout(self.root, "docs", "scripts", ".claude/hooks", ".claude/skills", "tests")
+        text = 'a ".claude/hooks/session_start_lessons.py" b "hooks/session_start_lessons.py" c'
+        once = S.retarget(text, lay)
+        self.assertEqual(once, 'a ".claude/hooks/session_start_lessons.py" b ".claude/hooks/session_start_lessons.py" c')
+        self.assertEqual(S.retarget(once, lay), once)
+
     def test_the_runtime_module_installs_before_the_detector(self):
         order = [f["dest"] for f in S.planned_files(S.Layout(self.root, "docs", "scripts", ".claude/hooks",
                                                              ".claude/skills", "tests"), True, with_jev=True)]

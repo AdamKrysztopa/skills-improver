@@ -281,10 +281,10 @@ def retarget(text: str, lay: Layout, *, constants: dict | None = None) -> str:
         ("docs/LESSONS-ARCHIVE.jsonl", Path(lay.archive).with_suffix(".jsonl").as_posix()),
         ("docs/lessons.md", lay.queue),
         ("scripts/lessons_graph.py", lay.checker),
-        ("hooks/session_start_lessons.py", lay.hook),
     ):
         if old != new:
             text = text.replace(old, new)
+    text = re.sub(r"(?:\.claude/)?hooks/session_start_lessons\.py", lambda _m: lay.hook, text)
     return with_constants(text, constants)
 
 
@@ -1965,7 +1965,7 @@ def install_project(args, reader):
             with verification_copy(lay) as preview:
                 causes = verify(preview, states, superseded_by=superseded_by, native=native,
                                 ledger_created=ledger_created, probe_hooks=args.upgrade)
-                if not causes and native and wants_jev:
+                if not causes and wants_jev:
                     causes = verify_detector(preview)
     except (OSError, ValueError, RecursionError, subprocess.SubprocessError) as exc:
         causes = [f"write or verification failed: {exc}"]

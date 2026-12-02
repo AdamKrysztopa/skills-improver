@@ -28,10 +28,12 @@ import hashlib
 import http.client
 import importlib.util
 import json
+import math
 import os
 import re
 import stat
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -81,6 +83,13 @@ LOCK_TIMEOUT_S = 1.0
 STALE_S = 10
 PAUSE_S = 1800
 STATE_VERSION = 3
+LEGACY_STATE_VERSIONS = (1, 2)
+RUNTIME_CONTRACT = 2
+LEASE_S = 30
+SEEN_KEEP_S = 600
+MAX_STATE_BYTES = 512 * 1024
+LOAD_LIMIT_BYTES = 1 << 20
+MAX_TIME = 1e11
 STATE_FILE = "jev-state.json"
 CONFIG_FILE = "config.json"
 EVAL_ENV = "SKILL_IMPROVER_JEV_EVAL"
@@ -343,6 +352,40 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_NoRedirect)
 
 
+def _fetch(request, timeout: float, opener) -> bytes:
+    """Open and read one response inside a single wall-clock deadline.
+
+    Socket timeouts apply to each operation, so a server that keeps trickling bytes could hold a
+    hook far past `timeout`. The work runs in a daemon thread that is abandoned at the deadline.
+    """
+    box: dict = {}
+
+    def work() -> None:
+        try:
+            with (opener or _OPENER.open)(request, timeout=timeout) as response:
+                chunks, size = [], 0
+                while True:
+                    chunk = response.read(65536)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    size += len(chunk)
+                    if size > 1 << 20:
+                        raise TimeoutError("response too large")
+                box["raw"] = b"".join(chunks)
+        except BaseException as exc:  # handed to the caller, which classifies it
+            box["exc"] = exc
+
+    worker = threading.Thread(target=work, daemon=True)
+    worker.start()
+    worker.join(timeout)
+    if worker.is_alive():
+        raise TimeoutError("response did not finish in time")
+    if "exc" in box:
+        raise box["exc"]
+    return box["raw"]
+
+
 def call_jev(provider: str, key: str, body: dict, *, timeout: float = TIMEOUT_S,
              opener=None) -> float:
     """POST one request to Jev and return the `worthy` probability.
@@ -363,18 +406,8 @@ def call_jev(provider: str, key: str, body: dict, *, timeout: float = TIMEOUT_S,
     request = urllib.request.Request(
         PROVIDERS[provider][0], json.dumps(body).encode("utf-8"),
         {"Authorization": "Bearer " + key, "Content-Type": "application/json"}, method="POST")
-    deadline = time.monotonic() + timeout
     try:
-        with (opener or _OPENER.open)(request, timeout=timeout) as response:
-            chunks = []
-            while True:
-                chunk = response.read(65536)
-                if not chunk:
-                    break
-                chunks.append(chunk)
-                if time.monotonic() > deadline or sum(map(len, chunks)) > 1 << 20:
-                    raise TimeoutError("response too slow or too large")
-            raw = b"".join(chunks)
+        raw = _fetch(request, timeout, opener)
     except urllib.error.HTTPError as exc:
         exc.close()
         raise JevError(_HTTP_KIND.get(exc.code, "transient")) from None
@@ -442,7 +475,8 @@ def new_session(now: float = 0) -> dict:
 
 
 def _number(value) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value) and abs(value) < MAX_TIME)
 
 
 def _valid(entry: object, spec: dict) -> bool:
@@ -452,12 +486,13 @@ def _valid(entry: object, spec: dict) -> bool:
         for name, kind in spec.items())
 
 
-_BLOCK = {"id": "", "kind": "", "since": "num", "provider": "", "key_fp": "", "retry_at": "num"}
+_BLOCK = {"id": "", "gen": "num", "kind": "", "since": "num", "provider": "", "key_fp": "", "retry_at": "num"}
 _OUTBOX = {"id": "", "kind": "", "ep": "", "text": "", "t": "num"}
 _TOLD = {"ep": "", "t": "num"}
 _PENDING = {"id": "", "t": "num"}
 _LAST = {"t": "num", "outcome": ""}
 MAX_BLOCKS = 8
+BLOCK_KEEP_S = 7 * 86400
 
 
 def _coerce(data: dict, template: dict) -> dict:
@@ -482,13 +517,14 @@ def _clean_session(raw: object, now: float) -> dict:
                       and now - e["t"] < WINDOW_MAX_AGE_S]
     data["nudge_ts"] = [t for t in data["nudge_ts"] if _number(t)]
     data["fired"] = {k: v for k, v in data["fired"].items() if _number(v)}
-    data["outbox"] = [m for m in data["outbox"] if _valid(m, _OUTBOX)]
+    data["outbox"] = [m for m in data["outbox"] if _valid(m, _OUTBOX)
+                      and (m.get("lease") is None or _number(m["lease"]))]
     data["told"] = {k: v for k, v in data["told"].items() if _valid(v, _TOLD)}
-    data["seen"] = {k: v for k, v in data["seen"].items() if _number(v)}
+    data["seen"] = {k: v for k, v in data["seen"].items() if _number(v) and now - v < SEEN_KEEP_S}
     return data
 
 
-def _read_private(path: Path, limit: int = 1 << 20) -> str | None:
+def _read_private(path: Path, limit: int = LOAD_LIMIT_BYTES) -> str | None:
     """The text of a private regular file this user owns; None when it does not exist."""
     try:
         fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -509,45 +545,93 @@ def _read_private(path: Path, limit: int = 1 << 20) -> str | None:
         raise StateError(f"{path.name} is not text") from exc
 
 
-def load_state(path: Path, *, now: float) -> dict:
-    """Load the project state.
+def prune_blocks(blocked: dict, now: float) -> dict:
+    """Drop long-expired blocks, then expired ones beyond MAX_BLOCKS; a block still in force is never dropped."""
+    kept = {k: b for k, b in blocked.items() if now < b["retry_at"] + BLOCK_KEEP_S}
+    for key in sorted((k for k, b in kept.items() if now >= b["retry_at"]), key=lambda k: kept[k]["retry_at"]):
+        if len(kept) <= MAX_BLOCKS:
+            break
+        del kept[key]
+    return kept
 
-    A missing file, or one written by another detector version, is an empty state. A file that is
-    present but unreadable, foreign or corrupt raises StateError: starting empty there would hand
-    out a fresh paid quota.
+
+def read_state(path: Path, *, now: float) -> tuple[dict, str]:
+    """Load the project state through the one validated read path. Returns (state, "absent"|"legacy"|"current").
+
+    A missing file, or one written by a supported earlier version, is an empty state. Anything else that
+    is not a sound current document raises StateError: starting empty there would hand out a fresh paid
+    quota. Accounting fields (calls, reservations, errors, pause, blocks) must be well formed; advisory
+    fields (windows, notices, identities, skip counts) are repaired instead.
     """
     raw = _read_private(path)
     if raw is None:
-        return new_state()
+        return new_state(), "absent"
     try:
         data = json.loads(raw)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise StateError(f"{path.name} is not valid JSON") from exc
     if not isinstance(data, dict):
         raise StateError(f"{path.name} is not a state document")
-    if data.get("v") != STATE_VERSION:
-        return new_state()
-    state = _coerce(data, new_state())
-    state["call_ts"] = [t for t in state["call_ts"] if _number(t)]
-    state["pending"] = [p for p in state["pending"] if _valid(p, _PENDING)]
-    state["blocked"] = {k: v for k, v in state["blocked"].items() if isinstance(k, str) and _valid(v, _BLOCK)}
-    while len(state["blocked"]) > MAX_BLOCKS:
-        state["blocked"].pop(min(state["blocked"], key=lambda k: state["blocked"][k]["since"]))
+    version = data.get("v")
+    if isinstance(version, int) and not isinstance(version, bool) and version in LEGACY_STATE_VERSIONS:
+        return new_state(), "legacy"
+    if version != STATE_VERSION or isinstance(version, bool):
+        raise StateError(f"{path.name} has an unsupported version")
+    template = new_state()
+    for name in ("call_ts", "pending", "blocked", "sessions"):
+        if not isinstance(data.get(name, template[name]), type(template[name])):
+            raise StateError(f"{path.name} has a damaged {name}")
+    for name in ("errs", "paused_until"):
+        if name in data and not _number(data[name]):
+            raise StateError(f"{path.name} has a damaged {name}")
+    state = _coerce(data, template)
+    if not all(_number(t) for t in state["call_ts"]) or not all(_valid(p, _PENDING) for p in state["pending"]) \
+            or not all(isinstance(k, str) and _valid(b, _BLOCK) for k, b in state["blocked"].items()):
+        raise StateError(f"{path.name} has damaged accounting")
+    state["blocked"] = prune_blocks(state["blocked"], now)
     state["last"] = state["last"] if _valid(state["last"], _LAST) else None
     state["skips"] = {k: v for k, v in state["skips"].items() if isinstance(v, int) and not isinstance(v, bool)}
     sessions = {k: _clean_session(v, now) for k, v in state["sessions"].items() if isinstance(k, str)}
     state["sessions"] = {k: s for k, s in sessions.items() if now - s["last_seen"] <= SESSION_TTL_S}
+    return state, "current"
+
+
+def load_state(path: Path, *, now: float) -> dict:
+    """The project state (see `read_state`)."""
+    return read_state(path, now=now)[0]
+
+
+def _bounded(state: dict) -> dict:
+    """The state trimmed to MAX_STATE_BYTES by dropping advisory data only, never charges or blocks.
+
+    Order: event identities, event windows, then whole sessions, least recently seen first. The size
+    limit on save is below the limit on load, so a document written here is always readable.
+    """
+    def size() -> int:
+        return len(json.dumps(state))
+
+    if size() <= MAX_STATE_BYTES:
+        return state
+    for field in ("seen", "window"):
+        for session in state["sessions"].values():
+            session[field] = {} if field == "seen" else []
+        if size() <= MAX_STATE_BYTES:
+            return state
+    for key in sorted(state["sessions"], key=lambda k: state["sessions"][k]["last_seen"]):
+        del state["sessions"][key]
+        if size() <= MAX_STATE_BYTES:
+            break
     return state
 
 
 def save_state(path: Path, state: dict) -> None:
-    """Write state atomically with owner-only permissions."""
+    """Write state atomically with owner-only permissions, bounded in size (see `_bounded`)."""
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     tmp = path.with_name("%s.%d.%d.tmp" % (path.name, os.getpid(), threading.get_ident()))
     try:
         fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(state, handle)
+            json.dump(_bounded(state), handle)
         os.replace(str(tmp), str(path))
     except OSError:
         tmp.unlink(missing_ok=True)
@@ -581,12 +665,12 @@ def locked(path: Path, *, timeout: float = LOCK_TIMEOUT_S):
     lock = path.with_suffix(".lock")
     try:
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        fd = os.open(str(lock), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        fd = os.open(str(lock), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     except OSError:
         yield False
         return
     info = os.fstat(fd)
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         os.close(fd)
         yield False
         return
@@ -703,7 +787,11 @@ def _notice(kind: str, name: str, *, provider: str, limits: dict, doc: dict, ses
 
 
 _ROLLING = ("budget_calls", "budget_nudges")
-_STOPS = ("blocked_auth", "blocked_credit", "no_key")
+
+
+def _told_key(kind: str, provider: str) -> str:
+    """Notices about a missing key are kept per provider; every other kind has one slot per session."""
+    return f"no_key:{provider}" if kind == "no_key" else kind
 
 
 def _queue(session: dict, kind: str, text: str, now: float, *, user: bool, ep: str = "") -> None:
@@ -713,7 +801,7 @@ def _queue(session: dict, kind: str, text: str, now: float, *, user: bool, ep: s
 def _episode(doc: dict, session: dict, reason: str, provider: str, key_fp: str) -> str:
     """The id of the episode a notice belongs to: stable while the condition lasts, new when it recurs."""
     if reason == "no_key":
-        return session["told"].get("no_key", {}).get("ep") or uuid.uuid4().hex
+        return session["told"].get(_told_key(reason, provider), {}).get("ep") or uuid.uuid4().hex
     if reason == "paused":
         return doc["paused_id"]
     if reason.startswith("blocked_"):
@@ -721,49 +809,67 @@ def _episode(doc: dict, session: dict, reason: str, provider: str, key_fp: str) 
     return ""
 
 
-def _notify(doc: dict, session: dict, kind: str, now: float, *, ep: str, **context) -> None:
-    """Queue one notice for this session, unless it already has one for this episode."""
-    told = session["told"].get(kind)
-    if told and told["ep"] == ep and not (kind in _ROLLING and now - told["t"] >= NOTICE_DEBOUNCE_S):
-        return
-    session["told"][kind] = {"ep": ep, "t": now}
-    _queue(session, kind, _notice(kind, session=session, doc=doc, now=now, **context), now, user=True, ep=ep)
-
-
 def _drop_pending(session: dict, kind: str) -> None:
     session["outbox"] = [m for m in session["outbox"] if m["kind"] != kind]
 
 
-def _announce_recovery(session: dict, kinds: tuple, name: str, now: float, *, episode: str | None = None) -> None:
-    """End this session's stop notices. Only a session that was shown one is told it is over."""
+def _notify(doc: dict, session: dict, kind: str, now: float, *, ep: str, blockkey: str = "", **context) -> None:
+    """Queue one notice for this session, unless it already has one for this episode."""
+    slot = _told_key(kind, context["provider"])
+    told = session["told"].get(slot)
+    if told and told["ep"] == ep and not (kind in _ROLLING and now - told["t"] >= NOTICE_DEBOUNCE_S):
+        return
+    if kind.startswith("blocked_"):
+        other = "blocked_credit" if kind == "blocked_auth" else "blocked_auth"
+        session["told"].pop(other, None)
+        _drop_pending(session, other)
+    _drop_pending(session, slot)
+    session["told"][slot] = {"ep": ep, "t": now, "key": blockkey}
+    _queue(session, slot, _notice(kind, session=session, doc=doc, now=now, **context), now, user=True, ep=ep)
+
+
+def _recover(session: dict, name: str, now: float, resolved) -> None:
+    """End this session's stop notices that `resolved(slot, told)` says are over.
+
+    Only a session that was shown the notice is told it is over; one that never saw it just forgets it.
+    """
     shown = False
-    for kind in kinds:
-        told = session["told"].get(kind)
-        if told and (episode is None or told["ep"] == episode):
-            del session["told"][kind]
-            _drop_pending(session, kind)
+    for slot, told in list(session["told"].items()):
+        if (slot.startswith("no_key") or slot.startswith("blocked_")) and resolved(slot, told):
+            del session["told"][slot]
+            _drop_pending(session, slot)
             shown = shown or bool(told.get("delivered"))
-    if shown:
+    if shown and not any(m["kind"] == "resume" for m in session["outbox"]):
         _queue(session, "resume", f"Lesson detection resumed for {name}.", now, user=True)
 
 
-def _flush(session: dict, now: float) -> tuple[list[dict], list[str]]:
-    """The outbox as messages for this event; entries stay queued until the caller confirms delivery.
-
-    An entry too old to still be true is dropped, and its session is forgotten as told so a condition
-    that persists is announced again.
-    """
-    keep, messages, ids = [], [], []
+def _expire_outbox(session: dict, now: float) -> None:
+    """Drop notices too old to still be true, and forget that their session was told so a lasting
+    condition is announced again. Runs before the current event is judged."""
+    keep = []
     for entry in session["outbox"]:
-        if now - entry["t"] >= OUTBOX_TTL_S:
-            told = session["told"].get(entry["kind"])
-            if told and told["ep"] == entry["ep"]:
-                del session["told"][entry["kind"]]
+        if now - entry["t"] < OUTBOX_TTL_S:
+            keep.append(entry)
             continue
-        keep.append(entry)
+        told = session["told"].get(entry["kind"])
+        if told and told["ep"] == entry["ep"]:
+            del session["told"][entry["kind"]]
+    session["outbox"] = keep
+
+
+def _flush(session: dict, now: float) -> tuple[list[dict], list[str]]:
+    """The outbox as messages for this event, leasing each entry for LEASE_S seconds.
+
+    An entry stays queued until the caller confirms delivery. A lease keeps a concurrent carrier from
+    printing the same entry; if the first carrier dies, the lease lapses and a later one takes over.
+    """
+    messages, ids = [], []
+    for entry in session["outbox"]:
+        if (entry.get("lease") or 0) > now:
+            continue
+        entry["lease"] = now + LEASE_S
         messages.append({"text": entry["text"], "user": bool(entry.get("user"))})
         ids.append(entry["id"])
-    session["outbox"] = keep
     return messages, ids
 
 
@@ -816,27 +922,32 @@ def active_block(doc: dict, provider: str, key_fp: str, now: float) -> dict | No
     return block if block and now < block["retry_at"] else None
 
 
-def _pause(doc: dict, now: float) -> None:
-    doc["paused_until"], doc["paused_id"], doc["errs"] = now + PAUSE_S, uuid.uuid4().hex, 0
+def _pause(doc: dict, since: float) -> None:
+    """Pause detection for PAUSE_S from `since` (a reaped failure counts from when its reservation expired)."""
+    doc["paused_until"], doc["paused_id"], doc["errs"] = since + PAUSE_S, uuid.uuid4().hex, 0
 
 
 def _reap(doc: dict, now: float) -> None:
     """A reservation never settled means its hook was killed: count it as one error, then maybe pause."""
-    live = [p for p in doc["pending"] if now - p["t"] < STALE_S]
-    doc["errs"] += len(doc["pending"]) - len(live)
-    doc["pending"] = live
+    dead = [p for p in doc["pending"] if now - p["t"] >= STALE_S]
+    doc["pending"] = [p for p in doc["pending"] if now - p["t"] < STALE_S]
+    doc["errs"] += len(dead)
     if doc["errs"] >= 3:
-        _pause(doc, now)
+        _pause(doc, max((p["t"] + STALE_S for p in dead), default=now))
 
 
-def _claim(doc: dict, now: float, limits: dict, *, block: str = "") -> str | None:
-    """Under the lock: take one call from the rolling budget and return its reservation id, or None."""
+def _claim(doc: dict, now: float, limits: dict, *, block: dict | None = None) -> str | None:
+    """Under the lock: take one call from the rolling budget and return its reservation id, or None.
+
+    The reservation remembers which generation of the credential's block (if any) it saw.
+    """
     _reap(doc, now)
     doc["call_ts"] = [t for t in doc["call_ts"] if now - t < BUDGET_S]
     if len(doc["call_ts"]) >= limits["max_calls"]:
         return None
     reservation = uuid.uuid4().hex
-    doc["pending"].append({"id": reservation, "t": now, "block": block})
+    doc["pending"].append({"id": reservation, "t": now, "block": block["id"] if block else "",
+                           "gen": block["gen"] if block else 0})
     doc["call_ts"].append(now)
     return reservation
 
@@ -855,20 +966,22 @@ def _reserve(doc: dict, session: dict, ev: dict, provider: str, key_fp: str, lim
     _reap(doc, now)
     if now < doc["paused_until"]:
         return None, "paused"
-    reservation = _claim(doc, now, limits, block=block["id"] if block else "")
+    reservation = _claim(doc, now, limits, block=block)
     return (reservation, None) if reservation else (None, "budget_calls")
 
 
 def _set_block(doc: dict, kind: str, provider: str, key_fp: str, now: float) -> dict:
+    """Record a blocking failure. The episode id is kept while the same kind of failure continues; the
+    generation changes every time, so a call that started before this failure cannot lift the block."""
     key = _block_key(provider, key_fp)
     block = doc["blocked"].get(key)
     if not block or block["kind"] != kind:
-        block = {"id": uuid.uuid4().hex, "kind": kind, "since": now, "provider": provider, "key_fp": key_fp,
-                 "retry_at": now}
+        block = {"id": uuid.uuid4().hex, "gen": 0, "kind": kind, "since": now, "provider": provider,
+                 "key_fp": key_fp, "retry_at": now}
+    block["gen"] += 1
     block["retry_at"] = now + BLOCK_S
     doc["blocked"][key] = block
-    while len(doc["blocked"]) > MAX_BLOCKS:
-        doc["blocked"].pop(min(doc["blocked"], key=lambda k: doc["blocked"][k]["since"]))
+    doc["blocked"] = prune_blocks(doc["blocked"], now)
     return block
 
 
@@ -891,12 +1004,35 @@ def _apply_result(doc: dict, reservation: str, provider: str, key_fp: str, score
                 result["paused"] = True
         return result
     doc["errs"] = 0
+    doc["paused_until"], doc["paused_id"] = 0, ""
     doc["last"] = {"t": int(now), "outcome": "positive" if score >= WORTHY_MIN else "negative"}
     block = doc["blocked"].get(_block_key(provider, key_fp))
-    if block and pending.get("block") == block["id"]:
+    if block and (pending.get("block"), pending.get("gen")) == (block["id"], block["gen"]):
         del doc["blocked"][_block_key(provider, key_fp)]
         result["cleared"] = block["id"]
     return result
+
+
+def recover_after_success(doc: dict, session: dict, provider: str, key_fp: str, cleared: str | None,
+                          name: str, now: float) -> None:
+    """After a successful call: end this session's stop notices that the call really settles, and the
+    block-notices of other sessions when the call lifted the block they were told about.
+
+    A block this session was told about is over when it was lifted, or when this call used a different
+    credential (a rotation this session confirmed). A stale success that left the block in force settles nothing.
+    """
+    here = _block_key(provider, key_fp)
+
+    def mine(slot: str, told: dict) -> bool:
+        if slot.startswith("no_key"):
+            return slot == _told_key("no_key", provider)
+        return told.get("key") != here or active_block(doc, provider, key_fp, now) is None
+
+    _recover(session, name, now, mine)
+    if cleared:
+        for other in doc["sessions"].values():
+            if other is not session:
+                _recover(other, name, now, lambda slot, told: slot.startswith("blocked_") and told["ep"] == cleared)
 
 
 def _settle(doc: dict, session: dict, reservation: str, ev: dict, *, provider: str, key_fp: str, runtime: str,
@@ -910,18 +1046,13 @@ def _settle(doc: dict, session: dict, reservation: str, ev: dict, *, provider: s
     if exc is not None:
         log({"e": "call", "trigger": ev["k"], "outcome": "error:" + exc.kind})
         if result["block"]:
-            kind = "blocked_" + exc.kind
-            _notify(doc, session, kind, now, ep=result["block"]["id"], **context)
+            _notify(doc, session, "blocked_" + exc.kind, now, ep=result["block"]["id"],
+                    blockkey=_block_key(provider, key_fp), **context)
         elif result["paused"]:
             _notify(doc, session, "paused", now, ep=doc["paused_id"], **context)
         return []
-    outcome = doc["last"]["outcome"]
-    log({"e": "call", "trigger": ev["k"], "score": round(score, 3), "outcome": outcome})
-    _announce_recovery(session, _STOPS, name, now)
-    if result["cleared"]:
-        for other in doc["sessions"].values():
-            if other is not session:
-                _announce_recovery(other, ("blocked_auth", "blocked_credit"), name, now, episode=result["cleared"])
+    log({"e": "call", "trigger": ev["k"], "score": round(score, 3), "outcome": doc["last"]["outcome"]})
+    recover_after_success(doc, session, provider, key_fp, result["cleared"], name, now)
     sig = signature(ev)
     if score < WORTHY_MIN or not eligible(sig, session, now=now, max_nudges=limits["max_nudges"]):
         return []
@@ -940,8 +1071,10 @@ def _duplicate(session: dict, event, now: float) -> bool:
     again = identity in seen and now - seen[identity] <= span
     if not again:
         seen[identity] = now
-    if len(seen) > 128:
-        for stale in sorted(seen, key=seen.get)[:len(seen) - 128]:
+    for stale in [k for k, t in seen.items() if now - t >= SEEN_KEEP_S]:
+        del seen[stale]
+    if len(seen) > 64:
+        for stale in sorted(seen, key=seen.get)[:len(seen) - 64]:
             del seen[stale]
     return again
 
@@ -1000,33 +1133,36 @@ def run_event(event: str | None, payload: dict, provider: str, *, env: dict, pro
         session = doc["sessions"].setdefault(skey, new_session(now))
         session["last_seen"] = now
         session["window"] = _fresh(session["window"], now)
-        if _duplicate(session, ev, now):
+        _expire_outbox(session, now)
+        repeat = _duplicate(session, ev, now)
+        effective, compact, reservation, reason = ev.effective, None, None, None
+        if repeat:
             _skip(doc, "duplicate")
-            _save(path, doc)
-            return quiet
-        effective = ev.effective
-        if ev.name == "PreInvocation":
-            fresh = bool(ev.prompt_key) and (ev.prompt_key != session["last_prompt_key"]
-                                             or 0 <= ev.invocation < session["last_invocation"])
-            session["last_prompt_key"], session["last_invocation"] = ev.prompt_key, ev.invocation
-            effective = "UserPromptSubmit" if fresh else "PreInvocation"
-        for reason in (["workspace_ambiguous"] if ev.ambiguous else []) + ([ev.skip] if ev.skip else []):
-            _skip(doc, reason)
-        compact = None if ev.ambiguous else normalize(effective, ev.payload)
-        trigger = compact is not None and compact["k"] in ("fail", "prompt")
-        reservation, reason = None, None
-        if compact is not None and key:
-            compact = _scrub(compact, key)
-            compact["t"] = now
-            session["window"] = push(session["window"], compact)
-        if trigger and not key:
-            reason = "no_key"
-        elif trigger:
-            reservation, reason = _reserve(doc, session, compact, provider, key_fp, limits, now)
+        else:
+            if ev.name == "PreInvocation":
+                fresh = bool(ev.prompt_key) and (ev.prompt_key != session["last_prompt_key"]
+                                                 or 0 <= ev.invocation < session["last_invocation"])
+                session["last_prompt_key"], session["last_invocation"] = ev.prompt_key, ev.invocation
+                effective = "UserPromptSubmit" if fresh else "PreInvocation"
+            for why in (["workspace_ambiguous"] if ev.ambiguous else []) + ([ev.skip] if ev.skip else []):
+                _skip(doc, why)
+            compact = None if ev.ambiguous else normalize(effective, ev.payload)
+            if compact is not None and compact["k"] == "ok" and ev.skip:
+                compact["k"] = "ran"
+            trigger = compact is not None and compact["k"] in ("fail", "prompt")
+            if compact is not None and key:
+                compact = _scrub(compact, key)
+                compact["t"] = now
+                session["window"] = push(session["window"], compact)
+            if trigger and not key:
+                reason = "no_key"
+            elif trigger:
+                reservation, reason = _reserve(doc, session, compact, provider, key_fp, limits, now)
         if reason:
             _skip(doc, reason)
             if reason != "ineligible":
-                _notify(doc, session, reason, now, ep=_episode(doc, session, reason, provider, key_fp), **context)
+                _notify(doc, session, reason, now, ep=_episode(doc, session, reason, provider, key_fp),
+                        blockkey=_block_key(provider, key_fp), **context)
         window = [dict(e) for e in session["window"]]
         messages, ids = ([], []) if reservation or not ev.carrier else _flush(session, now)
         if not _save(path, doc):
@@ -1125,7 +1261,7 @@ def probe_call(provider: str, key: str, state_path: Path, *, limits: dict, now: 
                 return "busy", None
             doc = load_state(state_path, now=now)
             block = doc["blocked"].get(_block_key(provider, key_fp))
-            reservation = _claim(doc, now, limits, block=block["id"] if block else "")
+            reservation = _claim(doc, now, limits, block=block)
             if reservation is None:
                 return "budget", next_slot(doc["call_ts"], limits["max_calls"], now)
             save_state(state_path, doc)
@@ -1145,10 +1281,23 @@ def probe_call(provider: str, key: str, state_path: Path, *, limits: dict, now: 
                                        None if outcome == "ok" else failure, now)
                 if result and result["cleared"]:
                     for session in doc["sessions"].values():
-                        _announce_recovery(session, ("blocked_auth", "blocked_credit"), name, now,
-                                           episode=result["cleared"])
+                        _recover(session, name, now,
+                                 lambda slot, told: slot.startswith("blocked_") and told["ep"] == result["cleared"])
                 save_state(state_path, doc)
     return outcome, None
+
+
+def _directory_problem(directory: Path) -> str | None:
+    """Why an existing state directory is not trustworthy, or None (a missing one is fine: nothing ran yet)."""
+    try:
+        info = directory.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return f"{directory.name} cannot be inspected"
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        return f"{directory.name} is not a private directory of this user"
+    return None
 
 
 def status(provider: str | None, *, env: dict, project_dir: Path, state_dir: Path, now: float,
@@ -1199,12 +1348,14 @@ def status(provider: str | None, *, env: dict, project_dir: Path, state_dir: Pat
                       "busy": "probe: not sent, the state lock is held elsewhere",
                       "state": "probe: not sent, the state document cannot be trusted"}.get(outcome, f"probe: {outcome}")
         problems += outcome != "ok"
+    problem = _directory_problem(Path(state_dir))
     try:
-        doc = load_state(state_path, now=now)
-        with contextlib.suppress(OSError, ValueError, AttributeError):
-            if json.loads(state_path.read_text(encoding="utf-8")).get("v") != STATE_VERSION:
-                lines.append("state: written by another version of the detector; the next hook run rebuilds it")
-                problems += 1
+        if problem:
+            raise StateError(problem)
+        doc, found = read_state(state_path, now=now)
+        if found == "legacy":
+            lines.append("state: written by another version of the detector; the next hook run rebuilds it")
+            problems += 1
     except StateError as exc:
         doc = new_state()
         lines.append(f"state: {exc}; detection spends nothing until it is checked or removed")
@@ -1275,8 +1426,22 @@ def _arguments(argv: list[str]) -> tuple[str, str]:
 
 
 def _check() -> int:
-    """Exit 0 and print `ok` only when the runtime module beside this file loads and answers."""
-    if R is None or R.render("antigravity", "Stop", []) != {"decision": ""}:
+    """Exit 0 and print `ok` only when this file and the runtime module beside it handle an ordinary
+    event end to end: a scored failure must come out as a nudge, with an offline stand-in for Jev."""
+    if R is None or getattr(R, "CONTRACT", 0) != RUNTIME_CONTRACT:
+        return 1
+    try:
+        with tempfile.TemporaryDirectory() as scratch:
+            project = Path(scratch) / "project"
+            project.mkdir()
+            out = run(None, {"hook_event_name": "PostToolUseFailure", "session_id": "check", "cwd": str(project),
+                             "tool_name": "Bash", "tool_input": {"command": "make check"},
+                             "error": "Exit code 2\nboom"},
+                      "openrouter", env={"OPENROUTER_API_KEY": "check-key-" + "0" * 16}, project_dir=project,
+                      state_dir=Path(scratch) / "state", now=time.time(), transport=lambda *a: 0.99)
+    except Exception:
+        return 1
+    if not out or "Possible lesson" not in out["hookSpecificOutput"]["additionalContext"]:
         return 1
     print("ok")
     return 0

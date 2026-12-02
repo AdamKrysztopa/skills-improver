@@ -150,6 +150,17 @@ class Concurrency(unittest.TestCase):
             with D.locked(target, timeout=0.05) as second:
                 self.assertFalse(second)
 
+    def test_a_lock_file_that_others_can_write_is_refused(self):
+        self.state.mkdir(parents=True)
+        lock = self.state / "jev-state.lock"
+        lock.write_text("")
+        lock.chmod(0o666)
+        with D.locked(self.state / D.STATE_FILE) as ok:
+            self.assertFalse(ok)
+        lock.chmod(0o600)
+        with D.locked(self.state / D.STATE_FILE) as ok:
+            self.assertTrue(ok)
+
     def test_a_filesystem_without_flock_fails_closed(self):
         calls = []
         with mock.patch.object(D.fcntl, "flock", side_effect=OSError(errno.ENOLCK, "no locks")):

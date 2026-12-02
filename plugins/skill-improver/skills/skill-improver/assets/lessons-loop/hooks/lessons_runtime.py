@@ -16,10 +16,11 @@ import re
 import stat
 from pathlib import Path
 
+CONTRACT = 2
 RUNTIMES = ("claude", "codex", "antigravity")
 STATE_NAME = "lessons-loop"
 LOOP_MARKERS = (".claude/hooks/lesson_detect.py", ".claude/lessons-loop.json",
-                ".claude/hooks/lessons_runtime.py")
+                ".claude/hooks/lessons_runtime.py", ".claude/hooks/session_start_lessons.py")
 
 _CARRIERS = {
     "claude": ("UserPromptSubmit", "PostToolUse", "PostToolUseFailure"),
@@ -62,7 +63,22 @@ def _has_marker(directory):
 
 
 def _main_top(common):
-    return common.parent if common.name == ".git" else None
+    """The primary checkout of the repository whose git directory is `common`, or None when unknown.
+
+    Most repositories keep it beside `.git`; a submodule's git directory sits under the parent's
+    `.git/modules` and names its working tree in `core.worktree`.
+    """
+    if common.name == ".git":
+        return common.parent
+    try:
+        config = (common / "config").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    match = re.search(r"(?m)^\s*worktree\s*=\s*(.+?)\s*$", config)
+    if not match:
+        return None
+    primary = (common / match[1]).resolve()
+    return primary if primary.is_dir() else None
 
 
 def _seeded_root(start, top, main_top=None):
@@ -106,11 +122,12 @@ def main_checkout(project_dir):
     """The seeded root of the main checkout, where untracked files live that a worktree lacks."""
     here = Path(project_dir).resolve()
     layout = git_layout(here)
-    if layout is None or layout[1].name != ".git":
+    primary = _main_top(layout[1]) if layout else None
+    if primary is None:
         return None
-    top, common = layout
-    root = _seeded_root(here, top, common.parent) or top
-    return common.parent / root.relative_to(top)
+    top = layout[0]
+    root = _seeded_root(here, top, primary) or top
+    return primary / root.relative_to(top)
 
 
 def state_dir(project_dir, env=None):
@@ -196,16 +213,24 @@ def project_dir(runtime, payload, env):
     return _agy_project(payload)[0]
 
 
+def _within(path, base):
+    path, base = os.path.realpath(path), os.path.realpath(base).rstrip("/")
+    return path == base or path.startswith(base + "/")
+
+
 def _agy_project(payload):
+    """(project directory, ambiguous). `cwd` is where the agent works, so it picks the seeded root; the
+    workspace list only vouches for it, or stands in when `cwd` is missing."""
     cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else ""
     listed = payload.get("workspacePaths")
     spaces = [p for p in (listed if isinstance(listed, list) else ()) if isinstance(p, str) and p]
-    if len(spaces) > 1:
-        real = os.path.realpath(cwd) if cwd else ""
-        inside = [p for p in spaces if real and (real == os.path.realpath(p)
-                                                 or real.startswith(os.path.realpath(p).rstrip("/") + "/"))]
-        return (inside[0], False) if len(inside) == 1 else (cwd or spaces[0], True)
-    return (spaces[0] if spaces else cwd), False
+    if cwd:
+        if not spaces or any(_within(cwd, p) for p in spaces):
+            return cwd, False
+        return (spaces[0], False) if len(spaces) == 1 else (cwd, True)
+    if spaces:
+        return spaces[0], len(spaces) > 1
+    return "", False
 
 
 def parse(runtime, payload):

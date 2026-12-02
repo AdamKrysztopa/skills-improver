@@ -42,7 +42,8 @@ class Status(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name).resolve()
         self.state = self.root / "state"
-        self.state.mkdir()
+        self.state.mkdir(mode=0o700)
+        self.state.chmod(0o700)
         register(self.root, "openrouter")
 
     def status(self, provider="openrouter", env=None, probe=False, **kw):
@@ -74,7 +75,7 @@ class Status(unittest.TestCase):
     @staticmethod
     def block(kind="auth", *, key=None, since=None, retry=3600, ident="b1"):
         fp = D.key_fingerprint(KEY) if key is None else key
-        return {f"openrouter:{fp}": {"id": ident, "kind": kind, "since": since or NOW - 60, "provider": "openrouter",
+        return {f"openrouter:{fp}": {"id": ident, "gen": 1, "kind": kind, "since": since or NOW - 60, "provider": "openrouter",
                                      "key_fp": fp, "retry_at": NOW + retry}}
 
     def test_a_block_on_this_key_is_a_problem_and_names_the_retry(self):
@@ -180,6 +181,39 @@ class Status(unittest.TestCase):
         self.assertEqual((rc, sent), (1, []))
         self.assertIn("probe: not sent", text)
 
+    def test_a_successful_probe_ends_a_pause_so_the_report_is_clean_and_hooks_may_call(self):
+        self.write(calls=3, paused_until=NOW + 1500, paused_id="p1", last={"t": int(NOW) - 60, "outcome": "error:transient"})
+        rc, text = self.status(probe=True, transport=lambda *a: 0.1)
+        self.assertEqual(rc, 0, text)
+        self.assertNotIn("paused after", text)
+        self.assertEqual(D.load_state(self.state / D.STATE_FILE, now=NOW)["paused_until"], 0)
+
+    def test_a_probe_is_not_sent_while_the_state_lock_is_held_elsewhere(self):
+        self.write(calls=1, last={"t": int(NOW) - 60, "outcome": "negative"})
+        sent = []
+        with mock.patch.object(D, "LOCK_TIMEOUT_S", 0.05):
+            with D.locked(self.state / D.STATE_FILE):
+                original = D.locked
+                with mock.patch.object(D, "locked", lambda path, timeout=0.05: original(path, timeout=0.05)):
+                    rc, text = self.status(probe=True, transport=lambda *a: sent.append(1) or 0.1)
+        self.assertEqual((rc, sent), (1, []))
+        self.assertIn("state lock is held elsewhere", text)
+
+    def test_a_state_path_swapped_for_a_fifo_is_reported_without_hanging(self):
+        os.mkfifo(self.state / D.STATE_FILE, 0o600)
+        started = time.monotonic()
+        rc, text = self.status()
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertEqual(rc, 1)
+        self.assertIn("state: ", text)
+
+    def test_a_loose_state_directory_is_reported_by_offline_status(self):
+        self.write(calls=1, last={"t": int(NOW) - 60, "outcome": "negative"})
+        self.state.chmod(0o755)
+        rc, text = self.status()
+        self.assertEqual(rc, 1)
+        self.assertIn("not a private directory", text)
+
     def test_a_failing_probe_records_a_block_for_the_key_it_used(self):
         self.write(calls=1, last={"t": int(NOW) - 60, "outcome": "negative"})
 
@@ -244,7 +278,8 @@ class StatusCli(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name).resolve()
         self.state = self.root / "state"
-        self.state.mkdir()
+        self.state.mkdir(mode=0o700)
+        self.state.chmod(0o700)
         register(self.root, "openrouter")
         D.save_state(self.state / D.STATE_FILE, {**D.new_state(), "call_ts": [time.time()],
                                                  "sessions": {"claude:a": D.new_session(time.time())}})

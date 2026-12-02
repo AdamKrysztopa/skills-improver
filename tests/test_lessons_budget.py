@@ -384,7 +384,7 @@ class NoKeyScope(Harness):
     def test_a_session_without_a_key_is_not_told_it_resumed_when_another_session_succeeds(self):
         self.hook("PostToolUseFailure", failure(0, "bare"), Scores(0.1), 0, env={})
         self.hook("PostToolUseFailure", failure(1, "keyed"), Scores(0.1), 10)
-        bare = next(s for s in self.doc()["sessions"].values() if s["told"].get("no_key"))
+        bare = next(s for s in self.doc()["sessions"].values() if s["told"].get("no_key:openrouter"))
         self.assertEqual([m["kind"] for m in bare["outbox"]], [])
         still = self.hook("PostToolUseFailure", failure(2, "bare"), Scores(0.1), 20, env={})
         self.assertIsNone(still)
@@ -413,12 +413,14 @@ class Delivery(Harness):
         first, second = [], []
         out = self.run_unacked(failure(0), 0, Scores(0.1), first, env={})
         self.assertIn("no OPENROUTER_API_KEY", self.text(out))
-        again = self.run_unacked(failure(1), 5, Scores(0.1), second, env={})
+        self.assertIsNone(self.run_unacked(failure(1), 5, Scores(0.1), [], env={}),
+                          "a second carrier within the lease does not print the same notice")
+        again = self.run_unacked(failure(2), D.LEASE_S + 5, Scores(0.1), second, env={})
         self.assertEqual(self.text(again), self.text(out), "killed before the write: delivered again, not lost")
-        D.acknowledge(self.state, second, T0 + 6)
-        self.assertIsNone(self.run_unacked(failure(2), 10, Scores(0.1), [], env={}))
+        D.acknowledge(self.state, second, T0 + D.LEASE_S + 6)
+        self.assertIsNone(self.run_unacked(failure(3), D.LEASE_S + 10, Scores(0.1), [], env={}))
         session = next(iter(self.doc()["sessions"].values()))
-        self.assertTrue(session["told"]["no_key"]["delivered"])
+        self.assertTrue(session["told"]["no_key:openrouter"]["delivered"])
 
     def test_an_expired_undelivered_notice_is_announced_again_while_the_condition_lasts(self):
         base = {"conversationId": "g", "workspacePaths": [str(self.project)], "cwd": str(self.project),
@@ -427,12 +429,23 @@ class Delivery(Harness):
                 "toolCall": {"id": "t1", "name": "run_command", "args": {"CommandLine": "make"}}}
         pre = {**base, "hookEventName": "PreInvocation", "invocationNum": 2}
         self.assertEqual(self.hook(None, post, Scores(0.9), 0, runtime="antigravity", env={}), {})
-        stale = self.hook(None, pre, Scores(0.1), 13 * HOUR, runtime="antigravity", env={})
-        self.assertEqual(stale, {}, "the expired notice is dropped")
+        fresh = self.hook(None, {**pre, "lastUserInput": "a new request after the break"}, Scores(0.1), 13 * HOUR,
+                          runtime="antigravity", env={})
+        steps = fresh["injectSteps"]
+        self.assertEqual(len(steps), 1, "the expired notice is dropped and the lasting condition announced once")
+        self.assertIn("no OPENROUTER_API_KEY", steps[0]["systemMessage"]["systemMessage"])
+
+    def test_an_expired_notice_on_a_non_carrier_event_is_still_forgotten(self):
+        base = {"conversationId": "g", "workspacePaths": [str(self.project)], "cwd": str(self.project),
+                "executionId": "e", "lastUserInput": "fix it now please"}
+        post = {**base, "hookEventName": "PostToolUse", "error": "exit status 1",
+                "toolCall": {"id": "t1", "name": "run_command", "args": {"CommandLine": "make"}}}
+        self.hook(None, post, Scores(0.9), 0, runtime="antigravity", env={})
         post2 = {**post, "toolCall": {"id": "t2", "name": "run_command", "args": {"CommandLine": "make again"}}}
-        self.hook(None, post2, Scores(0.9), 13 * HOUR + 1, runtime="antigravity", env={})
-        fresh = self.hook(None, {**pre, "invocationNum": 3}, Scores(0.1), 13 * HOUR + 2, runtime="antigravity", env={})
-        self.assertIn("no OPENROUTER_API_KEY", fresh["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.assertEqual(self.hook(None, post2, Scores(0.9), 13 * HOUR, runtime="antigravity", env={}), {})
+        out = self.hook(None, {**base, "hookEventName": "PreInvocation", "invocationNum": 2}, Scores(0.1),
+                        13 * HOUR + 1, runtime="antigravity", env={})
+        self.assertEqual(len(out["injectSteps"]), 1)
 
     def test_a_failed_settlement_write_emits_nothing_and_charges_nothing_then_nudges_once(self):
         real, writes = D.save_state, []
@@ -511,6 +524,16 @@ class Hygiene(Harness):
         out = self.hook("PostToolUseFailure", failure(9), scores, 23 * HOUR)
         self.assertIn(D._when(T0 + HOUR + DAY), self.text(out))
 
+    def test_a_lowered_nudge_cap_announces_a_slot_that_frees_and_never_one_in_the_past(self):
+        self.configure(max_nudges=3)
+        scores = Scores(0.95)
+        for i, at in enumerate((0, 50000, 60000)):
+            self.hook("PostToolUseFailure", failure(i), scores, at)
+        self.configure(max_nudges=2)
+        out = self.hook("PostToolUseFailure", failure(9), scores, 87000)
+        self.assertIn("used up", self.text(out))
+        self.assertIn(D._when(T0 + 50000 + DAY), self.text(out))
+
     def test_stored_event_text_is_dropped_after_six_hours_even_without_a_key(self):
         self.hook("UserPromptSubmit", {"session_id": "s", "prompt": "remember the private migration detail"},
                   Scores(0.1), 0)
@@ -551,6 +574,128 @@ class DotEnv(Harness):
         (root / "src").mkdir()
         (root / ".env").write_text("OPENROUTER_API_KEY=root-key\n")
         self.assertEqual(D.find_key("openrouter", {}, root / "src"), "root-key")
+
+
+class Generations(Harness):
+    def settle(self, doc, session, rid, ev, score=None, exc=None, at=0, key_fp="fp"):
+        return D._settle(doc, session, rid, ev, provider="openrouter", key_fp=key_fp, runtime="claude", name="p",
+                         score=score, exc=exc, now=T0 + at, limits=D.load_limits(self.state))
+
+    def reserve(self, doc, session, err, at, key_fp="fp"):
+        ev = {"k": "fail", "key": "Bash", "err": err}
+        rid, reason = D._reserve(doc, session, ev, "openrouter", key_fp, D.load_limits(self.state), T0 + at)
+        self.assertIsNone(reason)
+        return rid, ev
+
+    def test_a_stale_success_neither_lifts_nor_announces_over_a_block_in_force(self):
+        doc, session = D.new_state(), D.new_session(T0)
+        slow, slow_ev = self.reserve(doc, session, "slow", 0)
+        fast, fast_ev = self.reserve(doc, D.new_session(T0), "fast", 1)
+        self.settle(doc, session, fast, fast_ev, exc=D.JevError("auth"), at=2)
+        kind, block = "blocked_auth", next(iter(doc["blocked"].values()))
+        self.assertEqual(session["told"][kind]["ep"], block["id"])
+        session["told"][kind]["delivered"] = True
+        made = self.settle(doc, session, slow, slow_ev, score=0.1, at=3)
+        self.assertEqual(made, [])
+        self.assertIn(kind, session["told"], "the block is still in force: nothing is over")
+        self.assertEqual([m for m in session["outbox"] if m["kind"] == "resume"], [])
+        self.assertEqual(len(doc["blocked"]), 1)
+
+    def test_two_retries_of_an_expired_block_cannot_erase_a_block_the_other_renewed(self):
+        doc = D.new_state()
+        first, second = D.new_session(T0), D.new_session(T0)
+        a, ev_a = self.reserve(doc, first, "a", 0)
+        self.settle(doc, first, a, ev_a, exc=D.JevError("auth"), at=1)
+        later = 7 * HOUR
+        r1, ev1 = self.reserve(doc, first, "r1", later)
+        r2, ev2 = self.reserve(doc, second, "r2", later + 1)
+        self.settle(doc, first, r1, ev1, exc=D.JevError("auth"), at=later + 2)
+        block = next(iter(doc["blocked"].values()))
+        self.assertEqual(block["gen"], 2)
+        self.settle(doc, second, r2, ev2, score=0.1, at=later + 3)
+        self.assertEqual(len(doc["blocked"]), 1, "the retry that started before the renewal cannot clear it")
+
+    def test_a_confirmed_rotation_ends_the_sessions_own_notice_but_leaves_the_old_keys_block(self):
+        doc, session = D.new_state(), D.new_session(T0)
+        a, ev_a = self.reserve(doc, session, "a", 0, key_fp="old")
+        self.settle(doc, session, a, ev_a, exc=D.JevError("auth"), at=1, key_fp="old")
+        session["told"]["blocked_auth"]["delivered"] = True
+        b, ev_b = self.reserve(doc, session, "b", 700, key_fp="new")
+        self.settle(doc, session, b, ev_b, score=0.1, at=701, key_fp="new")
+        self.assertNotIn("blocked_auth", session["told"])
+        self.assertEqual([m["text"] for m in session["outbox"] if m["kind"] == "resume"],
+                         ["Lesson detection resumed for p."])
+        self.assertIn("openrouter:old", doc["blocked"])
+
+    def test_a_superseded_block_kind_leaves_one_recovery_line_not_two(self):
+        doc, session = D.new_state(), D.new_session(T0)
+        a, ev_a = self.reserve(doc, session, "a", 0)
+        self.settle(doc, session, a, ev_a, exc=D.JevError("auth"), at=1)
+        session["told"]["blocked_auth"]["delivered"] = True
+        session["outbox"] = []
+        c, ev_c = self.reserve(doc, session, "c", 7 * HOUR)
+        self.settle(doc, session, c, ev_c, exc=D.JevError("credit"), at=7 * HOUR + 1)
+        self.assertEqual(sorted(session["told"]), ["blocked_credit"])
+        session["told"]["blocked_credit"]["delivered"] = True
+        session["outbox"] = []
+        d, ev_d = self.reserve(doc, session, "d", 14 * HOUR)
+        self.settle(doc, session, d, ev_d, score=0.1, at=14 * HOUR + 1)
+        self.assertEqual(len([m for m in session["outbox"] if m["kind"] == "resume"]), 1)
+        self.assertEqual(session["told"], {})
+
+    def test_reservations_reaped_days_later_age_from_their_own_expiry(self):
+        doc, session = D.new_state(), D.new_session(T0)
+        doc["pending"] = [{"id": str(i), "t": T0, "block": "", "gen": 0} for i in range(3)]
+        rid, reason = D._reserve(doc, session, {"k": "fail", "key": "Bash", "err": "x"}, "openrouter", "fp",
+                                 D.load_limits(self.state), T0 + 3 * DAY)
+        self.assertEqual(reason, None, "the pause those failures earned ended days ago")
+        self.assertIsNotNone(rid)
+        self.assertEqual(doc["paused_until"], T0 + D.STALE_S + D.PAUSE_S)
+
+    def test_reservations_reaped_inside_the_pause_window_still_pause(self):
+        doc, session = D.new_state(), D.new_session(T0)
+        doc["pending"] = [{"id": str(i), "t": T0, "block": "", "gen": 0} for i in range(3)]
+        rid, reason = D._reserve(doc, session, {"k": "fail", "key": "Bash", "err": "x"}, "openrouter", "fp",
+                                 D.load_limits(self.state), T0 + D.STALE_S + 5)
+        self.assertEqual((rid, reason), (None, "paused"))
+
+    def test_a_sessions_missing_key_notice_is_kept_per_provider(self):
+        scores = Scores(0.1)
+        self.hook("PostToolUseFailure", failure(0, "s"), scores, 0, env={})
+        typesafe = D.run("PostToolUseFailure", failure(1, "s"), "typesafe",
+                         env={"TYPESAFE_API_KEY": "ts-" + "7" * 40}, project_dir=self.project, state_dir=self.state,
+                         now=T0 + 10, transport=scores)
+        self.assertNotIn("resumed", self.text(typesafe), "a success with another provider settles nothing here")
+        session = next(iter(self.doc()["sessions"].values()))
+        self.assertIn("no_key:openrouter", session["told"])
+
+
+class Leases(Harness):
+    def unacked(self, payload, at, pending, env=None):
+        return D.run("PostToolUseFailure", payload, "openrouter", env={} if env is None else env,
+                     project_dir=self.project, state_dir=self.state, now=T0 + at, transport=Scores(0.1),
+                     pending_ack=pending)
+
+    def test_a_duplicate_carrier_still_delivers_a_queued_notice_once_its_lease_lapses(self):
+        event = failure(0, "s", tool_use_id="same-call")
+        first = self.unacked(event, 0, [])
+        self.assertIn("no OPENROUTER_API_KEY", self.text(first))
+        self.assertIsNone(self.unacked(event, 1, []), "another carrier inside the lease prints nothing")
+        again = self.unacked(event, D.LEASE_S + 5, [])
+        self.assertIn("no OPENROUTER_API_KEY", self.text(again), "the exact retry of a dead carrier delivers")
+        self.assertEqual(self.doc()["skips"]["duplicate"], 2)
+
+    def test_concurrent_carriers_cannot_both_print_the_same_notice(self):
+        import threading
+        outs = []
+
+        def carrier(i):
+            outs.append(self.unacked(failure(i, "s"), 0, []))
+
+        threads = [threading.Thread(target=carrier, args=(i,)) for i in range(4)]
+        [t.start() for t in threads]
+        [t.join() for t in threads]
+        self.assertEqual(sum("no OPENROUTER_API_KEY" in self.text(o) for o in outs), 1)
 
 
 if __name__ == "__main__":

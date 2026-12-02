@@ -121,6 +121,32 @@ class RepoKey(Tmp):
         self.assertEqual(R.seeded_root(wt / "pkg/a/src"), wt / "pkg" / "a")
         self.assertEqual(R.project_name(wt / "pkg/a/src"), "a")
 
+    def test_a_linked_worktree_of_a_submodule_finds_the_primary_checkout_and_its_markers(self):
+        parent = git_main(self.tmp / "parent")
+        modules = parent / ".git" / "modules" / "sub"
+        modules.mkdir(parents=True)
+        (modules / "config").write_text("[core]\n\tworktree = ../../../sub\n")
+        primary = parent / "sub"
+        seed(primary / "pkg" / "a")
+        (primary / ".git").write_text("gitdir: ../.git/modules/sub\n")
+        meta = modules / "worktrees" / "w"
+        meta.mkdir(parents=True)
+        (meta / "commondir").write_text("../..\n")
+        wt = self.tmp / "sub-wt"
+        (wt / "pkg" / "a" / "src").mkdir(parents=True)
+        (wt / ".git").write_text(f"gitdir: {meta}\n")
+        self.assertEqual(R.main_checkout(wt / "pkg/a/src"), primary / "pkg" / "a")
+        self.assertEqual(R.repo_key(wt / "pkg/a/src"), R.repo_key(primary / "pkg/a"))
+        self.assertEqual(R.seeded_root(wt / "pkg/a/src"), wt / "pkg" / "a")
+
+    def test_a_root_marked_only_by_the_session_start_hook_is_still_found(self):
+        root = self.tmp / "old"
+        (root / ".claude" / "hooks").mkdir(parents=True)
+        (root / ".claude" / "hooks" / "session_start_lessons.py").write_text("")
+        (root / "src").mkdir()
+        self.assertEqual(R.seeded_root(root / "src"), root.resolve())
+        self.assertEqual(R.repo_key(root / "src"), R.repo_key(root))
+
     def test_a_submodule_is_keyed_by_its_own_git_dir(self):
         parent = seed(git_main(self.tmp / "parent"))
         modules = parent / ".git" / "modules" / "sub"
@@ -317,7 +343,7 @@ class CodexContract(unittest.TestCase):
         self.assertEqual(R.session_key("claude", claude.session), R.session_key("claude", R.parse("claude", CLAUDE_FAIL).session))
 
 
-class AntigravityContract(unittest.TestCase):
+class AntigravityContract(Tmp):
     def pre(self, **changes):
         return {**AGY_BASE, "hookEventName": "PreInvocation", "invocationNum": 1, "initialNumSteps": 4,
                 "executionId": "e1", **changes}
@@ -358,8 +384,9 @@ class AntigravityContract(unittest.TestCase):
         many = {"workspacePaths": ["/a", "/b"]}
         self.assertTrue(R.parse("antigravity", self.post(cwd="/elsewhere", **many)).ambiguous)
         picked = R.parse("antigravity", self.post(cwd="/b/src", **many))
-        self.assertEqual((picked.ambiguous, picked.project_dir), (False, "/b"))
+        self.assertEqual((picked.ambiguous, picked.project_dir), (False, "/b/src"))
         self.assertFalse(R.parse("antigravity", self.post()).ambiguous)
+        self.assertTrue(R.parse("antigravity", {k: v for k, v in self.post(**many).items() if k != "cwd"}).ambiguous)
 
     def test_symlinked_workspace_paths_still_match_the_agents_directory(self):
         real = Path(tempfile.mkdtemp()).resolve()
@@ -370,7 +397,7 @@ class AntigravityContract(unittest.TestCase):
         link.symlink_to(real)
         picked = R.parse("antigravity", self.post(cwd=str(real / "a" / "src"),
                                                   workspacePaths=[str(link / "a"), str(link / "b")]))
-        self.assertEqual((picked.ambiguous, picked.project_dir), (False, str(link / "a")))
+        self.assertEqual((picked.ambiguous, picked.project_dir), (False, str(real / "a" / "src")))
 
     def test_a_workspace_path_that_is_not_a_list_is_ignored(self):
         event = R.parse("antigravity", self.post(workspacePaths="/a/b", cwd="/p"))
@@ -384,6 +411,26 @@ class AntigravityContract(unittest.TestCase):
         first, second = R.parse("antigravity", self.pre()), R.parse("antigravity", self.pre(invocationNum=2))
         self.assertNotEqual(R.event_identity(first), R.event_identity(second))
         self.assertEqual(R.event_identity(first), R.event_identity(R.parse("antigravity", self.pre())))
+
+    def test_the_working_directory_inside_a_workspace_picks_the_seeded_sub_root(self):
+        root = git_main(self.tmp / "mono")
+        for sub in ("pkg/a", "pkg/b"):
+            seed(root / sub)
+            (root / sub / "src").mkdir()
+        keys = {}
+        for sub in ("pkg/a", "pkg/b"):
+            payload = {**AGY_BASE, "hookEventName": "PostToolUse", "workspacePaths": [str(root)],
+                       "cwd": str(root / sub / "src"), "toolCall": {"id": "t", "name": "run_command", "args": {}}}
+            project = R.project_dir("antigravity", payload, {})
+            keys[sub] = R.repo_key(project)
+            self.assertEqual(project, str(root / sub / "src"))
+        self.assertNotEqual(keys["pkg/a"], keys["pkg/b"])
+        self.assertNotEqual(keys["pkg/a"], R.repo_key(root))
+        two = {"workspacePaths": [str(root), str(self.tmp / "other")], "cwd": str(root / "pkg/a/src")}
+        self.assertEqual(R.project_dir("antigravity", {**AGY_BASE, **two}, {}), str(root / "pkg/a/src"))
+
+    def test_the_runtime_states_a_contract_version_the_detector_can_check(self):
+        self.assertEqual(R.CONTRACT, 2)
 
     def test_unknown_events_are_ignored(self):
         self.assertIsNone(R.parse("antigravity", {**AGY_BASE, "hookEventName": "PostInvocation"}))

@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -70,6 +71,23 @@ class SeedJevTests(unittest.TestCase):
         self.assertTrue((self.root / "docs/lessons.md").exists())
         self.assertIn("passed", out)
         self.probe.assert_not_called()
+
+    def test_enabling_the_detector_installs_its_runtime_module_and_verifies_the_pair(self):
+        checked = []
+        real = S.verify_detector
+
+        def recording(lay):
+            checked.append(lay.detector)
+            return real(lay)
+
+        with mock.patch.object(S, "verify_detector", recording):
+            rc, out = self.seed("--seed", "--jev-provider", "openrouter", env={"OPENROUTER_API_KEY": KEY})
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(checked, [HOOK_REL])
+        self.assertTrue((self.root / ".claude/hooks/lessons_runtime.py").is_file())
+        proc = subprocess.run([sys.executable, "-I", str(self.root / HOOK_REL), "--check"], capture_output=True,
+                              text=True, timeout=30)
+        self.assertEqual((proc.returncode, proc.stdout.strip()), (0, "ok"), proc.stderr)
 
     def test_dry_run_with_a_provider_writes_nothing_and_calls_nothing(self):
         rc, out = self.seed("--dry-run", "--jev-provider", "openrouter", env={"OPENROUTER_API_KEY": KEY})

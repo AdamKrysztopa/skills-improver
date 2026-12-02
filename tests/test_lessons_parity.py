@@ -104,7 +104,7 @@ class Parity(unittest.TestCase):
         codex, replies = self.play("codex", self.envelopes()["codex"])
         self.assertEqual(codex[0], claude[0], "the same correction is scored identically")
         self.assertEqual(len(codex), 2, "the failing command made no call")
-        self.assertEqual([e["k"] for e in codex[1]["state"]["events"]], ["prompt", "ok", "prompt"])
+        self.assertEqual([e["k"] for e in codex[1]["state"]["events"]], ["prompt", "ran", "prompt"])
         self.assertEqual([r for r in replies if r], [])
 
     def test_each_runtime_gets_its_own_reply_shape(self):
@@ -164,7 +164,7 @@ class EntryPoint(unittest.TestCase):
         state = json.loads(next((self.tmp / "xdg").rglob("jev-state.json")).read_text())
         (session,) = state["sessions"].values()
         self.assertEqual(session["outbox"], [])
-        self.assertTrue(session["told"]["no_key"]["delivered"])
+        self.assertTrue(session["told"]["no_key:openrouter"]["delivered"])
 
     def test_antigravity_always_prints_valid_json(self):
         cases = (

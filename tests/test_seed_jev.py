@@ -19,6 +19,8 @@ import time
 import unittest
 from unittest import mock
 
+from lessons_env import isolate
+
 SKILL = Path(__file__).resolve().parent.parent / "plugins" / "skill-improver" / "skills" / "skill-improver"
 _spec = importlib.util.spec_from_file_location("seed_lessons", SKILL / "scripts" / "seed_lessons.py")
 S = importlib.util.module_from_spec(_spec)
@@ -42,9 +44,7 @@ class SeedJevTests(unittest.TestCase):
         net = mock.patch.object(DETECT._OPENER, "open", side_effect=AssertionError("network used"))
         net.start()
         self.addCleanup(net.stop)
-        home = mock.patch.object(S, "USER_CLAUDE_DIR", self.root.parent / "no-such-home")
-        home.start()
-        self.addCleanup(home.stop)
+        self.paths = isolate(self, S)
         self.probe = mock.Mock()
         p = mock.patch.object(S, "jev_probe", self.probe)
         p.start()

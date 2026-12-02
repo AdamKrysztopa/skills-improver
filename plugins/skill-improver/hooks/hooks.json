@@ -1,0 +1,72 @@
+{
+  "description": "Lessons Loop: sends Claude Code events to the project's own detector and SessionStart hook. Does nothing in a project that has not installed the loop and chosen a detector provider.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/skills/skill-improver/assets/lessons-loop/dispatch/lessons_dispatch.py\" claude || true",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/skills/skill-improver/assets/lessons-loop/dispatch/lessons_dispatch.py\" claude || true",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/skills/skill-improver/assets/lessons-loop/dispatch/lessons_dispatch.py\" claude || true",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Bash|Edit|Write|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/skills/skill-improver/assets/lessons-loop/dispatch/lessons_dispatch.py\" claude || true",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/skills/skill-improver/assets/lessons-loop/dispatch/lessons_dispatch.py\" claude || true",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/skills/skill-improver/assets/lessons-loop/dispatch/lessons_dispatch.py\" claude || true",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

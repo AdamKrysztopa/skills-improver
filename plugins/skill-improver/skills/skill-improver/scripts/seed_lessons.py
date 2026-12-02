@@ -3,14 +3,21 @@
 
 Six artefacts — a queue, an archive, a SessionStart hook, a graph checker, and
 two skills — adapted to the host project's directory conventions. Optionally a
-seventh: Jev-assisted lesson detection (see --jev-provider).
+seventh: lesson detection through a decision-model provider, for Claude Code, Codex
+and Antigravity (see --detector-provider).
 
-    python3 seed_lessons.py --dry-run            # print the plan, change nothing
+    python3 seed_lessons.py --dry-run            # print the plan and a per-runtime table, change nothing
     python3 seed_lessons.py --seed               # install a native archive and empty queue
     python3 seed_lessons.py --seed-from-session  # install with an empty queue, to be
                                                  # populated from the session transcript
     python3 seed_lessons.py --upgrade            # refresh the machinery and activate native mode when compatible
-    python3 seed_lessons.py --seed --jev-provider openrouter   # + Jev-assisted detection
+    python3 seed_lessons.py --seed --detector-provider openrouter   # + lesson detection (alias --jev-provider)
+    python3 seed_lessons.py --list-models        # OpenRouter's decision models with prices
+    python3 seed_lessons.py --uninstall-user-hooks   # remove the Codex/Antigravity registrations it added
+
+Consent (provider, model, runtimes) is recorded outside the repository, in the XDG state directory. Claude
+Code's hooks come from the plugin when it is active, else from .claude/settings.local.json. Codex and
+Antigravity get one stable dispatcher registered in their user-wide hooks files; --no-user-hooks skips it.
 
 The queue and the archive are DATA. They are created when absent and never
 overwritten, not even by --upgrade: a half-migrated loop that silently drops the
@@ -26,7 +33,7 @@ from contextlib import contextmanager
 import hashlib
 import shlex
 import ast
-from copy import copy
+from copy import copy, deepcopy
 import functools
 import importlib.util
 import inspect
@@ -63,8 +70,8 @@ CHECKPOINT_HINTS = (
     "pull request", "contributing", "when you are done", "acceptance",
 )
 
-JEV_PROVIDERS = ("openrouter", "typesafe")
-JEV_LABEL = {"openrouter": "OpenRouter", "typesafe": "TypeSafe (direct)"}
+JEV_PROVIDERS = ("openrouter", "typesafe", "openai", "gemini")
+JEV_LABEL = {"openrouter": "OpenRouter", "typesafe": "TypeSafe (direct)", "openai": "OpenAI", "gemini": "Gemini"}
 JEV_STATUS = {
     "credit": "key found, but the account has no credit — detection stays paused and warns once",
     "auth": "key found, but the provider rejected it — detection stays paused and warns once",
@@ -324,7 +331,8 @@ def planned_files(lay: Layout, empty_queue: bool, *, with_jev: bool = False) -> 
          "role": "the part that removes remembering",
          "legacy": ["legacy/hooks/session_start_lessons.v1.3.1.py",
                     "legacy/hooks/session_start_lessons.v1.4.0.py",
-                    "legacy/hooks/session_start_lessons.v1.4.2.py"],
+                    "legacy/hooks/session_start_lessons.v1.4.2.py",
+                    "legacy/hooks/session_start_lessons.v1.5.1.py"],
          "couples": f"{lay.tests}/test_lessons_loop.py",
          "constants": {"SCRIPTS_REL": lay.scripts, "ARCHIVE_REL": lay.archive,
                        "QUEUE_REL": lay.queue}},
@@ -862,8 +870,8 @@ def _strip_detector(hooks: dict) -> None:
             del hooks[event]
 
 
-def _is_registered(hooks: dict, command: str) -> bool:
-    for event, matcher in load_detector().EVENTS:
+def _is_registered(hooks: dict, command: str, events=None) -> bool:
+    for event, matcher in (events or load_detector().EVENTS):
         found = any(g.get("matcher") == matcher and any(h.get("command") == command for h in g.get("hooks", []))
                     for g in hooks.get(event, []))
         if not found:
@@ -871,7 +879,7 @@ def _is_registered(hooks: dict, command: str) -> bool:
     return True
 
 
-def jev_settings_action(lay: Layout, provider: str) -> tuple[str, dict]:
+def jev_settings_action(lay: Layout, provider: str, include_reply: bool = False) -> tuple[str, dict]:
     """Return (verdict, merged-settings) for .claude/settings.local.json, writing nothing.
 
     Opt-in lives in this personal, git-ignored file so that no commit can enable external
@@ -889,7 +897,9 @@ def jev_settings_action(lay: Layout, provider: str) -> tuple[str, dict]:
         return ("REFUSED (tracked by git — a registration here would be shared with teammates; "
                 "untrack the file or register by hand)", {})
     command = jev_command(lay, provider)
-    if provider != "off" and _is_registered(hooks, command):
+    events = local_events(include_reply)
+    stale_stop = not include_reply and any(_ours(h) for g in hooks.get("Stop", []) for h in g.get("hooks", []))
+    if provider != "off" and _is_registered(hooks, command, events) and not stale_stop:
         return ("already registered", settings)
     had_any = any(_ours(h) for groups in hooks.values() for g in groups for h in g.get("hooks", []))
     _strip_detector(hooks)
@@ -897,7 +907,7 @@ def jev_settings_action(lay: Layout, provider: str) -> tuple[str, dict]:
         if not hooks:
             del settings["hooks"]
         return ("remove Jev hooks" if had_any else "not registered", settings)
-    for event, matcher in load_detector().EVENTS:
+    for event, matcher in events:
         group = {"hooks": [{"type": "command", "command": command, "timeout": 5}]}
         if matcher:
             group = {"matcher": matcher, **group}
@@ -926,9 +936,20 @@ def jev_state(lay: Layout) -> tuple[str, str | None]:
     return ("off", None) if (lay.root / lay.detector).exists() else ("absent", None)
 
 
+def detector_state(lay: Layout) -> tuple[str, str | None]:
+    """("enabled", provider), ("off", None) or ("absent", None), from the project's config first and then
+    from a pre-1.6 registration in settings.local.json."""
+    provider = (read_config(lay.root) or {}).get("provider")
+    if provider in JEV_PROVIDERS:
+        return ("enabled", provider)
+    if provider == "off":
+        return ("off", None)
+    return jev_state(lay)
+
+
 def report_jev_state(lay: Layout) -> None:
-    """The Jev status of an existing loop when the run was not asked to change it."""
-    state, provider = jev_state(lay)
+    """The detector status of an existing loop when the run was not asked to change it."""
+    state, provider = detector_state(lay)
     label = "JEV-ASSISTED LESSON DETECTION"
     if state == "enabled":
         print(f"\n{label}: enabled ({provider}) — unchanged by this run.")
@@ -937,11 +958,9 @@ def report_jev_state(lay: Layout) -> None:
     lead = ("installed but not registered (off)" if state == "off"
             else "not enabled — projects seeded before v1.3 have no Jev registration; that is their normal state")
     print(f"\n{label}: {lead}. Nothing is sent anywhere, and this run did not change that.")
-    keys = []
-    for name in JEV_PROVIDERS:
-        key, source = find_jev_key(name, lay.root)
-        keys.append(f"{name}: key " + (f"found ({source})" if key else "not found"))
-    print(f"  Enable it explicitly with --jev-provider openrouter|typesafe ({'; '.join(keys)}).")
+    print("  Enable it explicitly with --detector-provider (alias --jev-provider) "
+          f"{'|'.join(JEV_PROVIDERS)}.")
+    report_proposals(lay)
 
 
 def _git(root: Path, *args: str) -> subprocess.CompletedProcess | None:
@@ -987,17 +1006,17 @@ def dotenv_unignored(root: Path) -> bool:
     return proc.returncode == 1
 
 
-def report_jev(lay: Layout, provider: str, verdict: str, *, dry_run: bool) -> None:
+def report_jev(lay: Layout, provider: str, verdict: str, *, dry_run: bool, mode: str = "local") -> None:
     """The Jev report, or a plain statement that it could not be enabled."""
     if verdict.startswith(("UNPARSEABLE", "REFUSED")):
         if provider != "off":
             print("\nJev-assisted lesson detection is NOT enabled (see above). "
                   "The base lessons loop is installed and unaffected.")
         return
-    jev_report(lay, provider, dry_run=dry_run)
+    jev_report(lay, provider, dry_run=dry_run, mode=mode)
 
 
-def jev_report(lay: Layout, provider: str, *, dry_run: bool) -> None:
+def jev_report(lay: Layout, provider: str, *, dry_run: bool, mode: str = "local") -> None:
     """Say plainly what is and is not active. A Jev problem never changes the exit code."""
     if provider == "off":
         print("\nJEV-ASSISTED LESSON DETECTION: off (its hooks are unregistered; nothing is sent anywhere).")
@@ -1024,7 +1043,8 @@ def jev_report(lay: Layout, provider: str, *, dry_run: bool) -> None:
          f"missing — set {name} (shell profile, or a git-ignored .env in the project); "
          "detection stays inactive until it is found"),
         ("Connectivity", status),
-        ("Registration", f"{LOCAL_SETTINGS} (personal, git-ignored by Claude Code)"),
+        ("Registration", f"{LOCAL_SETTINGS} (personal, git-ignored by Claude Code)" if mode == "local" else
+         "the skill-improver plugin's hooks; consent is in the project's detector config (outside the repository)"),
         ("Health", f"python3 {lay.detector} --status --probe (run from the project root)"),
     ]
     print("\nJEV-ASSISTED LESSON DETECTION (optional — Jev scores a compact window; Claude writes the lesson)")
@@ -1033,6 +1053,529 @@ def jev_report(lay: Layout, provider: str, *, dry_run: bool) -> None:
     if key and source == ".env" and dotenv_unignored(lay.root):
         print("  !! .env holds the key and is not git-ignored — add it to .gitignore.")
     print("Base lessons loop installed successfully — nothing above affects it.")
+
+
+# --- 1.6: consent, Claude Code plugin hooks, Codex and Antigravity ---------------
+
+RUNTIME_NAMES = ("claude", "codex", "antigravity")
+DISPATCH_SOURCE = ASSETS / "dispatch" / "lessons_dispatch.py"
+RUNTIME_SOURCE = ASSETS / "hooks" / "lessons_runtime.py"
+USER_SKILL_SOURCE = ASSETS / "user-skills" / "lessons-loop" / "SKILL.md"
+USER_SKILL_NAME = "lessons-loop"
+USER_SKILL_MARK = "<!-- installed by skill-improver: seed_lessons.py --user-skills -->"
+OURS = "skill-improver/lessons_dispatch.py"
+CODEX_COMMAND = "python3 ~/.local/share/skill-improver/lessons_dispatch.py codex"
+AGY_COMMAND = "python3 ~/.local/share/skill-improver/lessons_dispatch.py antigravity"
+AGY_KEY = "skill-improver"
+HOOK_TIMEOUT_S = 10
+USER_LOCK_WAIT_S = 5
+CODEX_EVENTS = ("SessionStart", "UserPromptSubmit", "PostToolUse", "Stop")
+AGY_EVENTS = ("SessionStart", "PreInvocation", "PostToolUse", "Stop")
+CONFIG_VERSION = 1
+BINARIES = {"claude": "claude", "codex": "codex", "antigravity": "agy"}
+PROPOSED_MODELS = {
+    "openrouter": "jev-1.13 (calibrated; other decision models: --list-models)",
+    "typesafe": "jev-1.13.0 (calibrated)",
+    "openai": "gpt-6-luna (threshold 0.6, not calibrated)",
+    "gemini": "gemini-decision-1 (threshold 0.6, not calibrated)",
+}
+
+
+class UserDirs:
+    """Where Codex and Antigravity keep their user-wide hooks and skills, and where the dispatcher lives."""
+
+    def __init__(self):
+        home = Path.home()
+        self.codex = Path(os.environ.get("CODEX_HOME") or home / ".codex")
+        self.gemini = home / ".gemini" / "config"
+        self.data = home / ".local" / "share" / "skill-improver"
+        self.dispatcher = self.data / "lessons_dispatch.py"
+        self.runtime_copy = self.data / "lessons_runtime.py"
+        self.hooks = {"codex": self.codex / "hooks.json", "antigravity": self.gemini / "hooks.json"}
+        self.skills = {"codex": home / ".agents" / "skills" / USER_SKILL_NAME / "SKILL.md",
+                       "antigravity": self.gemini / "skills" / USER_SKILL_NAME / "SKILL.md"}
+        self.anchors = {"claude": USER_CLAUDE_DIR, "codex": self.codex, "antigravity": self.gemini}
+
+
+def tool_available(runtime: str, dirs: UserDirs) -> bool:
+    return bool(shutil.which(BINARIES[runtime])) or dirs.anchors[runtime].is_dir()
+
+
+def ask_codex(cwd: Path) -> list:
+    return load_detector()._codex_hooks_list(cwd)
+
+
+def claude_plugin() -> dict | None:
+    return load_detector().claude_plugin(USER_CLAUDE_DIR)
+
+
+def parse_runtimes(text: str | None) -> set | None:
+    if text is None:
+        return None
+    names = {part.strip() for part in text.split(",") if part.strip()}
+    if names == {"all"}:
+        return set(RUNTIME_NAMES)
+    unknown = names - set(RUNTIME_NAMES)
+    if unknown or not names:
+        raise ValueError(f"--runtimes takes all or a list of {', '.join(RUNTIME_NAMES)}; got {text!r}")
+    return names
+
+
+def local_events(include_reply: bool) -> tuple:
+    return (*load_detector().EVENTS, *((("Stop", None),) if include_reply else ()))
+
+
+# consent ---------------------------------------------------------------------
+
+def config_path(root: Path) -> Path:
+    return load_detector().R.state_dir(root) / "config.json"
+
+
+def read_config(root: Path) -> dict | None:
+    try:
+        data = json.loads(config_path(root).read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def planned_config(args, effective: str | None, existing: dict | None) -> dict | None:
+    """The config.json the project should end up with, or None when the existing one already is it.
+
+    A project that has chosen no provider records nothing, unless the owner asked for the user-wide
+    hooks: the dispatcher acts only on a project with a config, so that config (without a provider, which
+    allows no detection) is the owner's consent to the session-start text in Codex and Antigravity.
+    """
+    det = load_detector()
+    if effective is None and not args.user_hooks:
+        return None
+    cfg = dict(existing or {})
+    previous = cfg.get("provider")
+    cfg["v"] = CONFIG_VERSION
+    if effective is not None:
+        cfg["provider"] = effective
+    if effective not in (None, "off"):
+        if args.detector_model:
+            cfg["model"] = args.detector_model
+        elif previous != effective or not cfg.get("model"):
+            cfg["model"] = det.P.REGISTRY[effective]["default_model"]
+    if args.include_reply is not None:
+        cfg["include_reply"] = args.include_reply
+    cfg.setdefault("include_reply", False)
+    cfg.setdefault("max_calls", det.MAX_CALLS)
+    cfg.setdefault("max_nudges", det.MAX_NUDGES)
+    runtimes = dict(cfg["runtimes"]) if isinstance(cfg.get("runtimes"), dict) else {}
+    chosen = parse_runtimes(args.runtimes)
+    for name in RUNTIME_NAMES:
+        runtimes[name] = (name in chosen) if chosen is not None else runtimes.get(name) is not False
+    cfg["runtimes"] = runtimes
+    return cfg if cfg != existing else None
+
+
+def write_config(journal: Journal, root: Path, cfg: dict) -> Path:
+    path = config_path(root)
+    load_detector().R.ensure_private_dir(path.parent)
+    journal.write(path, json.dumps(cfg, indent=2, sort_keys=True) + "\n", backup=False, mode=0o600,
+                  expected=existing_bytes(path))
+    return path
+
+
+# user-wide hooks -------------------------------------------------------------
+
+def read_hooks_file(path: Path):
+    """(data, problem, raw): `data` is {} for an absent file; `problem` says why a file cannot be merged into."""
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return {}, None, None
+    except OSError as exc:
+        return None, f"cannot be read ({exc})", None
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError) as exc:
+        return None, f"is not valid JSON ({exc})", raw
+    if not isinstance(data, dict):
+        return None, "does not hold a JSON object", raw
+    return data, None, raw
+
+
+def _handler(command: str) -> dict:
+    return {"type": "command", "command": command, "timeout": HOOK_TIMEOUT_S}
+
+
+def _is_ours(hook) -> bool:
+    return isinstance(hook, dict) and OURS in str(hook.get("command", ""))
+
+
+def plan_codex_hooks(data: dict, *, install: bool):
+    """(events changed, merged document). Raises ValueError for a shape that is not merged into."""
+    hooks = data.get("hooks", {})
+    if not isinstance(hooks, dict):
+        raise ValueError('"hooks" is not an object')
+    for event, groups in hooks.items():
+        if not isinstance(groups, list) or not all(
+                isinstance(g, dict) and isinstance(g.get("hooks", []), list) for g in groups):
+            raise ValueError(f'"hooks.{event}" is not a list of hook groups')
+    merged = deepcopy(data)
+    hooks, changed = merged.get("hooks", {}), []
+    if install:
+        hooks = merged.setdefault("hooks", {})
+        for event in CODEX_EVENTS:
+            groups = hooks.setdefault(event, [])
+            ours = [h for g in groups for h in g.get("hooks", []) if _is_ours(h)]
+            if any(h.get("command") == CODEX_COMMAND for h in ours):
+                continue
+            if ours:
+                for hook in ours:
+                    hook["command"] = CODEX_COMMAND
+            else:
+                groups.append({"hooks": [_handler(CODEX_COMMAND)]})
+            changed.append(event)
+        return changed, merged
+    for event in list(hooks):
+        kept = []
+        for group in hooks[event]:
+            inner = group.get("hooks", [])
+            if any(_is_ours(h) for h in inner):
+                changed.append(event)
+                left = [h for h in inner if not _is_ours(h)]
+                if left:
+                    kept.append({**group, "hooks": left})
+                continue
+            kept.append(group)
+        if kept:
+            hooks[event] = kept
+        else:
+            del hooks[event]
+    return sorted(set(changed)), merged
+
+
+def agy_entry(existing) -> dict:
+    handler = _handler(AGY_COMMAND)
+    entry = {"SessionStart": [dict(handler)], "PreInvocation": [dict(handler)],
+             "PostToolUse": [{"matcher": "*", "hooks": [dict(handler)]}], "Stop": [dict(handler)]}
+    if isinstance(existing, dict) and "enabled" in existing:
+        entry = {"enabled": existing["enabled"], **entry}
+    return entry
+
+
+def plan_agy_hooks(data: dict, *, install: bool):
+    existing = data.get(AGY_KEY)
+    if existing is not None and not isinstance(existing, dict):
+        raise ValueError(f'"{AGY_KEY}" is not an object')
+    merged = deepcopy(data)
+    if install:
+        desired = agy_entry(existing)
+        if existing == desired:
+            return [], merged
+        merged[AGY_KEY] = desired
+        return list(AGY_EVENTS), merged
+    if existing is None:
+        return [], merged
+    del merged[AGY_KEY]
+    return list(AGY_EVENTS), merged
+
+
+def registered_user_events(runtime: str, dirs: UserDirs) -> list:
+    """Events at which the dispatcher is registered for `runtime`, or None when the file cannot be read."""
+    data, problem, _ = read_hooks_file(dirs.hooks[runtime])
+    if problem:
+        return None
+    try:
+        if runtime == "codex":
+            found = {event for event, groups in data.get("hooks", {}).items()
+                     for g in groups for h in g.get("hooks", []) if _is_ours(h)}
+            return [e for e in CODEX_EVENTS if e in found]
+        entry = data.get(AGY_KEY)
+        return [e for e in AGY_EVENTS if e in entry] if isinstance(entry, dict) else []
+    except (AttributeError, TypeError):
+        return None
+
+
+@contextmanager
+def user_lock(dirs: UserDirs):
+    """One installer at a time edits the user-wide files; yields False when it cannot be had."""
+    try:
+        import fcntl
+        dirs.data.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(dirs.data / ".lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    except (ImportError, OSError):
+        yield False
+        return
+    try:
+        deadline = time.monotonic() + USER_LOCK_WAIT_S
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    yield False
+                    return
+                time.sleep(0.05)
+        yield True
+    finally:
+        os.close(fd)
+
+
+def dispatcher_text() -> str:
+    return DISPATCH_SOURCE.read_text(encoding="utf-8")
+
+
+def user_skill_text() -> str:
+    return USER_SKILL_SOURCE.read_text(encoding="utf-8").replace("@@SEED_SCRIPT@@", str(Path(__file__).resolve()))
+
+
+def user_side_plan(dirs: UserDirs, runtimes: list, *, install: bool) -> dict:
+    """What the user-wide step would do for each runtime in `runtimes`, as data: nothing is written.
+
+    Each runtime maps to {hooks, skill, problem}. `hooks` is (events changed, merged, raw), `skill` is
+    "create" | "refresh" | "current" | "keep" | None, `problem` explains a file that is left alone.
+    """
+    plan = {}
+    for name in runtimes:
+        row = {"hooks": ([], None, None), "skill": None, "problem": None}
+        data, problem, raw = read_hooks_file(dirs.hooks[name])
+        if problem:
+            row["problem"] = f"{dirs.hooks[name]} {problem}"
+        else:
+            try:
+                planner = plan_codex_hooks if name == "codex" else plan_agy_hooks
+                changed, merged = planner(data, install=install)
+                row["hooks"] = (changed, merged if changed else None, raw)
+            except ValueError as exc:
+                row["problem"] = f"{dirs.hooks[name]}: {exc}"
+        skill = dirs.skills[name]
+        found = existing_bytes(skill)
+        if install:
+            wanted = user_skill_text()
+            row["skill"] = ("create" if found is None else "keep" if USER_SKILL_MARK.encode() not in found
+                            else "current" if found == wanted.encode("utf-8") else "refresh")
+        else:
+            row["skill"] = "remove" if found is not None and USER_SKILL_MARK.encode() in found else None
+        plan[name] = row
+    return plan
+
+
+def apply_user_side(journal: Journal, dirs: UserDirs, plan: dict, *, install: bool, hooks: bool = True,
+                    skills: bool = True) -> list:
+    """Write the planned user-wide changes; returns lines for the report. A file that cannot be written is
+    reported and left as it was, because the base loop must not depend on a tool's private config."""
+    lines = []
+    if install and hooks:
+        for path, wanted, mode in ((dirs.runtime_copy, RUNTIME_SOURCE.read_text(encoding="utf-8"), 0o644),
+                                   (dirs.dispatcher, dispatcher_text(), 0o755)):
+            found = existing_bytes(path)
+            if found == wanted.encode("utf-8"):
+                continue
+            try:
+                journal.write(path, wanted, backup=False, mode=mode, expected=found)
+                lines.append(f"{path} ({'created' if found is None else 'updated'})")
+            except OSError as exc:
+                lines.append(f"!! {path} could not be written ({exc}); Codex and Antigravity hooks stay off")
+                return lines
+    for name, row in plan.items():
+        changed, merged, raw = row["hooks"]
+        if not hooks:
+            pass
+        elif row["problem"]:
+            lines.append(f"!! {row['problem']} — not touched; add the {name} entry by hand "
+                         f"(`python3 ~/.local/share/skill-improver/lessons_dispatch.py {name}`)")
+        elif merged is not None:
+            try:
+                journal.write(dirs.hooks[name], json.dumps(merged, indent=2, ensure_ascii=False) + "\n", expected=raw)
+                lines.append(f"{dirs.hooks[name]} ({'registered' if install else 'removed'}: {', '.join(changed)})")
+            except OSError as exc:
+                lines.append(f"!! {dirs.hooks[name]} could not be written ({exc})")
+        skill = dirs.skills[name]
+        if skills and row["skill"] in ("create", "refresh"):
+            try:
+                journal.write(skill, user_skill_text(), backup=False, expected=existing_bytes(skill))
+                lines.append(f"{skill} ({'created' if row['skill'] == 'create' else 'refreshed'})")
+            except OSError as exc:
+                lines.append(f"!! {skill} could not be written ({exc})")
+        elif row["skill"] == "remove":
+            try:
+                skill.unlink()
+                skill.parent.rmdir()
+                lines.append(f"{skill} (removed)")
+            except OSError:
+                pass
+    return lines
+
+
+def verify_dispatcher(dirs: UserDirs) -> list:
+    """Run the installed dispatcher on an empty payload for each runtime: it must exit 0 and, for
+    Antigravity, print valid JSON. Returns why not, one line per cause."""
+    causes = []
+    for runtime in RUNTIME_NAMES[1:]:
+        try:
+            proc = subprocess.run([sys.executable, "-I", str(dirs.dispatcher), runtime], input=b"{}",
+                                  capture_output=True, timeout=15, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+            if proc.returncode or (runtime == "antigravity" and not isinstance(json.loads(proc.stdout), dict)):
+                raise ValueError(f"exit {proc.returncode}")
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            causes.append(f"the installed dispatcher {dirs.dispatcher} failed its {runtime} check ({exc})")
+    return causes
+
+
+def uninstall_user_side(dirs: UserDirs) -> tuple:
+    """Remove the dispatcher registrations, the user skills and the dispatcher file, and nothing else.
+
+    Returns (report lines, exit code). A hooks file that cannot be merged into is left as it is.
+    """
+    journal, lines, code = Journal(), [], 0
+    with user_lock(dirs) as locked_ok:
+        if not locked_ok:
+            return (["!! another install is editing the user-wide hooks; try again"], 1)
+        plan = user_side_plan(dirs, list(RUNTIME_NAMES[1:]), install=False)
+        try:
+            lines = apply_user_side(journal, dirs, plan, install=False, skills=True)
+            for owned in (dirs.dispatcher, dirs.runtime_copy):
+                if existing_bytes(owned) is not None:
+                    owned.unlink()
+                    lines.append(f"{owned} (removed)")
+        except OSError as exc:
+            journal.rollback()
+            return ([f"could not finish: {exc}"], 1)
+    for leftover in (dirs.data / ".lock", dirs.data):
+        try:
+            leftover.unlink() if leftover.is_file() else leftover.rmdir()
+        except OSError:
+            pass
+    code = int(any(line.startswith("!!") for line in lines))
+    return (lines or ["nothing of ours is registered"], code)
+
+
+# Claude Code -----------------------------------------------------------------
+
+def claude_mode(args, plugin) -> str:
+    """"plugin" when Claude Code runs the loop's hooks from the installed plugin, else "local"."""
+    return "local" if args.claude_local_hooks or plugin is None else "plugin"
+
+
+# reporting -------------------------------------------------------------------
+
+def visible_keys(lay: Layout) -> dict:
+    """{runtime: [key variable names visible there]}: presence only, never a value."""
+    det = load_detector()
+    claude_env = settings_env(lay.root)
+    main = det.R.main_checkout(lay.root)
+    places = [("worktree .env", lay.root)] + ([("main-checkout .env", main)] if main else [])
+    rows = det.P.discover_keys(dict(os.environ), places, claude_env)
+    return {name: [r["name"] for r in rows if r["visible"] and any(
+        name == "claude" or not s["claude_code_only"] for s in r["sources"])] for name in RUNTIME_NAMES}
+
+
+def duplicates_of(lay: Layout, dirs: UserDirs) -> list:
+    return load_detector().find_duplicates(lay.root, codex_home=dirs.codex, gemini_dir=dirs.gemini,
+                                           claude_dir=USER_CLAUDE_DIR)
+
+
+def codex_trust_text(lay: Layout, dirs: UserDirs, registered: bool) -> str:
+    if not registered:
+        return "n/a (not registered)"
+    asked = ask_codex if tool_available("codex", dirs) else None
+    found = load_detector().codex_trust(lay.root, asked, dirs.codex / "config.toml")
+    return found["status"]
+
+
+def runtime_rows(lay: Layout, ctx: dict) -> list:
+    """One row per runtime: availability, what is registered now and what this run would leave, trust, keys,
+    duplicates and the owner's next step. `ctx` carries the decisions already made for this run."""
+    dirs, keys, dup = ctx["dirs"], visible_keys(lay), duplicates_of(lay, ctx["dirs"])
+    plugin, mode, effective = ctx["plugin"], ctx["mode"], ctx["effective"]
+    rows = []
+    for name in RUNTIME_NAMES:
+        row = {"runtime": name, "available": tool_available(name, dirs), "keys": keys[name],
+               "duplicates": [d for d in dup if d["runtime"] == name], "trust": None, "action": ""}
+        if name == "claude":
+            local = ctx["local_registered"]
+            row["current"] = ("plugin hooks " + plugin["version"] if plugin else "no plugin hooks") + (
+                f"; local registration ({local})" if local else "")
+            if effective in (None,):
+                row["proposed"] = "no change (no provider chosen)"
+            elif effective == "off":
+                row["proposed"] = "detection off in config; local registration removed" if local else "detection off in config"
+            elif mode == "plugin":
+                row["proposed"] = "plugin hooks run the loop" + ("; local registration removed" if local else "")
+            else:
+                row["proposed"] = f"local registration in {LOCAL_SETTINGS} ({effective})"
+                if plugin is None:
+                    row["action"] = ("install or enable the skill-improver plugin (1.6 or later) to use plugin hooks "
+                                     "instead of per-project registrations")
+        else:
+            current = registered_user_events(name, dirs)
+            row["current"] = ("unreadable hooks file" if current is None else
+                              f"dispatcher at {', '.join(current)}" if current else "dispatcher not registered")
+            if not ctx["user_hooks"]:
+                row["proposed"] = "no change (--no-user-hooks)" if ctx["no_user_hooks"] else "no change"
+            elif not row["available"]:
+                row["proposed"] = "no change (tool not found)"
+            elif not ctx["runtimes_on"].get(name, True):
+                row["proposed"] = f"no change ({name} is switched off for this project)"
+            else:
+                row["proposed"] = "register the dispatcher" if not current or len(current) < len(
+                    CODEX_EVENTS if name == "codex" else AGY_EVENTS) else "no change"
+            if name == "codex":
+                row["trust"] = codex_trust_text(lay, dirs, bool(current))
+                if (current or row["proposed"].startswith("register")) and row["trust"] != "trusted":
+                    row["action"] = "open /hooks in Codex and trust the lessons-loop hooks once"
+        rows.append(row)
+    return rows
+
+
+def print_runtime_rows(rows: list, heading: str) -> None:
+    print(f"\n{heading}")
+    for row in rows:
+        print(f"  {row['runtime']:<12} {'available' if row['available'] else 'not found'} · {row['current']} "
+              f"-> {row['proposed']}")
+        if row["trust"]:
+            print(f"  {'':<12} trust: {row['trust']}")
+        print(f"  {'':<12} keys visible here: {', '.join(row['keys']) or 'none'}")
+        for item in row["duplicates"]:
+            print(f"  {'':<12} duplicate: {item['what']} in {item['where']}")
+            print(f"  {'':<12} remove: {item['step']}")
+        if row["action"]:
+            print(f"  {'':<12} owner: {row['action']}")
+
+
+def report_proposals(lay: Layout) -> None:
+    """The providers whose key is visible, with the model each would use. Nothing is chosen or written."""
+    det = load_detector()
+    keys = visible_keys(lay)
+    seen = {name for names in keys.values() for name in names}
+    print("\nDETECTOR PROVIDER — not chosen, so nothing is sent anywhere and this run changed nothing.")
+    shown = [p for p in JEV_PROVIDERS if seen & set(det.P.REGISTRY[p]["env_vars"])]
+    print("  keys visible (presence only): " + (", ".join(sorted(seen)) or "none"))
+    for provider in shown or JEV_PROVIDERS:
+        marker = "" if provider in shown else "   (no key visible)"
+        print(f"  {provider:<11} model {PROPOSED_MODELS[provider]}{marker}")
+    print("  Pick one with --detector-provider <provider> [--detector-model <id>] "
+          "[--include-reply] [--runtimes claude,codex,antigravity]; --list-models shows OpenRouter's decision models.")
+
+
+def fetch_catalog() -> list:
+    import urllib.request
+    det = load_detector()
+
+    def opener(url):
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"Accept": "application/json"}), timeout=8) as r:
+            return r.read(1 << 22)
+    return det.P.catalog(opener, limit=200)
+
+
+def list_models() -> int:
+    try:
+        rows = fetch_catalog()
+    except (OSError, ValueError) as exc:
+        print(f"error: the OpenRouter catalog could not be read ({type(exc).__name__})", file=sys.stderr)
+        return 1
+    print("OpenRouter decision models (id, prompt price per million tokens):")
+    for ident, price in rows:
+        print(f"  {ident:<50} {'?' if price is None else f'${price * 1e6:.2f}'}")
+    print("Use one with --detector-provider openrouter --detector-model <id>.")
+    return 0
 
 
 # --- wiring reconnaissance --------------------------------------------------
@@ -1456,6 +1999,8 @@ def print_stage(lay, file):
     print(f"  {file['dest']}: {file['merge_note']}.")
     print(f"  Reconcile {stage}/ours and {stage}/proposed. Save the reviewed file as {stage}/resolved.")
     print(f"  Run --upgrade --resolve-merge. It checks compatibility with python3 {test}.")
+    print(f"  To take the shipped version as it is, move {file['dest']} aside and re-run --upgrade; "
+          "your copy stays in the staging directory.")
 
 
 def print_capped(text: str, rerun: str) -> None:
@@ -1783,9 +2328,26 @@ def main(argv: list[str]) -> int:
                       help="install with an empty queue, to be populated from the transcript")
     mode.add_argument("--upgrade", action="store_true",
                       help="refresh generated assets and activate JSONL for compatible installations")
-    p.add_argument("--jev-provider", choices=("off", *JEV_PROVIDERS),
-                   help="enable Jev-assisted lesson detection through this provider, or `off` to "
-                        "remove it; omitted = leave as is (a fresh install is off)")
+    p.add_argument("--detector-provider", "--jev-provider", dest="detector_provider", choices=("off", *JEV_PROVIDERS),
+                   help="enable lesson detection through this decision-model provider, or `off` to "
+                        "stop sending at once in every runtime; omitted = leave as is (a fresh install is off)")
+    p.add_argument("--detector-model", help="the provider's model id (default: the provider's own default)")
+    p.add_argument("--include-reply", action=argparse.BooleanOptionalAction, default=None,
+                   help="send a 240-character, code-free excerpt of each assistant reply as context (default: off)")
+    p.add_argument("--runtimes", help="where this project runs detection: all, or a list of claude,codex,antigravity")
+    p.add_argument("--claude-local-hooks", action="store_true",
+                   help="register the Claude Code hooks in .claude/settings.local.json even when the plugin's hooks "
+                        "are active (standalone clones without the plugin get this automatically)")
+    p.add_argument("--no-user-hooks", action="store_true",
+                   help="leave ~/.codex/hooks.json and ~/.gemini/config/hooks.json alone")
+    p.add_argument("--user-hooks", action="store_true",
+                   help="register the Codex and Antigravity dispatcher even when no provider is enabled in this run")
+    p.add_argument("--user-skills", action=argparse.BooleanOptionalAction, default=None,
+                   help="install the lessons-loop skill for Codex and Antigravity (default: with a detector provider)")
+    p.add_argument("--uninstall-user-hooks", action="store_true",
+                   help="remove the dispatcher registrations, the user skills and the dispatcher file; nothing else")
+    p.add_argument("--list-models", action="store_true",
+                   help="print OpenRouter's decision models with their prices (reads its public catalog)")
     p.add_argument("--resolve-merge", action="store_true", help="use reviewed staged merge resolutions")
     p.add_argument("--dry-run", action="store_true",
                    help="print what would be created and where it would wire in")
@@ -1795,8 +2357,20 @@ def main(argv: list[str]) -> int:
     p.add_argument("--tests-dir", help="override the detected tests directory")
     args = p.parse_args(argv)
 
+    if args.list_models:
+        return list_models()
+    if args.uninstall_user_hooks:
+        lines, code = uninstall_user_side(UserDirs())
+        print("\n".join(lines))
+        return code
     if args.resolve_merge and not args.upgrade:
         p.error("--resolve-merge requires --upgrade")
+    if args.no_user_hooks and args.user_hooks:
+        p.error("--no-user-hooks and --user-hooks contradict each other")
+    try:
+        parse_runtimes(args.runtimes)
+    except ValueError as exc:
+        p.error(str(exc))
     if not (args.seed or args.seed_from_session or args.upgrade or args.dry_run):
         p.error("pick one of --seed, --seed-from-session, --upgrade, or --dry-run")
 
@@ -1819,12 +2393,36 @@ def install_project(args, reader):
         print(f"error: {lay.root} is not a directory", file=sys.stderr)
         return 1
 
-    provider = args.jev_provider
-    jev_verdict, jev_merged = jev_settings_action(lay, provider) if provider else ("", {})
-    pending_jev_settings = (jev_merged if provider and not jev_verdict.startswith(("UNPARSEABLE", "REFUSED"))
+    explicit = args.detector_provider
+    existing_cfg = read_config(lay.root)
+    cfg_provider = (existing_cfg or {}).get("provider")
+    legacy_state, legacy_provider = jev_state(lay)
+    refreshing = args.upgrade or args.dry_run
+    effective = explicit or (cfg_provider if refreshing and cfg_provider in (*JEV_PROVIDERS, "off") else None) or (
+        legacy_provider if refreshing and legacy_state == "enabled" else None)
+    if not explicit and effective and jev_registration_blocker(lay):
+        effective = None
+    dirs, plugin = UserDirs(), claude_plugin()
+    mode = claude_mode(args, plugin)
+    include_reply = args.include_reply if args.include_reply is not None else bool((existing_cfg or {}).get("include_reply"))
+    local_provider = (effective if mode == "local" else "off") if effective in JEV_PROVIDERS else effective
+    new_cfg = planned_config(args, effective, existing_cfg)
+    jev_verdict, jev_merged = jev_settings_action(lay, local_provider, include_reply) if local_provider else ("", {})
+    pending_jev_settings = (jev_merged if local_provider and not jev_verdict.startswith(("UNPARSEABLE", "REFUSED"))
                             else None)
     jev_blocker = jev_registration_blocker(lay, pending_jev_settings)
-    wants_jev = provider in JEV_PROVIDERS or ((args.upgrade or args.dry_run) and (lay.root / lay.detector).exists())
+    wants_jev = effective in JEV_PROVIDERS or ((args.upgrade or args.dry_run) and (lay.root / lay.detector).exists())
+    chosen = parse_runtimes(args.runtimes)
+    runtimes_on = {name: name in chosen if chosen is not None else
+                   ((new_cfg or existing_cfg or {}).get("runtimes") or {}).get(name) is not False
+                   for name in RUNTIME_NAMES}
+    automatic = effective in JEV_PROVIDERS
+    do_user_hooks = not args.no_user_hooks and (args.user_hooks or automatic) and not args.dry_run
+    do_user_skills = (args.user_skills if args.user_skills is not None else automatic) and not args.dry_run
+    user_targets = [n for n in RUNTIME_NAMES[1:] if tool_available(n, dirs) and runtimes_on[n]]
+    ctx = {"dirs": dirs, "plugin": plugin, "mode": mode, "effective": effective, "runtimes_on": runtimes_on,
+           "local_registered": jev_state(lay)[1] or "", "user_hooks": not args.no_user_hooks and (args.user_hooks or automatic),
+           "no_user_hooks": args.no_user_hooks}
     files = planned_files(lay, empty_queue=True, with_jev=wants_jev)
     try:
         for f in files:
@@ -1931,9 +2529,22 @@ def install_project(args, reader):
     except (LayoutError, reader.ArchiveError) as exc:
         print(f"Archive format settings need repair. {exc}")
         record_format = False
-    if provider:
+    if local_provider:
         print(f"  {jev_verdict:34} {LOCAL_SETTINGS}")
-        print(f"  {'':34} └─ {jev_command(lay, provider) if provider != 'off' else 'no Jev hooks registered'}")
+        print(f"  {'':34} └─ " + (jev_command(lay, local_provider) if local_provider != "off" else
+                                 "no detector hooks registered here" + (
+                                     "; the plugin's hooks run it" if mode == "plugin" and effective != "off" else "")))
+    if effective or new_cfg is not None:
+        print(f"  {('update' if existing_cfg else 'create') if new_cfg is not None else 'already set':34} "
+              "detector config (outside the repository)")
+        shown = new_cfg or existing_cfg or {}
+        print(f"  {'':34} └─ " + (f"provider {effective}" if effective else "no provider: nothing is sent")
+              + (f", model {shown['model']}" if shown.get("model") and effective else "")
+              + ", runs in " + (", ".join(n for n in RUNTIME_NAMES if runtimes_on[n]) or "no runtime")
+              + (", replies sent" if shown.get("include_reply") else ""))
+    elif args.detector_model or args.include_reply is not None or args.runtimes:
+        print("  note: --detector-model, --include-reply and --runtimes apply once a provider is chosen "
+              "(--detector-provider); nothing was recorded.")
 
     # --- upgrade gate -------------------------------------------------------
     if installed_already and not args.upgrade and not args.dry_run:
@@ -1944,20 +2555,21 @@ def install_project(args, reader):
         print("(hook, checker, skills, tests — each backed up to .bak first).")
         print("The queue and the archive are preserved either way: a half-migrated")
         print("loop that silently drops the archive is the worst outcome here.")
-        if not provider:
+        if not explicit:
             report_jev_state(lay)
         return 2
 
     if args.dry_run:
-        if provider:
-            report_jev(lay, provider, jev_verdict, dry_run=True)
+        if explicit:
+            report_jev(lay, explicit, jev_verdict, dry_run=True, mode=mode)
         elif installed_already:
             report_jev_state(lay)
+        print_runtime_rows(runtime_rows(lay, ctx), "RUNTIMES (current -> proposed)")
         report_customised(customised, held)
         report_wiring(lay)
         print("\n--dry-run: nothing was written.")
         if installed_already:
-            print("Upgrade: --upgrade [--jev-provider openrouter|typesafe|off]")
+            print("Upgrade: --upgrade [--detector-provider " + "|".join(("off", *JEV_PROVIDERS)) + "]")
         return 0
 
     if conflicts or blocked:
@@ -1977,6 +2589,7 @@ def install_project(args, reader):
     journal = Journal()
     checking = False
     causes = []
+    user_lines = []
     try:
         written = install(lay, files, upgrade=args.upgrade, journal=journal, states=states)
         print("\nWROTE")
@@ -1984,8 +2597,22 @@ def install_project(args, reader):
             print(f"  {path}")
         if not written:
             print("  (nothing — every file was already current or preserved)")
-        wrote_settings(lay, merged, verdict, provider, jev_merged if provider else None,
-                       jev_verdict if provider else "", journal, expected)
+        wrote_settings(lay, merged, verdict, local_provider, jev_merged if local_provider else None,
+                       jev_verdict if local_provider else "", journal, expected)
+        if new_cfg is not None:
+            print(f"  {write_config(journal, lay.root, new_cfg)} (detector config)")
+        if do_user_hooks:
+            with user_lock(dirs) as got:
+                if not got:
+                    user_lines = ["!! another install is editing the user-wide hooks; rerun to register them"]
+                else:
+                    user_lines = apply_user_side(journal, dirs, user_side_plan(dirs, user_targets, install=True),
+                                                 install=True, hooks=True, skills=do_user_skills)
+        elif do_user_skills:
+            user_lines = apply_user_side(journal, dirs, user_side_plan(dirs, user_targets, install=True),
+                                         install=True, hooks=False, skills=True)
+        for line in user_lines:
+            print(f"  {line}")
         checking = True
         if staging:
             checked = {path: existing_bytes(lay.root / path) for path in
@@ -2006,6 +2633,8 @@ def install_project(args, reader):
         causes = [f"write or verification failed: {exc}"]
 
     failed_compatibility = bool(causes) and checking
+    if not causes and do_user_hooks and dirs.dispatcher.is_file():
+        causes = verify_dispatcher(dirs)
     if not causes:
         try:
             for file in files:
@@ -2094,10 +2723,12 @@ def install_project(args, reader):
                 ensure_local_exclude(lay.root, rel)
             except OSError as exc:
                 print(f"Could not exclude local state {rel} ({exc}).")
-    if provider:
-        report_jev(lay, provider, jev_verdict, dry_run=False)
+    if explicit:
+        report_jev(lay, explicit, jev_verdict, dry_run=False, mode=mode)
     elif installed_already:
         report_jev_state(lay)
+    if effective or installed_already:
+        print_runtime_rows(runtime_rows(lay, {**ctx, "local_registered": jev_state(lay)[1] or ""}), "RUNTIMES")
     report_customised(customised, held)
     report_wiring(lay)
 

@@ -24,6 +24,8 @@ import tempfile
 import unittest
 from unittest import mock
 
+from lessons_env import isolate
+
 HERE = Path(__file__).resolve().parent
 SKILL = HERE.parent / "plugins" / "skill-improver" / "skills" / "skill-improver"
 V12_INSTALLER = HERE / "fixtures" / "v1_2" / "scripts" / "seed_lessons.py"
@@ -79,6 +81,7 @@ class MigrationBase(unittest.TestCase):
         net = mock.patch.object(DETECT._OPENER, "open", side_effect=AssertionError("network used"))
         net.start()
         self.addCleanup(net.stop)
+        isolate(self, S, home=self.home)
         home = mock.patch.object(S, "USER_CLAUDE_DIR", self.home / ".claude")
         home.start()
         self.addCleanup(home.stop)

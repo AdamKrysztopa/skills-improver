@@ -184,6 +184,70 @@ Or just ask in plain language: "check my skills for updates", "make my
 deck-builder skill best-in-class", "we keep making the same mistake — make this
 project learn from it".
 
+## Install and upgrade in Claude Code, Codex and Antigravity
+
+One installer (`seed_lessons.py`) serves all three tools. Each tool reaches it differently, and all
+three read the same per-repository detector config, so a choice made in one applies in the others.
+
+**Claude Code.** Install or update the plugin, restart, and run `/skill-improver:seed-lessons` in the
+project (`--upgrade` for a project that already has the loop). The plugin registers the Claude hooks:
+a dispatcher inside the plugin runs the project's own detector and SessionStart hook, and does
+nothing in a project that has not installed the loop and chosen a provider. Without the plugin (a
+standalone clone) the installer registers the same hooks in `.claude/settings.local.json`; pass
+`--claude-local-hooks` to ask for that even with the plugin.
+
+**Codex.** Ask Codex to use the `lessons-loop` skill, or run the installer yourself:
+`python3 <skill-dir>/scripts/seed_lessons.py --upgrade --root <project>`. The installer adds one
+dispatcher entry per event (SessionStart, UserPromptSubmit, PostToolUse, Stop) to `~/.codex/hooks.json`
+and never edits the groups already there. Codex asks you to trust a new hook: open `/hooks` once and
+trust the lessons-loop entries. Until then `--status` reports `untrusted` and nothing runs.
+
+**Antigravity.** The same skill, installed in `~/.gemini/config/skills/lessons-loop/`. The installer adds
+one named set, `skill-improver`, to `~/.gemini/config/hooks.json` and leaves every other set alone.
+
+The installer puts the `lessons-loop` skill in `~/.agents/skills/` (Codex, and Antigravity reads it too)
+and in `~/.gemini/config/skills/`, and puts the dispatcher at
+`~/.local/share/skill-improver/lessons_dispatch.py`. The hook command lines never change, so a trusted Codex
+hook stays trusted when the dispatcher is updated. Skills and hooks are installed for a tool only when
+that tool is installed, and only when a detector provider is chosen or you ask with `--user-hooks` and
+`--user-skills`. `--no-user-hooks` leaves both files alone; `--uninstall-user-hooks` removes only what the
+installer added.
+
+The dispatcher runs a repository's own hooks only when you gave that repository a config (the installer
+writes it, outside the repository), so a repository you merely cloned cannot start itself in Codex or
+Antigravity. Without a provider in the config nothing is ever sent; the config alone only allows the
+session-start text.
+
+Choose the detector explicitly. It sends bounded, redacted event snippets to the provider you name, so the
+installer never picks one for you; without a choice it lists which API keys are visible (names only) and the
+model each provider would use, and changes nothing.
+
+```bash
+python3 <skill-dir>/scripts/seed_lessons.py --dry-run --root <project>     # per-runtime table: now -> proposed
+python3 <skill-dir>/scripts/seed_lessons.py --upgrade --root <project> \
+  --detector-provider openrouter|typesafe|openai|gemini|off \
+  [--detector-model ID] [--include-reply] [--runtimes claude,codex,antigravity]
+python3 <skill-dir>/scripts/seed_lessons.py --list-models                  # OpenRouter's decision models and prices
+python3 .claude/hooks/lesson_detect.py --status [--probe]                   # run from the project root
+```
+
+`--jev-provider` still works as an alias. `--detector-provider off` stops all sending at once, in every
+tool. The choices live in `$XDG_STATE_HOME/lessons-loop/<repository key>/config.json` (default
+`~/.local/state/`), outside the repository, mode 0600; linked worktrees of one repository share it.
+
+## Upgrading to 1.6
+
+Update the plugin, then run `/skill-improver:seed-lessons --upgrade` in each project (or the `lessons-loop`
+skill from Codex or Antigravity). A project that had detection switched on keeps its provider, its
+`jev-1.13` model and its endpoint: the choice moves from `.claude/settings.local.json` into the
+config above. With the plugin active the project's own registration is removed once the config is in
+place; without it the local registration stays. The detector, the runtime and provider modules and the
+SessionStart hook are refreshed with the same 3-way merge as before; a file that carries your edits is
+staged for review, and the printed command takes the shipped version instead. Other registrations that
+deliver the same lessons (a project `.codex/hooks.json` running `lesson_detect.py` or
+`lessons_for_agents.py`, a global `project-lessons` set) are listed by `--dry-run` and `--status` with the
+exact step to remove them; the installer never removes them.
+
 ## Upgrading to 1.5
 
 Update the plugin, then run `/skill-improver:seed-lessons --upgrade` in each project.

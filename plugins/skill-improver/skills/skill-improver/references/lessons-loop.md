@@ -54,7 +54,7 @@ python3 "$SEED" --dry-run              # print the plan and the wiring candidate
 python3 "$SEED" --seed                 # install a native archive and an empty queue
 python3 "$SEED" --seed-from-session    # install and hand off to the capture skill
 python3 "$SEED" --upgrade              # refresh the machinery, preserve the ledger
-python3 "$SEED" --upgrade --jev-provider openrouter   # optional: Jev-assisted detection
+python3 "$SEED" --upgrade --detector-provider openrouter   # optional: Jev-assisted detection (alias --jev-provider)
 ```
 
 Useful overrides: `--root PATH`, `--docs-dir`, `--scripts-dir`, `--tests-dir`.
@@ -157,13 +157,17 @@ probabilities, not text) one question: does this look like a lesson? **Jev detec
 A high score injects a short nudge to run the `lessons` skill; the entry, queue, drain, routing,
 archive and checker are unchanged. It changes *when* capture is suggested, nothing else.
 
-- **Enable / disable:** `--jev-provider openrouter | typesafe | off` (with `--seed`,
-  `--seed-from-session` or `--upgrade`). Off removes the hooks; nothing is sent anywhere.
-- **Consent lives in `.claude/settings.local.json`** (personal): three hook registrations for
-  `.claude/hooks/lesson_detect.py`. The installer adds the file to this clone's `.git/info/exclude`,
-  writes no backup of it (it may hold a key), and refuses to register into a copy git tracks. The
-  script is committed and inert, so no commit can turn external calls on for a teammate, and
-  `--upgrade` never enables it by itself.
+- **Enable / disable:** `--detector-provider openrouter | typesafe | openai | gemini | off` (alias
+  `--jev-provider`; with `--seed`, `--seed-from-session` or `--upgrade`). Off stops all sending in every
+  runtime at once.
+- **Consent lives outside the repository**, in `$XDG_STATE_HOME/lessons-loop/<repository key>/config.json`
+  (mode 0600): provider, model, `include_reply`, the call and nudge caps and which runtimes may run it.
+  Claude Code's hooks come from the plugin; without the plugin, or with `--claude-local-hooks`, three
+  registrations for `.claude/hooks/lesson_detect.py` go in `.claude/settings.local.json` (personal; the
+  installer adds the file to this clone's `.git/info/exclude`, writes no backup of it and refuses to register
+  into a copy git tracks). Codex and Antigravity use one stable dispatcher registered in their user-wide hooks
+  files. The detector script is committed and inert, so no commit can turn external calls on for a teammate,
+  and `--upgrade` never enables it by itself.
 - **Providers:** OpenRouter, TypeSafe, OpenAI (`gpt-6-luna`) and Gemini (`gemini-decision-1`). Each is
   asked one yes/no question and the detector reads the probability that the answer is yes, never a
   confidence. Only `jev-1.13` has a calibrated threshold (0.6); every other model starts at 0.6 marked

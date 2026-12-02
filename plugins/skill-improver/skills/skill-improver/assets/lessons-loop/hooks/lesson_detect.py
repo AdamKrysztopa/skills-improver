@@ -107,6 +107,7 @@ LOAD_LIMIT_BYTES = 1 << 20
 MAX_TIME = 1e11
 STATE_FILE = "jev-state.json"
 CONFIG_FILE = "config.json"
+RUNTIME_NAMES = ("claude", "codex", "antigravity")
 EVAL_ENV = "SKILL_IMPROVER_JEV_EVAL"
 EVENTS = (("PostToolUse", "Bash|Edit|Write|MultiEdit"), ("PostToolUseFailure", None), ("UserPromptSubmit", None))
 PROJECT_SETTINGS = (".claude/settings.json", ".claude/settings.local.json")
@@ -701,7 +702,9 @@ def save_state(path: Path, state: dict) -> None:
 def load_config(state_dir: Path) -> dict:
     """The project's config.json, reduced to the fields the detector reads, each checked for type.
 
-    An untrusted or unreadable file is treated as absent: the defaults apply, and nothing in it is spent on.
+    `provider` is a known provider or "off" and is absent when the project never chose one; `runtimes`
+    says where detection may run (each true unless the file says false). An untrusted or unreadable
+    file is treated as absent: the defaults apply, and nothing in it is spent on.
     """
     try:
         raw = json.loads(_read_private(Path(state_dir) / CONFIG_FILE) or "{}")
@@ -709,6 +712,10 @@ def load_config(state_dir: Path) -> dict:
         raw = {}
     raw = raw if isinstance(raw, dict) else {}
     config = {"max_calls": MAX_CALLS, "max_nudges": MAX_NUDGES, "include_reply": raw.get("include_reply") is True}
+    flags = raw.get("runtimes") if isinstance(raw.get("runtimes"), dict) else {}
+    config["runtimes"] = {name: flags.get(name) is not False for name in RUNTIME_NAMES}
+    if raw.get("provider") == "off" or raw.get("provider") in PROVIDERS:
+        config["provider"] = raw["provider"]
     for name in ("max_calls", "max_nudges"):
         value = raw.get(name)
         if isinstance(value, int) and not isinstance(value, bool) and value > 0:
@@ -718,6 +725,17 @@ def load_config(state_dir: Path) -> dict:
     if _number(raw.get("threshold")) and 0 < raw["threshold"] < 1:
         config["threshold"] = float(raw["threshold"])
     return config
+
+
+def effective_provider(argv_provider: str, config: dict, runtime: str) -> str:
+    """The provider this hook may call, or "" for none.
+
+    The project's config is the consent record: "off" or a runtime switched off there stops every call,
+    and a provider named there wins over the one on a pre-1.6 hook command line.
+    """
+    if config.get("provider") == "off" or not config["runtimes"].get(runtime, True):
+        return ""
+    return config.get("provider") or argv_provider
 
 
 def load_limits(state_dir: Path) -> dict:
@@ -1497,6 +1515,8 @@ def _codex_hooks_list(cwd: Path, timeout: float = 3.0) -> list:
     finally:
         proc.kill()
         proc.wait()
+        proc.stdin.close()
+        proc.stdout.close()
 
 
 def codex_trust(cwd: Path, asked, config_toml: Path | None) -> dict:
@@ -1529,6 +1549,98 @@ def _mentions_loop(path: Path | None) -> bool | None:
     return any(marker in text for marker in _MARKERS)
 
 
+def claude_plugin(claude_dir: Path) -> dict | None:
+    """The skill-improver plugin whose hooks Claude Code runs, or None when it is absent, disabled or too old.
+
+    Read from Claude Code's own records (`plugins/installed_plugins.json`, `enabledPlugins` in
+    `settings.json`): an install counts only when its `hooks/hooks.json` names the dispatcher.
+    """
+    try:
+        plugins = json.loads((claude_dir / "plugins" / "installed_plugins.json").read_text(encoding="utf-8"))["plugins"]
+        enabled = json.loads((claude_dir / "settings.json").read_text(encoding="utf-8")).get("enabledPlugins")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+    enabled = enabled if isinstance(enabled, dict) else {}
+    found = None
+    for key, entries in plugins.items() if isinstance(plugins, dict) else ():
+        if key.split("@")[0] != "skill-improver" or enabled.get(key) is False or not isinstance(entries, list):
+            continue
+        for entry in entries:
+            where = entry.get("installPath") if isinstance(entry, dict) else None
+            try:
+                names_dispatcher = isinstance(where, str) and "lessons_dispatch.py" in (
+                    Path(where) / "hooks" / "hooks.json").read_text(encoding="utf-8")
+            except OSError:
+                continue
+            if names_dispatcher:
+                found = {"key": key, "version": str(entry.get("version", "")), "path": where}
+    return found
+
+
+_DUPLICATE_MARKERS = ("lesson_detect.py", "lessons_for_agents.py", "session_start_lessons.py", "project-lessons.py")
+
+
+def _hook_commands(path: Path, *, named: bool = False) -> list:
+    """[(where, command)] for every hook command in a Claude, Codex or Antigravity hooks file.
+
+    `where` is the event, or `name/event` for Antigravity's named sets. Unreadable files give [].
+    """
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    found = []
+
+    def walk(label, node):
+        if isinstance(node, dict):
+            if isinstance(node.get("command"), str):
+                found.append((label, node["command"]))
+            for child in node.values():
+                if isinstance(child, (dict, list)):
+                    walk(label, child)
+        elif isinstance(node, list):
+            for child in node:
+                walk(label, child)
+
+    top = data.get("hooks", data) if isinstance(data, dict) else {}
+    for key, child in (top.items() if isinstance(top, dict) else ()):
+        if named and isinstance(child, dict):
+            for event, groups in child.items():
+                walk(f"{key}/{event}", groups)
+        else:
+            walk(key, child)
+    return found
+
+
+def find_duplicates(project_dir: Path, *, codex_home: Path, gemini_dir: Path, claude_dir: Path | None = None) -> list:
+    """Other registrations that deliver the same lessons or detection as the loop's own hooks.
+
+    Each row: {runtime, where, what, step}. Only the loop's own entries (the dispatcher) are never listed;
+    nothing here is removed by the installer, which prints `step` for the owner to follow.
+    """
+    rows = []
+    project = Path(project_dir)
+    files = [("codex", project / ".codex" / "hooks.json", False), ("codex", codex_home / "hooks.json", False),
+             ("antigravity", project / ".agents" / "hooks.json", True),
+             ("antigravity", gemini_dir / "hooks.json", True)]
+    for rel in PROJECT_SETTINGS:
+        files.append(("claude", project / rel, False))
+    if claude_dir is not None:
+        files.append(("claude", claude_dir / "settings.json", False))
+    for runtime, path, named in files:
+        for where, command in _hook_commands(path, named=named):
+            if "lessons_dispatch.py" in command:
+                continue
+            marker = next((m for m in _DUPLICATE_MARKERS if m in command), None)
+            if marker is None or (runtime == "claude" and marker in ("lesson_detect.py", "session_start_lessons.py")):
+                continue
+            key = where.split("/")[0] if named else None
+            step = (f'remove the "{key}" entry from {path}' if key else
+                    f"remove the hook that runs {marker} ({where}) from {path}")
+            rows.append({"runtime": runtime, "where": str(path), "what": f"{where} runs {marker}", "step": step})
+    return rows
+
+
 def _age(now: float, then: float) -> str:
     seconds = max(0, int(now - then))
     return f"{seconds}s ago" if seconds < 120 else f"{seconds // 60}m ago" if seconds < 7200 else f"{seconds // 3600}h ago"
@@ -1536,7 +1648,8 @@ def _age(now: float, then: float) -> str:
 
 def status_report(provider: str | None, *, env: dict, project_dir: Path, state_dir: Path, now: float,
                   probe: bool, transport=call_jev, user_settings: Path | None = None, codex_hooks=None,
-                  codex_home: Path | None = None, gemini_dir: Path | None = None, which=shutil.which) -> dict:
+                  codex_home: Path | None = None, gemini_dir: Path | None = None, which=shutil.which,
+                  claude_dir: Path | None = None) -> dict:
     """The detector's status for this project over the last 24h, as data: `rc`, `text` and the fields behind them.
 
     Never contains a key or a key fingerprint. Offline unless `probe` is set, and the probe is one counted
@@ -1546,17 +1659,32 @@ def status_report(provider: str | None, *, env: dict, project_dir: Path, state_d
     data: dict = {"provider": None, "keys": [], "runtimes": {}, "budget": {}, "state": "ok", "episodes": [],
                   "probe": None, "skips": {}}
     registered = registered_events(project_dir)
+    config = load_config(state_dir)
+    plugin = claude_plugin(claude_dir or (user_settings.parent if user_settings else Path.home() / ".claude"))
+    data["config"] = {"provider": config.get("provider"), "runtimes": config["runtimes"],
+                      "include_reply": config["include_reply"]}
+    if provider is None and config.get("provider") == "off":
+        lines.append("detector: off — the project's config.json says provider off, so nothing is sent from any runtime "
+                     "(turn it on with seed_lessons.py --detector-provider <provider>)")
+        return {"rc": 0, "text": "\n".join(lines), **data}
+    if provider is None and config.get("provider") in PROVIDERS:
+        provider = config["provider"]
     if provider is None and len(registered) == 1:
         provider = next(iter(registered))
     if provider is None:
         if registered:
             lines.append(f"hooks: registered for {' and '.join(sorted(registered))} — name one: --status <provider>")
         else:
-            lines.append("hooks: not registered in .claude/settings.json or settings.local.json — detection is off "
-                         "(enable it with seed_lessons.py --jev-provider openrouter|typesafe)")
+            lines.append("hooks: not registered in .claude/settings.json or settings.local.json and no provider is "
+                         "chosen in the project's config — detection is off (enable it with "
+                         "seed_lessons.py --detector-provider openrouter|typesafe|openai|gemini)")
         return {"rc": 1, "text": "\n".join(lines), **data}
     missing = [event for event, _ in EVENTS if event not in registered.get(provider, set())]
-    if provider not in registered:
+    if plugin and config.get("provider") == provider:
+        lines.append(f"hooks: Claude Code plugin {plugin['key']} {plugin['version']} routes events through the "
+                     "dispatcher" + (f"; a local registration for {provider} also exists (both run, duplicates are dropped)"
+                                     if provider in registered else ""))
+    elif provider not in registered:
         lines.append(f"hooks: not registered for {provider} — detection through it is off")
         problems += 1
     elif missing:
@@ -1564,9 +1692,11 @@ def status_report(provider: str | None, *, env: dict, project_dir: Path, state_d
         problems += 1
     else:
         lines.append(f"hooks: registered for {provider}")
+    lines.append("config: provider " + str(config.get("provider") or "not set (command line)") + " · runtimes " +
+                 ", ".join(f"{name} {'on' if on else 'off'}" for name, on in config["runtimes"].items()) +
+                 f" · replies {'sent' if config['include_reply'] else 'not sent'}")
     state_path = Path(state_dir) / STATE_FILE
     limits = load_limits(state_dir)
-    config = load_config(state_dir)
     plan = resolve_plan(provider, config)
     data["provider"] = plan.describe()
     lines.append(f"provider: {plan.provider} · model {plan.model} · threshold {plan.threshold} "
@@ -1657,7 +1787,7 @@ def status_report(provider: str | None, *, env: dict, project_dir: Path, state_d
                  "raw command output without an exit status, so there only prompts are scored")
     codex_cwd = root if root.is_dir() else Path(project_dir)
     rows = {
-        "claude": {"registered": bool(registered)},
+        "claude": {"registered": bool(registered) or bool(plugin)},
         "codex": {"registered": _mentions_loop(codex_home / "hooks.json" if codex_home else None)
                   or _mentions_loop(Path(project_dir) / ".codex" / "hooks.json")},
         "antigravity": {"registered": _mentions_loop(gemini_dir / "hooks.json" if gemini_dir else None)
@@ -1684,6 +1814,12 @@ def status_report(provider: str | None, *, env: dict, project_dir: Path, state_d
         parts.append(f"keys visible: {len(row['keys_visible'])}")
         lines.append(f"  {name:<12} " + " · ".join(parts))
     data["runtimes"] = rows
+    duplicates = find_duplicates(project_dir, codex_home=codex_home or Path.home() / ".codex",
+                                 gemini_dir=gemini_dir or Path.home() / ".gemini" / "config",
+                                 claude_dir=claude_dir or (user_settings.parent if user_settings else None))
+    data["duplicates"] = duplicates
+    for row in duplicates:
+        lines.append(f"duplicate ({row['runtime']}): {row['what']} in {row['where']} — {row['step']}")
     data["skips"] = dict(doc["skips"])
     if doc["skips"]:
         lines.append("skipped: " + ", ".join(f"{k} {v}" for k, v in sorted(doc["skips"].items())))
@@ -1757,7 +1893,10 @@ def _check() -> int:
 
 
 def main() -> int:
-    """Entry point: `lesson_detect.py <provider> [--runtime claude|codex|antigravity]`, payload on stdin.
+    """Entry point: `lesson_detect.py [<provider>] [--runtime claude|codex|antigravity]`, payload on stdin.
+
+    The provider comes from the project's config; one on the command line is only the fallback for a
+    project that has no config yet.
 
     Always exits 0. `--status` is the exception and never fails open: see `_status_cli`. `--check` is
     run by the installer to prove the detector and its runtime module load together.
@@ -1772,11 +1911,13 @@ def main() -> int:
     try:
         loaded = json.load(sys.stdin)
         payload = loaded if isinstance(loaded, dict) else {}
-        if R is not None and provider and runtime in R.RUNTIMES and payload:
+        if R is not None and runtime in R.RUNTIMES and payload:
             project = Path(R.project_dir(runtime, payload, os.environ) or ".")
             state = default_state_dir(project)
-            out = run(None, payload, provider, env=dict(os.environ), project_dir=project,
-                      state_dir=state, now=now, runtime=runtime, pending_ack=delivered)
+            provider = effective_provider(provider, load_config(state), runtime)
+            if provider:
+                out = run(None, payload, provider, env=dict(os.environ), project_dir=project,
+                          state_dir=state, now=now, runtime=runtime, pending_ack=delivered)
     except Exception:  # fail open: a detector must never break the session it watches
         out = None
     if out is None and runtime == "antigravity":

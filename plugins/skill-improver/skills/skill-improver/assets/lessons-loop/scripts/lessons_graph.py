@@ -20,7 +20,7 @@ from lessons_archive import (
 # --- installer-templated paths (relative to the project root) ---------------
 ARCHIVE_REL = "docs/LESSONS-ARCHIVE.md"
 QUEUE_REL = "docs/lessons.md"
-WORKFLOW_VERSION = "1.5.0"
+WORKFLOW_VERSION = "1.5.1"
 # ---------------------------------------------------------------------------
 
 

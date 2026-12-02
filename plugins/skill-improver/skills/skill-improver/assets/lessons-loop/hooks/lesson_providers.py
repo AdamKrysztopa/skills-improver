@@ -20,7 +20,9 @@ row says so, and `--status --probe` is the live check:
 from __future__ import annotations
 
 import json
+import os
 import re
+import stat
 from pathlib import Path
 
 CONTRACT = 1
@@ -143,7 +145,8 @@ class Plan:
                 return "credit"
         if self.provider == "openrouter" and status == 403:
             metadata = error.get("metadata") if isinstance(error.get("metadata"), dict) else {}
-            if metadata.get("limit_source") in _OPENROUTER_BUDGETS or str(error.get("message", "")).startswith(
+            source = metadata.get("limit_source")
+            if (isinstance(source, str) and source in _OPENROUTER_BUDGETS) or str(error.get("message", "")).startswith(
                     "Budget limit exceeded"):
                 return "credit"
         if self.provider == "gemini":
@@ -214,24 +217,55 @@ def catalog(opener, *, limit: int = 60) -> list:
 
 # --- key discovery -----------------------------------------------------------
 
-def dotenv_value(path: Path, name: str) -> str | None:
-    """The last assignment of `name` in a `.env` file, or None."""
+DOTENV_MAX_BYTES = 256 * 1024
+
+
+def _read_dotenv(path: Path) -> str:
+    """The text of a regular `.env` file of at most DOTENV_MAX_BYTES, else "".
+
+    Opened non-blocking and without following a link, then checked on the descriptor, so a FIFO, device,
+    symlink or huge file cannot stall a hook before its request deadline applies.
+    """
+    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
     try:
-        lines = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
+        fd = os.open(str(path), flags)
     except OSError:
-        return None
-    found = None
-    for line in lines:
+        return ""
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > DOTENV_MAX_BYTES:
+            return ""
+        data = os.read(fd, DOTENV_MAX_BYTES + 1)
+    except OSError:
+        return ""
+    finally:
+        os.close(fd)
+    return "" if len(data) > DOTENV_MAX_BYTES else data.decode("utf-8", "replace")
+
+
+def dotenv_values(path: Path, names=KEY_NAMES) -> dict:
+    """{name: value} for the last assignment of each of `names` in a `.env` file, read once."""
+    found = {}
+    for line in _read_dotenv(path).splitlines():
         line = line.strip()
         if line.startswith("export "):
             line = line[7:]
         var, _, value = line.partition("=")
-        if var.strip() == name:
+        var = var.strip()
+        if var in names:
             value = value.strip()
             if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
                 value = value[1:-1]
-            found = value or None
+            if value:
+                found[var] = value
+            else:
+                found.pop(var, None)
     return found
+
+
+def dotenv_value(path: Path, name: str) -> str | None:
+    """The last assignment of `name` in a `.env` file, or None."""
+    return dotenv_values(path, (name,)).get(name)
 
 
 def discover_keys(env: dict, places: list, settings_env: dict | None = None) -> list:

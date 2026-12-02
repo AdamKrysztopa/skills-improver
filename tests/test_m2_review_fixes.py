@@ -12,6 +12,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import threading
 import time
 import traceback
 import unittest
@@ -46,6 +47,9 @@ class Scrubbing(LP.Harness):
         recorder = LP.Recorder()
         stop = {"session_id": "s", "hook_event_name": "Stop", "last_assistant_message": "the key is " + GEMINI_PUNCTUATED}
         self.run_hook(None, stop, recorder, at=0, env=env)
+        first = (self.state / D.STATE_FILE).read_text()
+        self.assertIn("the key is", first, "the Stop reply was stored")
+        self.assertNotIn(GEMINI_PUNCTUATED, first, "the first Stop write is already scrubbed")
         padded = "word " * 57 + GEMINI_PUNCTUATED
         self.run_hook("UserPromptSubmit", {"session_id": "s", "prompt": padded}, recorder, at=1, env=env)
         self.run_hook("PostToolUseFailure", LP.FAIL, recorder, at=2000, env=env)
@@ -112,6 +116,72 @@ class HookWithUnsafeKey(LP.Harness):
         doc = self.doc()
         self.assertEqual([b["kind"] for b in doc["blocked"].values()], ["auth"])
         self.assertEqual(doc["pending"], [])
+
+
+class HookWithOddBillingBody(LP.Harness):
+    def test_an_openrouter_403_with_an_array_limit_source_settles_every_reservation(self):
+        body = json.dumps({"error": {"code": 403, "metadata": {"limit_source": ["openrouter_key_limit"]}}}).encode()
+
+        def transport(provider, key, request_body, plan=None):
+            return D.call_jev(provider, key, request_body, plan=plan, opener=LP.Capture(status=403, body=body))
+
+        transport.wire_aware = True
+        self.run_hook("PostToolUseFailure", LP.FAIL, transport)
+        doc = self.doc()
+        self.assertEqual(doc["pending"], [])
+        self.assertEqual(doc["blocked"], {})
+        self.assertEqual(doc["last"]["outcome"], "error:transient")
+
+
+class DotenvHardening(LP.Harness):
+    def test_a_fifo_named_dotenv_is_ignored_without_blocking(self):
+        fifo = self.project / ".env"
+        os.mkfifo(fifo)
+        result = []
+        worker = threading.Thread(target=lambda: result.append(P.dotenv_value(fifo, "OPENAI_API_KEY")), daemon=True)
+        worker.start()
+        worker.join(2)
+        blocked = worker.is_alive()
+        if blocked:
+            os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+            worker.join(5)
+        self.assertFalse(blocked, "a FIFO must not be opened for a blocking read")
+        self.assertEqual(result, [None])
+
+    def test_a_symlinked_or_oversized_dotenv_is_not_read(self):
+        line = "OPENAI_API_KEY=" + KEYS["openai"] + "\n"
+        real = self.project / "real.env"
+        real.write_text(line)
+        env = self.project / ".env"
+        env.symlink_to(real)
+        self.assertIsNone(P.dotenv_value(env, "OPENAI_API_KEY"))
+        env.unlink()
+        env.write_text(line + "#" * (1 << 20))
+        self.assertIsNone(P.dotenv_value(env, "OPENAI_API_KEY"))
+        env.write_text(line)
+        self.assertEqual(P.dotenv_value(env, "OPENAI_API_KEY"), KEYS["openai"])
+
+    def test_each_dotenv_is_opened_once_per_hook_run(self):
+        (self.project / ".env").write_text("OPENAI_API_KEY=" + KEYS["openai"] + "\nGEMINI_API_KEY=" +
+                                           GEMINI_PUNCTUATED + "\n")
+        opened = []
+        real_open, real_read = os.open, Path.read_text
+
+        def spy_open(path, *args, **kwargs):
+            opened.append(str(path))
+            return real_open(path, *args, **kwargs)
+
+        def spy_read(path, *args, **kwargs):
+            opened.append(str(path))
+            return real_read(path, *args, **kwargs)
+
+        recorder = LP.Recorder()
+        with mock.patch("os.open", spy_open), mock.patch.object(Path, "read_text", spy_read):
+            self.run_hook("PostToolUseFailure", LP.FAIL, recorder, provider="openai", env={})
+        dotenvs = [path for path in opened if path.endswith(".env")]
+        self.assertTrue(dotenvs)
+        self.assertEqual(len(dotenvs), len(set(dotenvs)), dotenvs)
+        self.assertEqual(recorder.calls[0][1], KEYS["openai"])
 
 
 class InstallerProbe(SJ.unittest.TestCase):
@@ -197,6 +267,13 @@ class Billing(unittest.TestCase):
                          "credit")
         self.assertEqual(self.classify("openrouter", 403, {"code": 403, "message": "input flagged"}), "transient")
 
+    def test_openrouter_403_with_a_limit_source_of_any_other_shape_is_a_plain_error(self):
+        for source in (["openrouter_key_limit"], {"a": 1}, 7, None, True):
+            with self.subTest(source=source):
+                self.assertEqual(self.classify("openrouter", 403, {"code": 403, "metadata": {"limit_source": source}}),
+                                 "transient")
+        self.assertEqual(self.classify("openrouter", 403, {"code": 403, "metadata": ["x"]}), "transient")
+
     def test_gemini_403_names_billing_or_the_key_and_400_safety_is_a_refusal(self):
         self.assertEqual(self.classify("gemini", 403, {"status": "PERMISSION_DENIED",
                                                        "message": "Your project has an outstanding balance"}), "credit")
@@ -254,6 +331,29 @@ class StatusRuntimes(unittest.TestCase):
         self.assertTrue(report["budget"])
         self.assertIn("codex", report["text"])
         self.assertIn("no provider is chosen", report["text"])
+        self.assertEqual(report["rc"], 1)
+
+    def test_a_disabled_codex_hook_is_not_a_registered_runtime(self):
+        self.dispatcher(self.codex, "codex")
+        env = {"OPENAI_API_KEY": KEYS["openai"]}
+        D.run(None, {**LP.FAIL, "hook_event_name": "PostToolUseFailure"}, "openai", env=env, project_dir=self.project,
+              state_dir=self.state, now=T0 - 10, transport=lambda *a: 0.1)
+        hook = {"command": "python3 x/lessons_dispatch.py codex", "trustStatus": "trusted"}
+        which = lambda name: "/bin/codex" if name == "codex" else None
+        enabled = self.report("openai", env=env, which=which, codex_hooks=lambda cwd: [{**hook, "enabled": True}])
+        self.assertEqual(enabled["rc"], 0, enabled["text"])
+        report = self.report("openai", env=env, which=which, codex_hooks=lambda cwd: [{**hook, "enabled": False}])
+        self.assertEqual(report["rc"], 1, report["text"])
+        self.assertIn("codex registered but disabled", report["text"])
+        self.assertIn("detection through it is off", report["text"])
+        self.assertFalse(report["runtimes"]["codex"]["enabled"])
+
+    def test_a_disabled_codex_hook_with_no_provider_chosen_is_a_problem_too(self):
+        self.dispatcher(self.codex, "codex")
+        hook = {"command": "python3 x/lessons_dispatch.py codex", "trustStatus": "trusted", "enabled": False}
+        report = self.report(which=lambda name: "/bin/codex" if name == "codex" else None,
+                             codex_hooks=lambda cwd: [hook])
+        self.assertIn("registered but disabled", report["text"])
         self.assertEqual(report["rc"], 1)
 
     def test_an_antigravity_only_setup_is_reported_too(self):

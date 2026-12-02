@@ -335,7 +335,19 @@ def nudge_text(trigger: str, n_events: int) -> str:
 
 # --- credentials --------------------------------------------------------------
 
-def find_key(provider: str, env: dict, project_dir: Path, places: list | None = None) -> str | None:
+def credential_snapshot(env: dict, project_dir: Path, places: list | None = None) -> dict:
+    """The credentials this hook run can see, read once: {"env": {name: value}, "files": [{name: value}]}.
+
+    One snapshot serves both the request and the scrubbing, so a `.env` rewritten mid-run cannot put a
+    different key in the request than the one scrubbed from the stored window.
+    """
+    return {"env": {name: env[name] for name in P.KEY_NAMES if isinstance(env.get(name), str)},
+            "files": [P.dotenv_values(place / ".env") for place in
+                      (_dotenv_places(project_dir) if places is None else places)]}
+
+
+def find_key(provider: str, env: dict, project_dir: Path, places: list | None = None,
+             snapshot: dict | None = None) -> str | None:
     """Find the provider's API key: the process environment, then the seeded root's `.env`, then the main checkout's.
 
     Args:
@@ -343,20 +355,21 @@ def find_key(provider: str, env: dict, project_dir: Path, places: list | None = 
         env: The process environment.
         project_dir: Any directory inside the project; the credential is looked up at its seeded root,
             never in the directory itself, because an agent's working directory is not the project.
+        snapshot: A `credential_snapshot` to read from instead of the file system.
 
     Returns:
         The key, or None. Only the provider's own variable is ever read from `.env`. A linked
         worktree falls back to the main checkout's counterpart root, which git does not copy into it.
     """
+    snapshot = snapshot or credential_snapshot(env, project_dir, places)
     names = P.REGISTRY[provider]["env_vars"]
     for name in names:
-        if env.get(name):
-            return env[name]
-    for place in _dotenv_places(project_dir) if places is None else places:
+        if snapshot["env"].get(name):
+            return snapshot["env"][name]
+    for values in snapshot["files"]:
         for name in names:
-            value = P.dotenv_value(place / ".env", name)
-            if value:
-                return value
+            if values.get(name):
+                return values[name]
     return None
 
 
@@ -370,15 +383,16 @@ def _dotenv_places(project_dir: Path) -> list:
     return list(dict.fromkeys(p for p in places if p is not None))
 
 
-def known_keys(env: dict, project_dir: Path, places: list | None = None) -> list:
+def known_keys(env: dict, project_dir: Path, places: list | None = None, snapshot: dict | None = None) -> list:
     """Every credential value this hook can see for any provider, longest first.
 
     Not only the selected provider's: a reply or prompt that quotes another provider's key must not
     leave it in a stored window or send it to a different provider.
     """
-    found = {env[name] for name in P.KEY_NAMES if isinstance(env.get(name), str)}
-    for place in _dotenv_places(project_dir) if places is None else places:
-        found.update(v for v in (P.dotenv_value(place / ".env", name) for name in P.KEY_NAMES) if v)
+    snapshot = snapshot or credential_snapshot(env, project_dir, places)
+    found = set(snapshot["env"].values())
+    for values in snapshot["files"]:
+        found.update(values.values())
     found.update({v.strip() for v in found})
     return sorted((v for v in found if len(v) >= 8), key=len, reverse=True)
 
@@ -1382,10 +1396,11 @@ def run_event(event: str | None, payload: dict, provider: str, *, env: dict, pro
     skey = R.session_key(runtime, ev.session)
     name = R.project_name(project_dir)
     places = _dotenv_places(project_dir)
-    key = find_key(provider, env, project_dir, places)
+    snapshot = credential_snapshot(env, project_dir, places)
+    key = find_key(provider, env, project_dir, places, snapshot)
     key_fp = key_fingerprint(key) if key else ""
     context = {"name": name, "provider": provider, "limits": limits, "runtime": runtime}
-    secrets = known_keys(env, project_dir, places)
+    secrets = known_keys(env, project_dir, places, snapshot)
     ev.payload = scrub_value(ev.payload, secrets)
     replies = config["include_reply"]
 
@@ -1652,6 +1667,8 @@ def codex_trust(cwd: Path, asked, config_toml: Path | None) -> dict:
         if ours is not None:
             if not ours:
                 return {"status": "not registered", "hooks": 0}
+            if all(h.get("enabled") is False for h in ours):
+                return {"status": "disabled", "hooks": len(ours)}
             states = {h.get("trustStatus") for h in ours}
             for worst in ("modified", "untrusted"):
                 if worst in states:
@@ -1794,7 +1811,16 @@ def status_report(provider: str | None, *, env: dict, project_dir: Path, state_d
         "antigravity": {"registered": _mentions_loop(gemini_dir / "hooks.json" if gemini_dir else None)
                         or _mentions_loop(Path(project_dir) / ".agents" / "hooks.json")},
     }
-    elsewhere = [name for name in ("codex", "antigravity") if rows[name]["registered"]]
+    codex_cwd = root if root.is_dir() else Path(project_dir)
+    rows["codex"]["available"] = bool(which(_BINARIES["codex"]))
+    rows["codex"]["trust"] = codex_trust(codex_cwd, codex_hooks if rows["codex"]["available"] else None,
+                                         (codex_home / "config.toml") if codex_home else None)
+    for name, row in rows.items():
+        row["enabled"] = bool(row["registered"]) and config["runtimes"].get(name, True) is not False and (
+            name != "codex" or row["trust"]["status"] != "disabled")
+    elsewhere = [name for name in ("codex", "antigravity") if rows[name]["enabled"]]
+    disabled = [name for name in ("codex", "antigravity") if rows[name]["registered"] and not rows[name]["enabled"]]
+    disabled_note = f" ({' and '.join(disabled)} registered but disabled)" if disabled else ""
     off = provider is None and config.get("provider") == "off"
     if provider is None and config.get("provider") in PROVIDERS:
         provider = config["provider"]
@@ -1811,8 +1837,8 @@ def status_report(provider: str | None, *, env: dict, project_dir: Path, state_d
                          " but no provider is chosen in the project's config — detection is off (enable it with "
                          "seed_lessons.py --detector-provider openrouter|typesafe|openai|gemini)")
         else:
-            lines.append("hooks: not registered in .claude/settings.json or settings.local.json and no provider is "
-                         "chosen in the project's config — detection is off (enable it with "
+            lines.append("hooks: not registered in .claude/settings.json or settings.local.json" + disabled_note +
+                         " and no provider is chosen in the project's config — detection is off (enable it with "
                          "seed_lessons.py --detector-provider openrouter|typesafe|openai|gemini)")
         problems += 1
     state_path = Path(state_dir) / STATE_FILE
@@ -1830,7 +1856,7 @@ def status_report(provider: str | None, *, env: dict, project_dir: Path, state_d
         elif provider not in registered and elsewhere:
             lines.append(f"hooks: not registered for {provider} in Claude Code; registered for " + ", ".join(elsewhere))
         elif provider not in registered:
-            lines.append(f"hooks: not registered for {provider} — detection through it is off")
+            lines.append(f"hooks: not registered for {provider}{disabled_note} — detection through it is off")
             problems += 1
         elif missing:
             lines.append(f"hooks: {provider} is registered without {', '.join(missing)}")
@@ -1927,15 +1953,12 @@ def status_report(provider: str | None, *, env: dict, project_dir: Path, state_d
         lines.append(probe_line)
     lines.append("runtimes: Claude Code and Antigravity score prompts and tool failures; Codex 0.172.0 passes "
                  "raw command output without an exit status, so there only prompts are scored")
-    codex_cwd = root if root.is_dir() else Path(project_dir)
     for name, row in rows.items():
         row["available"] = bool(which(_BINARIES[name]))
         mine = [s for k, s in doc["sessions"].items() if k.startswith(name + ":")]
         row["last_event"] = max((s["last_seen"] for s in mine), default=None)
         row["keys_visible"] = [r["name"] for r in discovery if r["visible"] and any(
             not (name != "claude" and src["claude_code_only"]) for src in r["sources"])]
-    rows["codex"]["trust"] = codex_trust(codex_cwd, codex_hooks if rows["codex"]["available"] else None,
-                                         (codex_home / "config.toml") if codex_home else None)
     for name, row in rows.items():
         trust = row.get("trust")
         parts = [f"available {'yes' if row['available'] else 'no'}",

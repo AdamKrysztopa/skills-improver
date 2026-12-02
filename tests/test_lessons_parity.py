@@ -59,7 +59,7 @@ class Parity(unittest.TestCase):
                 ("UserPromptSubmit", {**codex, "prompt": CORRECTION}),
                 ("PostToolUse", {**codex, "tool_name": "Bash", "tool_use_id": "u1",
                                  "tool_input": {"command": "pytest tests/test_a.py"},
-                                 "tool_response": "Process exited with code 1\nOutput:\n"}),
+                                 "tool_response": "FAILED tests/test_a.py::test_x - AssertionError\n"}),
                 ("UserPromptSubmit", {**codex, "prompt": "ok, carry on with the plan"}),
             ],
             "antigravity": [
@@ -73,7 +73,7 @@ class Parity(unittest.TestCase):
         }
 
     def play(self, runtime, steps):
-        recorder = Recorder([0.2, 0.9, 0.1])
+        recorder = Recorder([0.2, 0.9, 0.1] if runtime != "codex" else [0.2, 0.1])
         state = self.tmp / ("state-" + runtime)
         replies = [D.run(event, payload, "openrouter", env={"OPENROUTER_API_KEY": KEY}, project_dir=self.project,
                          state_dir=state, now=T0 + i * 700, transport=recorder, runtime=runtime)
@@ -88,23 +88,28 @@ class Parity(unittest.TestCase):
             return "".join(step["systemMessage"]["systemMessage"] for step in reply.get("injectSteps", []))
         return reply["hookSpecificOutput"]["additionalContext"]
 
-    def test_the_same_correction_and_failure_give_identical_requests_and_the_same_nudge(self):
-        results = {runtime: self.play(runtime, steps) for runtime, steps in self.envelopes().items()}
+    def test_claude_and_antigravity_give_identical_requests_and_the_same_nudge_for_one_failure(self):
+        results = {r: self.play(r, steps) for r, steps in self.envelopes().items() if r != "codex"}
         bodies = {runtime: result[0] for runtime, result in results.items()}
         self.assertEqual(len(bodies["claude"]), 3)
-        self.assertEqual(bodies["codex"], bodies["claude"])
         self.assertEqual(bodies["antigravity"], bodies["claude"])
         texts = {runtime: [self.delivered(runtime, r) for r in result[1]] for runtime, result in results.items()}
         self.assertEqual(texts["claude"][0], "")
         self.assertIn("Possible lesson", texts["claude"][1])
-        self.assertEqual(texts["codex"][1], texts["claude"][1])
         self.assertEqual(texts["antigravity"][2], texts["claude"][1], "agy delivers at the next PreInvocation")
         self.assertEqual(texts["antigravity"][1], "")
+
+    def test_codex_prompts_reach_the_same_request_but_its_raw_command_output_is_never_scored(self):
+        claude, _ = self.play("claude", self.envelopes()["claude"])
+        codex, replies = self.play("codex", self.envelopes()["codex"])
+        self.assertEqual(codex[0], claude[0], "the same correction is scored identically")
+        self.assertEqual(len(codex), 2, "the failing command made no call")
+        self.assertEqual([e["k"] for e in codex[1]["state"]["events"]], ["prompt", "ok", "prompt"])
+        self.assertEqual([r for r in replies if r], [])
 
     def test_each_runtime_gets_its_own_reply_shape(self):
         replies = {runtime: self.play(runtime, steps)[1] for runtime, steps in self.envelopes().items()}
         self.assertEqual(replies["claude"][1]["hookSpecificOutput"]["hookEventName"], "PostToolUseFailure")
-        self.assertEqual(replies["codex"][1]["hookSpecificOutput"]["hookEventName"], "PostToolUse")
         self.assertEqual(replies["antigravity"][1], {})
         self.assertEqual(list(replies["antigravity"][2]), ["injectSteps"])
 
@@ -133,19 +138,33 @@ class EntryPoint(unittest.TestCase):
         again = self.run_hook(json.dumps(payload), "openrouter", env={**self.env, "CLAUDE_PROJECT_DIR": str(self.project)})
         self.assertEqual((again.returncode, again.stdout), (0, ""))
 
-    def test_codex_carries_notices_on_post_tool_use_and_prints_nothing_on_stop(self):
+    def test_codex_carries_notices_on_a_prompt_and_prints_nothing_on_stop(self):
         base = {"session_id": "s", "cwd": str(self.project), "model": "m", "permission_mode": "default",
                 "transcript_path": None, "turn_id": "t"}
-        post = {**base, "hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_input": {"command": "make"},
-                "tool_use_id": "c1", "tool_response": "Process exited with code 2\nOutput:\nboom\n"}
-        proc = self.run_hook(json.dumps(post), "openrouter", "--runtime", "codex")
+        prompt = {**base, "hook_event_name": "UserPromptSubmit", "prompt": CORRECTION}
+        proc = self.run_hook(json.dumps(prompt), "openrouter", "--runtime", "codex")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         reply = json.loads(proc.stdout)
-        self.assertEqual(reply["hookSpecificOutput"]["hookEventName"], "PostToolUse")
+        self.assertEqual(reply["hookSpecificOutput"]["hookEventName"], "UserPromptSubmit")
         self.assertIn("systemMessage", reply)
+        post = {**base, "hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_input": {"command": "make"},
+                "tool_use_id": "c1", "tool_response": "make: *** [all] Error 2\n"}
+        quiet = self.run_hook(json.dumps(post), "openrouter", "--runtime", "codex")
+        self.assertEqual((quiet.returncode, quiet.stdout), (0, ""))
         stop = self.run_hook(json.dumps({**base, "hook_event_name": "Stop", "last_assistant_message": "done",
                                          "stop_hook_active": False}), "openrouter", "--runtime", "codex")
         self.assertEqual((stop.returncode, stop.stdout), (0, ""))
+
+    def test_a_delivered_notice_is_acknowledged_by_the_entry_point_after_it_prints(self):
+        payload = {"hook_event_name": "UserPromptSubmit", "session_id": "s", "cwd": str(self.project),
+                   "prompt": CORRECTION}
+        env = {**self.env, "CLAUDE_PROJECT_DIR": str(self.project)}
+        first = self.run_hook(json.dumps(payload), "openrouter", env=env)
+        self.assertIn("no OPENROUTER_API_KEY", first.stdout)
+        state = json.loads(next((self.tmp / "xdg").rglob("jev-state.json")).read_text())
+        (session,) = state["sessions"].values()
+        self.assertEqual(session["outbox"], [])
+        self.assertTrue(session["told"]["no_key"]["delivered"])
 
     def test_antigravity_always_prints_valid_json(self):
         cases = (
@@ -184,10 +203,14 @@ class EntryPoint(unittest.TestCase):
             proc = self.run_hook(json.dumps({"hook_event_name": "UserPromptSubmit", "prompt": CORRECTION}), *argv)
             self.assertEqual((proc.returncode, proc.stdout), (0, ""))
 
-    def test_the_hook_loads_its_sibling_when_run_isolated_from_another_directory(self):
-        proc = self.run_hook("", "--status", "typesafe")
-        self.assertIn(proc.returncode, (0, 1))
-        self.assertNotIn("Traceback", proc.stderr)
+    def test_the_hook_and_its_runtime_module_load_together_under_isolated_mode(self):
+        proc = self.run_hook("", "--check")
+        self.assertEqual((proc.returncode, proc.stdout.strip()), (0, "ok"), proc.stderr)
+        lone = self.tmp / "hooks" / "lesson_detect.py"
+        lone.parent.mkdir()
+        shutil.copy(HOOK, lone)
+        broken = self.run_hook("", "--check", script=lone)
+        self.assertEqual((broken.returncode, broken.stdout.strip()), (1, ""))
 
 
 if __name__ == "__main__":

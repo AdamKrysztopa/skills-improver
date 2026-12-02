@@ -357,13 +357,13 @@ def planned_files(lay: Layout, empty_queue: bool, *, with_jev: bool = False) -> 
          "legacy": ["legacy/scripts/lessons_export.v1.5.0.py"]},
     ]
     if with_jev:
+        files.append({"dest": lay.detector_runtime, "src": "hooks/lessons_runtime.py", "kind": "code",
+                      "role": "runtime adapters and state locations shared by the detector hooks"})
         files.append({"dest": lay.detector, "src": "hooks/lesson_detect.py", "kind": "code",
                       "role": "Jev-assisted detection — Jev scores, Claude still writes the lesson", "part": "detector",
                       "legacy": ["legacy/hooks/lesson_detect.v1.3.0.py",
                                  "legacy/hooks/lesson_detect.v1.3.1.py", "legacy/hooks/lesson_detect.v1.4.2.py",
                                  "legacy/hooks/lesson_detect.v1.5.1.py"]})
-        files.append({"dest": lay.detector_runtime, "src": "hooks/lessons_runtime.py", "kind": "code",
-                      "role": "runtime adapters and state locations shared by the detector hooks"})
     return files
 
 
@@ -1646,6 +1646,11 @@ for command in ('python3 lessons_graph.py --entry - capture', 'python3 -m lesson
     if proc.returncode:
         detail = (proc.stderr.strip().splitlines() or [f"exit {proc.returncode}"])[-1]
         return [f"offline native capture check for {lay.detector} failed: {detail}"]
+    if "lessons_runtime" in (lay.root / lay.detector).read_text(encoding="utf-8", errors="replace"):
+        paired = subprocess.run([sys.executable, "-I", str(lay.root / lay.detector), "--check"], cwd=lay.root,
+                                env=verification_env(lay), capture_output=True, text=True, timeout=10)
+        if paired.returncode or paired.stdout.strip() != "ok":
+            return [f"{lay.detector} cannot load its runtime module {lay.detector_runtime}"]
     return []
 
 

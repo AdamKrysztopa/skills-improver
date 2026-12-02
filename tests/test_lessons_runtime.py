@@ -112,6 +112,15 @@ class RepoKey(Tmp):
         self.assertEqual(R.repo_key(wt / "pkg/a"), R.repo_key(main / "pkg/a"))
         self.assertEqual(R.repo_key(wt / "pkg/a" / "src"), R.repo_key(main / "pkg/a"))
 
+    def test_a_worktree_without_the_untracked_markers_still_resolves_the_main_checkouts_sub_root(self):
+        main = git_main(self.tmp / "mono")
+        seed(main / "pkg/a")
+        wt = git_worktree(main, self.tmp / "wt")
+        (wt / "pkg/a/src").mkdir(parents=True)
+        self.assertEqual(R.repo_key(wt / "pkg/a/src"), R.repo_key(main / "pkg/a"))
+        self.assertEqual(R.seeded_root(wt / "pkg/a/src"), wt / "pkg" / "a")
+        self.assertEqual(R.project_name(wt / "pkg/a/src"), "a")
+
     def test_a_submodule_is_keyed_by_its_own_git_dir(self):
         parent = seed(git_main(self.tmp / "parent"))
         modules = parent / ".git" / "modules" / "sub"
@@ -189,7 +198,7 @@ CODEX_BASE = {"session_id": "x1", "cwd": "/p", "model": "gpt-6.2-sol", "permissi
               "transcript_path": None, "turn_id": "t1"}
 CODEX_PROMPT = {**CODEX_BASE, "hook_event_name": "UserPromptSubmit", "prompt": "no, we use alembic here"}
 CODEX_POST = {**CODEX_BASE, "hook_event_name": "PostToolUse", "tool_use_id": "call_1", "tool_name": "Bash",
-              "tool_input": {"command": "pytest -x"}, "tool_response": "Process exited with code 1\nOutput:\nboom\n"}
+              "tool_input": {"command": "pytest -x"}, "tool_response": "AssertionError: 3 != 4\n"}
 AGY_BASE = {"conversationId": "g1", "workspacePaths": ["/p"], "cwd": "/p", "lastUserInput": "no, use alembic",
             "modelName": "auto", "transcriptPath": "/p/t.jsonl", "artifactDirectoryPath": "/p/a"}
 
@@ -246,32 +255,38 @@ class CodexContract(unittest.TestCase):
         self.assertEqual(R.project_dir("codex", CODEX_PROMPT, {"CLAUDE_PROJECT_DIR": "/other", "CODEX_PROJECT_DIR": "/o"}),
                          "/p")
 
-    def test_a_shell_failure_is_reduced_to_claudes_exit_code_text(self):
-        event = R.parse("codex", CODEX_POST)
-        self.assertEqual((event.effective, event.payload["tool_name"], event.payload["error"]),
-                         ("PostToolUseFailure", "Bash", "Exit code 1\nboom"))
-        self.assertEqual(event.payload["tool_input"], {"command": "pytest -x"})
+    def test_raw_shell_output_is_context_only_even_when_it_looks_like_a_failure(self):
+        for output in ("AssertionError: 3 != 4\n", "Process exited with code 1\nOutput:\nboom\n",
+                       "Exit code: 2\nOutput:\nboom\n", ""):
+            with self.subTest(output=output):
+                event = R.parse("codex", {**CODEX_POST, "tool_response": output})
+                self.assertEqual((event.failed, event.effective, event.skip),
+                                 (False, "PostToolUse", "codex_no_exit_status"))
+                self.assertEqual(event.payload["tool_input"], {"command": "pytest -x"})
+        gone = R.parse("codex", {k: v for k, v in CODEX_POST.items() if k != "tool_response"} | {"tool_response": None})
+        self.assertEqual((gone.failed, gone.skip), (False, "codex_no_exit_status"))
 
-    def test_failure_shapes(self):
+    def test_only_a_structured_result_carries_a_verdict(self):
         cases = (
-            ({"exit_code": 2, "output": "bad"}, "fail", "Exit code 2\nbad"),
-            ({"exitCode": 0, "stdout": "fine"}, "ok", ""),
-            ({"is_error": True, "output": "denied"}, "fail", "Tool error\ndenied"),
-            ("Process exited with code 3\nOutput:\nline", "fail", "Exit code 3\nline"),
-            ("Exit code: 4\nWall time: 0.1 seconds\nOutput:\nline", "fail", "Exit code 4\nline"),
-            ("Process exited with code 0\nOutput:\nExit code: 1 appears in the output", "ok", ""),
-            ("apply_patch verification failed: no such file", "fail", "apply_patch verification failed: no such file"),
-            ("output mentions Process exited with code 7 mid-line", "unknown", ""),
-            ({"weird": [1]}, "unknown", ""),
-            (None, "unknown", ""),
+            ({"exit_code": 2, "output": "bad"}, ("fail", "Exit code 2\nbad")),
+            ({"exitCode": 3}, ("fail", "Exit code 3")),
+            ({"exit_code": 0, "stdout": "fine"}, ("ok", "")),
+            ({"is_error": True, "output": "denied"}, ("fail", "Tool error\ndenied")),
+            ({"isError": True, "content": "denied"}, ("fail", "Tool error\ndenied")),
+            ("Process exited with code 3\nOutput:\nline", (None, "")),
+            ("apply_patch verification failed: no such file", (None, "")),
+            ({"weird": [1]}, (None, "")),
+            ({"exit_code": True}, (None, "")),
+            (None, (None, "")),
         )
-        for response, verdict, error in cases:
+        for response, expected in cases:
             with self.subTest(response=response):
-                self.assertEqual(R.codex_outcome(response), (verdict, error))
+                self.assertEqual(R.codex_outcome(response), expected)
 
-    def test_an_unknown_shell_response_is_context_not_a_failure_and_is_counted(self):
-        event = R.parse("codex", {**CODEX_POST, "tool_response": {"weird": 1}})
-        self.assertEqual((event.failed, event.unparsed, event.effective), (False, True, "PostToolUse"))
+    def test_a_structured_failure_is_scored_like_claudes(self):
+        event = R.parse("codex", {**CODEX_POST, "tool_response": {"exit_code": 1, "output": "boom"}})
+        self.assertEqual((event.effective, event.skip, event.payload["error"]),
+                         ("PostToolUseFailure", "", "Exit code 1\nboom"))
 
     def test_tool_name_and_argument_variants(self):
         for tool, args, command in (
@@ -280,23 +295,26 @@ class CodexContract(unittest.TestCase):
                 ("shell_command", {"command": "git status"}, "git status")):
             with self.subTest(tool=tool):
                 event = R.parse("codex", {**CODEX_POST, "tool_name": tool, "tool_input": args,
-                                          "tool_response": "Process exited with code 0\nOutput:\n"})
+                                          "tool_response": "ok\n"})
                 self.assertEqual((event.payload["tool_name"], event.payload["tool_input"]["command"]),
                                  ("Bash", command))
 
     def test_apply_patch_puts_the_first_changed_file_in_an_edit_event(self):
         patch = "*** Begin Patch\n*** Update File: src/a.py\n@@\n-x\n+y\n*** Add File: src/b.py\n+z\n*** End Patch"
-        event = R.parse("codex", {**CODEX_POST, "tool_name": "apply_patch", "tool_input": {"command": patch},
-                                  "tool_response": "Success. Updated the following files:\nM src/a.py\n"})
-        self.assertEqual((event.payload["tool_name"], event.payload["tool_input"]["file_path"], event.failed),
-                         ("Edit", "src/a.py", False))
-        broken = R.parse("codex", {**CODEX_POST, "tool_name": "apply_patch", "tool_input": {"command": patch},
-                                   "tool_response": "apply_patch verification failed: context mismatch"})
-        self.assertTrue(broken.failed)
+        done = "Success. Updated the following files:\nM src/a.py\n"
+        for tool_input in ({"command": patch}, patch):
+            with self.subTest(tool_input=type(tool_input).__name__):
+                event = R.parse("codex", {**CODEX_POST, "tool_name": "apply_patch", "tool_input": tool_input,
+                                          "tool_response": done})
+                self.assertEqual((event.payload["tool_name"], event.payload["tool_input"]["file_path"],
+                                  event.failed, event.skip), ("Edit", "src/a.py", False, ""))
 
-    def test_a_subagent_is_a_separate_conversation(self):
+    def test_a_subagent_shares_its_leads_session_caps(self):
         lead, worker = R.parse("codex", CODEX_POST), R.parse("codex", {**CODEX_POST, "agent_id": "w1"})
-        self.assertNotEqual(R.session_key("codex", lead.session, lead.agent), R.session_key("codex", worker.session, worker.agent))
+        self.assertEqual(R.session_key("codex", lead.session), R.session_key("codex", worker.session))
+        self.assertEqual(worker.agent, "w1")
+        claude = R.parse("claude", {**CLAUDE_FAIL, "agent_id": "sub"})
+        self.assertEqual(R.session_key("claude", claude.session), R.session_key("claude", R.parse("claude", CLAUDE_FAIL).session))
 
 
 class AntigravityContract(unittest.TestCase):
@@ -321,9 +339,10 @@ class AntigravityContract(unittest.TestCase):
         self.assertEqual((ok.failed, ok.carrier, ok.tool_use_id), (False, False, "toolu_1"))
         self.assertEqual((failed.effective, failed.payload["error"], failed.payload["tool_name"]),
                          ("PostToolUseFailure", "Exit code 2", "Bash"))
-        edit = R.parse("antigravity", self.post(toolCall={"id": "t", "name": "write_to_file",
-                                                          "args": {"TargetFile": "/p/src/a.py"}}))
-        self.assertEqual((edit.payload["tool_name"], edit.payload["tool_input"]["file_path"]), ("Edit", "/p/src/a.py"))
+        for tool, key in (("write_to_file", "TargetFile"), ("edit_file", "Path"), ("write_file", "Path")):
+            edit = R.parse("antigravity", self.post(toolCall={"id": "t", "name": tool, "args": {key: "/p/src/a.py"}}))
+            self.assertEqual((edit.payload["tool_name"], edit.payload["tool_input"]["file_path"]),
+                             ("Edit", "/p/src/a.py"), tool)
 
     def test_replies_are_always_valid_json_in_the_documented_shapes(self):
         note = [{"text": "nudge", "user": False}, {"text": "paused", "user": True}]
@@ -341,6 +360,30 @@ class AntigravityContract(unittest.TestCase):
         picked = R.parse("antigravity", self.post(cwd="/b/src", **many))
         self.assertEqual((picked.ambiguous, picked.project_dir), (False, "/b"))
         self.assertFalse(R.parse("antigravity", self.post()).ambiguous)
+
+    def test_symlinked_workspace_paths_still_match_the_agents_directory(self):
+        real = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(lambda: __import__("shutil").rmtree(real, ignore_errors=True))
+        (real / "a" / "src").mkdir(parents=True)
+        (real / "b").mkdir()
+        link = real / "link"
+        link.symlink_to(real)
+        picked = R.parse("antigravity", self.post(cwd=str(real / "a" / "src"),
+                                                  workspacePaths=[str(link / "a"), str(link / "b")]))
+        self.assertEqual((picked.ambiguous, picked.project_dir), (False, str(link / "a")))
+
+    def test_a_workspace_path_that_is_not_a_list_is_ignored(self):
+        event = R.parse("antigravity", self.post(workspacePaths="/a/b", cwd="/p"))
+        self.assertEqual((event.project_dir, event.ambiguous), ("/p", False))
+
+    def test_invocation_numbers_are_kept_including_zero_and_absent_means_unknown(self):
+        self.assertEqual(R.parse("antigravity", self.pre(invocationNum=0)).invocation, 0)
+        self.assertEqual(R.parse("antigravity", {k: v for k, v in self.pre().items() if k != "invocationNum"}).invocation, -1)
+
+    def test_pre_invocations_of_one_turn_have_distinct_identities_but_a_repeat_has_the_same(self):
+        first, second = R.parse("antigravity", self.pre()), R.parse("antigravity", self.pre(invocationNum=2))
+        self.assertNotEqual(R.event_identity(first), R.event_identity(second))
+        self.assertEqual(R.event_identity(first), R.event_identity(R.parse("antigravity", self.pre())))
 
     def test_unknown_events_are_ignored(self):
         self.assertIsNone(R.parse("antigravity", {**AGY_BASE, "hookEventName": "PostInvocation"}))

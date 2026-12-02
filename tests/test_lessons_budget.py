@@ -21,6 +21,11 @@ HOUR, DAY = 3600.0, 86400.0
 T0 = 1_700_000_000.0
 
 
+def private(path, text):
+    path.write_text(text)
+    path.chmod(0o600)
+
+
 def failure(i, sid="week", *, tool_use_id=None):
     payload = {"session_id": sid, "tool_name": "Bash", "tool_input": {"command": "pytest tests/test_x.py"},
                "error": "Exit code 1\n" + "kind-" + "abcdefghijklmnopqrstuvwxyz"[i % 26] * (3 + i // 26)}
@@ -61,7 +66,7 @@ class Harness(unittest.TestCase):
 
     def configure(self, **limits):
         self.state.mkdir(parents=True, exist_ok=True)
-        (self.state / D.CONFIG_FILE).write_text(json.dumps(limits))
+        private(self.state / D.CONFIG_FILE, json.dumps(limits))
 
     @staticmethod
     def text(out):
@@ -163,7 +168,7 @@ class Spend(Harness):
         scores = Scores(0.1)
         shared = dirs["main_a"]
         shared.mkdir(parents=True)
-        (shared / D.CONFIG_FILE).write_text(json.dumps({"max_calls": 2}))
+        private(shared / D.CONFIG_FILE, json.dumps({"max_calls": 2}))
         self.hook("PostToolUseFailure", failure(0, "m"), scores, 0, state=shared, project=main / "pkg/a")
         self.hook("PostToolUseFailure", failure(1, "w"), scores, 1, state=shared, project=wt / "pkg/a")
         out = self.hook("PostToolUseFailure", failure(2, "m"), scores, 2, state=shared, project=main / "pkg/a")
@@ -188,8 +193,8 @@ class Spend(Harness):
         self.state.mkdir(parents=True)
         old = {"v": 2, "window": [{"k": "fail", "key": "x"}], "fired": ["s"], "nudges": 3, "cooldown_until": T0 + 9e6,
                "calls": 30, "errs": 0, "paused_until": T0 + 9e6, "blocked": True, "last": None, "pending": []}
-        (self.state / "week.json").write_text(json.dumps(old))
-        (self.state / D.STATE_FILE).write_text(json.dumps(old))
+        private(self.state / "week.json", json.dumps(old))
+        private(self.state / D.STATE_FILE, json.dumps(old))
         scores = Scores(0.95)
         out = self.hook("PostToolUseFailure", failure(0), scores, 0)
         self.assertIn("Possible lesson", self.text(out))
@@ -242,15 +247,17 @@ class Blocked(Harness):
         self.assertIsNone(self.hook("PostToolUseFailure", failure(1, "a"), scores, 60))
         self.assertEqual(scores.calls, [])
         self.hook("PostToolUseFailure", failure(2), scores, 120, env={"OPENROUTER_API_KEY": KEY + "-new"})
-        self.assertEqual(len(scores.calls), 1)
-        self.assertIsNone(self.doc()["blocked"])
+        self.assertEqual(len(scores.calls), 1, "a different key is not blocked")
+        self.assertEqual(len(self.doc()["blocked"]), 1, "and the first key's block is left for that key")
+        self.assertIsNone(self.hook("PostToolUseFailure", failure(3, "a"), scores, 180))
+        self.assertEqual(len(scores.calls), 1, "the first key stays blocked")
 
     def test_a_block_is_retried_after_six_hours_without_repeating_the_notice(self):
         self.fail_with("credit", 0)
         self.assertIsNotNone(self.doc()["blocked"])
         out = self.fail_with("credit", 6 * HOUR + 1, i=1)
         self.assertIsNone(out, "the same episode is not announced twice")
-        block = self.doc()["blocked"]
+        (block,) = self.doc()["blocked"].values()
         self.assertEqual(block["since"], T0)
         self.assertGreater(block["retry_at"], T0 + 6 * HOUR)
 
@@ -320,11 +327,230 @@ class Outbox(Harness):
         self.assertEqual(self.hook(None, payload, scores, 0, runtime="antigravity"), {})
         self.assertEqual((scores.calls, self.doc()["skips"]), ([], {"workspace_ambiguous": 1}))
 
-    def test_codex_context_free_failures_are_counted(self):
+    def test_codex_raw_command_output_is_context_and_never_scored_as_a_failure(self):
         base = {"session_id": "x", "cwd": str(self.project), "hook_event_name": "PostToolUse", "tool_name": "Bash",
-                "tool_input": {"command": "make"}, "tool_use_id": "c1", "tool_response": {"mystery": True}}
-        self.assertIsNone(self.hook(None, base, Scores(0.9), 0, runtime="codex"))
-        self.assertEqual(self.doc()["skips"], {"unparsed_failure": 1})
+                "tool_input": {"command": "make"}, "tool_use_id": "c1",
+                "tool_response": "Process exited with code 2\nOutput:\nboom\n"}
+        scores = Scores(0.9)
+        self.assertIsNone(self.hook(None, base, scores, 0, runtime="codex"))
+        self.assertEqual(scores.calls, [])
+        self.assertEqual(self.doc()["skips"], {"codex_no_exit_status": 1})
+
+
+class Rotation(Harness):
+    def test_another_keys_reservation_does_not_clear_this_keys_block(self):
+        self.fail_with = lambda kind, at, key, i, sid: self.hook(
+            "PostToolUseFailure", failure(i, sid), Scores(error=kind), at, env={"OPENROUTER_API_KEY": key})
+        self.fail_with("auth", 0, KEY, 0, "a")
+        scores = Scores(0.1)
+        self.hook("PostToolUseFailure", failure(1, "b"), scores, 60, env={"OPENROUTER_API_KEY": KEY + "-b"})
+        self.assertEqual(len(scores.calls), 1)
+        before = len(scores.calls)
+        self.assertIsNone(self.hook("PostToolUseFailure", failure(2, "a"), scores, 120))
+        self.assertEqual(len(scores.calls), before, "worktree A is still held back after B ran")
+
+    def test_a_late_success_does_not_lift_a_block_a_newer_failure_installed(self):
+        doc, limits, ev = D.new_state(), D.load_limits(self.state), {"k": "fail", "key": "Bash", "err": "x"}
+        session = D.new_session(T0)
+        slow, _ = D._reserve(doc, session, ev, "openrouter", "fp", limits, T0)
+        fast, _ = D._reserve(doc, D.new_session(T0), {**ev, "err": "y"}, "openrouter", "fp", limits, T0 + 1)
+        D._settle(doc, D.new_session(T0), fast, ev, provider="openrouter", key_fp="fp", runtime="claude", name="p",
+                  score=None, exc=D.JevError("auth"), now=T0 + 2, limits=limits)
+        self.assertEqual(len(doc["blocked"]), 1)
+        D._settle(doc, session, slow, ev, provider="openrouter", key_fp="fp", runtime="claude", name="p",
+                  score=0.1, exc=None, now=T0 + 3, limits=limits)
+        self.assertEqual(len(doc["blocked"]), 1, "the success started before the block existed")
+
+    def test_two_bad_keys_then_a_good_one_still_end_with_a_recovery_line(self):
+        def fail(key, at, i):
+            out = self.hook("PostToolUseFailure", failure(i, "s"), Scores(error="auth"), at, env={"OPENROUTER_API_KEY": key})
+            return self.text(out)
+
+        self.assertIn("rejected the API key", fail("bad-key-one-xxxxxxxx", 0, 0))
+        self.assertIn("rejected the API key", fail("bad-key-two-xxxxxxxx", 60, 1))
+        good = self.hook("PostToolUseFailure", failure(2, "s"), Scores(0.1), 120,
+                         env={"OPENROUTER_API_KEY": "good-key-xxxxxxxxxx"})
+        self.assertIn("resumed", self.text(good))
+
+    def test_a_same_kind_block_keeps_one_episode_so_its_recovery_reaches_the_session(self):
+        self.hook("PostToolUseFailure", failure(0, "s"), Scores(error="credit"), 0)
+        self.hook("PostToolUseFailure", failure(1, "s"), Scores(error="credit"), 6 * HOUR + 1)
+        again = self.hook("PostToolUseFailure", failure(2, "s"), Scores(0.1), 12 * HOUR + 10)
+        self.assertIn("resumed", self.text(again))
+        self.assertEqual(self.doc()["blocked"], {})
+
+
+class NoKeyScope(Harness):
+    def test_a_session_without_a_key_is_not_told_it_resumed_when_another_session_succeeds(self):
+        self.hook("PostToolUseFailure", failure(0, "bare"), Scores(0.1), 0, env={})
+        self.hook("PostToolUseFailure", failure(1, "keyed"), Scores(0.1), 10)
+        bare = next(s for s in self.doc()["sessions"].values() if s["told"].get("no_key"))
+        self.assertEqual([m["kind"] for m in bare["outbox"]], [])
+        still = self.hook("PostToolUseFailure", failure(2, "bare"), Scores(0.1), 20, env={})
+        self.assertIsNone(still)
+
+    def test_the_session_hears_it_resumed_after_its_own_successful_call_with_a_key(self):
+        self.hook("PostToolUseFailure", failure(0, "s"), Scores(0.1), 0, env={})
+        out = self.hook("PostToolUseFailure", failure(1, "s"), Scores(0.1), 10)
+        self.assertIn("resumed", self.text(out))
+        self.assertNotIn("no OPENROUTER_API_KEY", self.text(out))
+
+    def test_a_notice_that_never_reached_the_model_is_not_followed_by_a_resume(self):
+        pending = []
+        self.assertIsNotNone(D.run("PostToolUseFailure", failure(0, "s"), "openrouter", env={}, project_dir=self.project,
+                                   state_dir=self.state, now=T0, transport=Scores(0.1), pending_ack=pending))
+        out = self.hook("PostToolUseFailure", failure(1, "s"), Scores(0.1), 10)
+        self.assertNotIn("resumed", self.text(out))
+
+
+class Delivery(Harness):
+    def run_unacked(self, payload, at, transport, pending, env=None):
+        return D.run("PostToolUseFailure", payload, "openrouter", env=self.env if env is None else env,
+                     project_dir=self.project, state_dir=self.state, now=T0 + at, transport=transport,
+                     pending_ack=pending)
+
+    def test_a_notice_stays_queued_until_the_output_is_acknowledged(self):
+        first, second = [], []
+        out = self.run_unacked(failure(0), 0, Scores(0.1), first, env={})
+        self.assertIn("no OPENROUTER_API_KEY", self.text(out))
+        again = self.run_unacked(failure(1), 5, Scores(0.1), second, env={})
+        self.assertEqual(self.text(again), self.text(out), "killed before the write: delivered again, not lost")
+        D.acknowledge(self.state, second, T0 + 6)
+        self.assertIsNone(self.run_unacked(failure(2), 10, Scores(0.1), [], env={}))
+        session = next(iter(self.doc()["sessions"].values()))
+        self.assertTrue(session["told"]["no_key"]["delivered"])
+
+    def test_an_expired_undelivered_notice_is_announced_again_while_the_condition_lasts(self):
+        base = {"conversationId": "g", "workspacePaths": [str(self.project)], "cwd": str(self.project),
+                "executionId": "e", "lastUserInput": "fix it now please"}
+        post = {**base, "hookEventName": "PostToolUse", "error": "exit status 1",
+                "toolCall": {"id": "t1", "name": "run_command", "args": {"CommandLine": "make"}}}
+        pre = {**base, "hookEventName": "PreInvocation", "invocationNum": 2}
+        self.assertEqual(self.hook(None, post, Scores(0.9), 0, runtime="antigravity", env={}), {})
+        stale = self.hook(None, pre, Scores(0.1), 13 * HOUR, runtime="antigravity", env={})
+        self.assertEqual(stale, {}, "the expired notice is dropped")
+        post2 = {**post, "toolCall": {"id": "t2", "name": "run_command", "args": {"CommandLine": "make again"}}}
+        self.hook(None, post2, Scores(0.9), 13 * HOUR + 1, runtime="antigravity", env={})
+        fresh = self.hook(None, {**pre, "invocationNum": 3}, Scores(0.1), 13 * HOUR + 2, runtime="antigravity", env={})
+        self.assertIn("no OPENROUTER_API_KEY", fresh["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+    def test_a_failed_settlement_write_emits_nothing_and_charges_nothing_then_nudges_once(self):
+        real, writes = D.save_state, []
+
+        def flaky(path, doc):
+            writes.append(1)
+            if len(writes) == 2:
+                raise OSError("disk full")
+            return real(path, doc)
+
+        with mock.patch.object(D, "save_state", flaky):
+            out = self.hook("PostToolUseFailure", failure(0), Scores(0.95), 0)
+        self.assertIsNone(out)
+        self.assertEqual(next(iter(self.doc()["sessions"].values()))["nudge_ts"], [])
+        nudges = [self.hook("PostToolUseFailure", failure(i), Scores(0.95), 700 * i) for i in (1, 2)]
+        self.assertEqual(sum("Possible lesson" in self.text(o) for o in nudges), 2)
+        self.assertEqual(len(next(iter(self.doc()["sessions"].values()))["nudge_ts"]), 2)
+
+    def test_antigravity_flushes_on_a_fast_second_invocation_of_the_same_turn(self):
+        base = {"conversationId": "g", "workspacePaths": [str(self.project)], "cwd": str(self.project),
+                "executionId": "e1", "lastUserInput": "fix the failing test please"}
+        pre = {**base, "hookEventName": "PreInvocation"}
+        post = {**base, "hookEventName": "PostToolUse", "error": "exit status 1",
+                "toolCall": {"id": "t", "name": "run_command", "args": {"CommandLine": "pytest -x"}}}
+        scores = Scores(0.95)
+        self.hook(None, {**pre, "invocationNum": 1}, Scores(0.1), 0.0, runtime="antigravity")
+        self.hook(None, post, scores, 0.5, runtime="antigravity")
+        second = self.hook(None, {**pre, "invocationNum": 2}, Scores(0.1), 1.2, runtime="antigravity")
+        self.assertIn("Possible lesson", second["injectSteps"][0]["systemMessage"]["systemMessage"])
+        third = self.hook(None, {**pre, "invocationNum": 3}, Scores(0.1), 1.9, runtime="antigravity")
+        self.assertEqual(third, {})
+        self.assertNotIn("duplicate", self.doc()["skips"])
+
+    def test_antigravity_counts_an_invocation_number_of_zero_as_a_new_turn(self):
+        pre = {"conversationId": "g", "workspacePaths": [str(self.project)], "cwd": str(self.project),
+               "lastUserInput": "same words again please", "hookEventName": "PreInvocation"}
+        scores = Scores(0.1)
+        self.hook(None, {**pre, "invocationNum": 3}, scores, 0, runtime="antigravity")
+        self.hook(None, {**pre, "invocationNum": 0}, scores, 700, runtime="antigravity")
+        self.assertEqual(len(scores.calls), 2)
+
+    def test_a_repeat_of_the_same_invocation_is_dropped_and_does_not_extend_its_own_window(self):
+        pre = {"conversationId": "g", "workspacePaths": [str(self.project)], "cwd": str(self.project),
+               "lastUserInput": "one prompt for the turn", "hookEventName": "PreInvocation", "invocationNum": 1,
+               "executionId": "e"}
+        scores = Scores(0.1)
+        for at in (0, 1.5, 3.0):
+            self.hook(None, pre, scores, at, runtime="antigravity")
+        self.assertEqual(self.doc()["skips"]["duplicate"], 1)
+        self.assertEqual(len(scores.calls), 1)
+
+
+class SharedCaps(Harness):
+    def test_subagents_of_one_claude_session_share_its_nudge_cap(self):
+        self.configure(max_nudges=1)
+        scores = Scores(0.95)
+        lead = self.hook("PostToolUseFailure", failure(0, "one"), scores, 0)
+        helper = self.hook("PostToolUseFailure", {**failure(1, "one"), "agent_id": "sub"}, scores, 700)
+        self.assertIn("Possible lesson", self.text(lead))
+        self.assertIn("used up", self.text(helper))
+        self.assertEqual(len(self.doc()["sessions"]), 1)
+
+
+class Hygiene(Harness):
+    def test_the_next_slot_after_a_cap_is_lowered_is_when_a_slot_really_frees(self):
+        self.assertEqual(D.next_slot([0, HOUR, 2 * HOUR], 2, 23 * HOUR), HOUR + DAY)
+        self.assertEqual(D.next_slot([0, HOUR, 2 * HOUR], 3, 23 * HOUR), 0 + DAY)
+        self.assertEqual(D.next_slot([0], 3, 5.0), 5.0)
+        self.assertEqual(D.next_slot([0, HOUR], 1, 25 * HOUR), HOUR + DAY, "an expired timestamp is never the slot")
+
+    def test_a_lowered_cap_announces_the_slot_that_actually_frees(self):
+        scores = Scores(0.1)
+        for i, at in enumerate((0, HOUR, 2 * HOUR)):
+            self.hook("PostToolUseFailure", failure(i), scores, at)
+        self.configure(max_calls=2)
+        out = self.hook("PostToolUseFailure", failure(9), scores, 23 * HOUR)
+        self.assertIn(D._when(T0 + HOUR + DAY), self.text(out))
+
+    def test_stored_event_text_is_dropped_after_six_hours_even_without_a_key(self):
+        self.hook("UserPromptSubmit", {"session_id": "s", "prompt": "remember the private migration detail"},
+                  Scores(0.1), 0)
+        self.assertTrue(next(iter(self.doc()["sessions"].values()))["window"])
+        self.hook("PostToolUse", {"session_id": "s", "tool_name": "Bash", "tool_input": {"command": "ls"}},
+                  Scores(0.1), 7 * HOUR, env={})
+        self.assertEqual(next(iter(self.doc()["sessions"].values()))["window"], [])
+
+
+class DotEnv(Harness):
+    def worktree(self):
+        main = self.tmp / "main"
+        (main / ".git").mkdir(parents=True)
+        for root in (main / "pkg" / "a",):
+            (root / ".claude" / "hooks").mkdir(parents=True)
+            (root / ".claude" / "hooks" / "lesson_detect.py").write_text("")
+        meta = main / ".git" / "worktrees" / "w"
+        meta.mkdir(parents=True)
+        (meta / "commondir").write_text("../..\n")
+        wt = self.tmp / "wt"
+        (wt / "pkg" / "a" / "src").mkdir(parents=True)
+        (wt / ".git").write_text(f"gitdir: {meta}\n")
+        return main, wt
+
+    def test_the_worktrees_root_env_beats_the_main_checkouts_even_from_a_subdirectory(self):
+        main, wt = self.worktree()
+        (main / "pkg/a/.env").write_text("OPENROUTER_API_KEY=main-key\n")
+        (wt / "pkg/a/.env").write_text("OPENROUTER_API_KEY=worktree-key\n")
+        self.assertEqual(D.find_key("openrouter", {}, wt / "pkg/a/src"), "worktree-key")
+        (wt / "pkg/a/.env").unlink()
+        self.assertEqual(D.find_key("openrouter", {}, wt / "pkg/a/src"), "main-key")
+        self.assertEqual(D.find_key("openrouter", {"OPENROUTER_API_KEY": "env-key"}, wt / "pkg/a/src"), "env-key")
+
+    def test_a_subdirectory_finds_the_seeded_roots_env_outside_git_too(self):
+        root = self.tmp / "plain"
+        (root / ".claude" / "hooks").mkdir(parents=True)
+        (root / ".claude" / "hooks" / "lesson_detect.py").write_text("")
+        (root / "src").mkdir()
+        (root / ".env").write_text("OPENROUTER_API_KEY=root-key\n")
+        self.assertEqual(D.find_key("openrouter", {}, root / "src"), "root-key")
 
 
 if __name__ == "__main__":

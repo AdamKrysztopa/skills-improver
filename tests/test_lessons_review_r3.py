@@ -47,6 +47,7 @@ class UpgradeRoundThree(MigrationBase):
         marker = "legacy-private-payload"
         window = [{"k": "ok", "key": "Bash:payload", "cmd": f"payload={marker}"}]
         state.write_text(json.dumps({**D.new_state(), "v": 1, "window": window, "calls": 3}))
+        state.chmod(0o600)
         upgraded = D.load_state(state, now=time.time())
         self.assertEqual(upgraded, D.new_state())
         self.assertNotIn(marker, json.dumps(upgraded))

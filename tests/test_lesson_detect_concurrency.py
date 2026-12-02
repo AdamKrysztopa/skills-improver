@@ -125,9 +125,23 @@ class Concurrency(unittest.TestCase):
         ev = {"k": "fail", "key": "Bash", "err": "x"}
         first, _ = D._reserve(doc, session, ev, "openrouter", "fp", limits, self.now)
         second, _ = D._reserve(doc, {**D.new_session(self.now)}, {**ev, "err": "y"}, "openrouter", "fp", limits, self.now)
-        D._settle(doc, session, first, ev, "PostToolUseFailure", provider="openrouter", key_fp="fp",
+        D._settle(doc, session, first, ev, provider="openrouter", key_fp="fp",
                   runtime="claude", name="p", score=0.1, exc=None, now=self.now, limits=limits)
         self.assertEqual([p["id"] for p in doc["pending"]], [second])
+
+    def test_a_settlement_for_a_reaped_reservation_is_ignored(self):
+        doc, session = D.new_state(), D.new_session(self.now)
+        limits = D.load_limits(self.state)
+        ev = {"k": "fail", "key": "Bash", "err": "x"}
+        reservation, _ = D._reserve(doc, session, ev, "openrouter", "fp", limits, self.now)
+        D._reap(doc, self.now + D.STALE_S)
+        self.assertEqual((doc["pending"], doc["errs"]), ([], 1))
+        made = D._settle(doc, session, reservation, ev, provider="openrouter", key_fp="fp", runtime="claude",
+                         name="p", score=None, exc=D.JevError("transient"), now=self.now + 30, limits=limits)
+        self.assertEqual((made, doc["errs"], doc["last"]), ([], 1, None), "one killed hook is one error, not two")
+        late = D._settle(doc, session, reservation, ev, provider="openrouter", key_fp="fp", runtime="claude",
+                         name="p", score=0.99, exc=None, now=self.now + 31, limits=limits)
+        self.assertEqual((late, session["nudge_ts"]), ([], []))
 
     def test_a_held_lock_excludes_and_times_out_without_spending(self):
         target = self.state / D.STATE_FILE

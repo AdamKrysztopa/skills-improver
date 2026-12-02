@@ -19,7 +19,7 @@ from pathlib import Path
 RUNTIMES = ("claude", "codex", "antigravity")
 STATE_NAME = "lessons-loop"
 LOOP_MARKERS = (".claude/hooks/lesson_detect.py", ".claude/lessons-loop.json",
-                ".claude/hooks/session_start_lessons.py")
+                ".claude/hooks/lessons_runtime.py")
 
 _CARRIERS = {
     "claude": ("UserPromptSubmit", "PostToolUse", "PostToolUseFailure"),
@@ -57,14 +57,36 @@ def git_layout(start):
     return None
 
 
-def _seeded_root(start, top):
+def _has_marker(directory):
+    return any((directory / marker).exists() for marker in LOOP_MARKERS)
+
+
+def _main_top(common):
+    return common.parent if common.name == ".git" else None
+
+
+def _seeded_root(start, top, main_top=None):
+    """Nearest ancestor of `start` (up to `top`) holding the loop; a linked worktree may lack the
+    untracked marker files, so the same relative path in the main checkout counts too."""
     here = Path(start).resolve()
     for candidate in (here, *here.parents):
-        if any((candidate / marker).exists() for marker in LOOP_MARKERS):
+        if _has_marker(candidate):
+            return candidate
+        if main_top is not None and top in (candidate, *candidate.parents) \
+                and _has_marker(main_top / candidate.relative_to(top)):
             return candidate
         if candidate == top:
             break
     return None
+
+
+def seeded_root(project_dir):
+    """This checkout's own root for the loop `project_dir` belongs to, or None when it cannot be told."""
+    here = Path(project_dir).resolve()
+    layout = git_layout(here)
+    if layout is None:
+        return _seeded_root(here, Path(here.anchor))
+    return _seeded_root(here, layout[0], _main_top(layout[1]))
 
 
 def repo_key(project_dir):
@@ -75,7 +97,7 @@ def repo_key(project_dir):
         root = _seeded_root(here, Path(here.anchor)) or here
         return hashlib.sha256(os.fsencode(root)).hexdigest()[:16]
     top, common = layout
-    root = _seeded_root(here, top)
+    root = _seeded_root(here, top, _main_top(common))
     relative = root.relative_to(top).as_posix() if root else "."
     return hashlib.sha256(os.fsencode(common) + b"\0" + relative.encode("utf-8")).hexdigest()[:16]
 
@@ -87,7 +109,7 @@ def main_checkout(project_dir):
     if layout is None or layout[1].name != ".git":
         return None
     top, common = layout
-    root = _seeded_root(here, top) or top
+    root = _seeded_root(here, top, common.parent) or top
     return common.parent / root.relative_to(top)
 
 
@@ -123,7 +145,7 @@ class Event:
     """
 
     def __init__(self, runtime, name, session, payload, *, project_dir="", agent="", tool_use_id="",
-                 failed=False, prompt_key="", invocation=0, ambiguous=False, unparsed=False):
+                 failed=False, prompt_key="", invocation=-1, ambiguous=False, skip=""):
         self.runtime = runtime
         self.name = name
         self.session = session or "nosession"
@@ -135,7 +157,7 @@ class Event:
         self.prompt_key = prompt_key
         self.invocation = invocation
         self.ambiguous = ambiguous
-        self.unparsed = unparsed
+        self.skip = skip
 
     @property
     def effective(self):
@@ -147,16 +169,17 @@ class Event:
         return self.name in _CARRIERS.get(self.runtime, ())
 
 
-def session_key(runtime, session, agent=""):
-    """Opaque key for one conversation (and one subagent of it) inside the shared state document."""
-    digest = hashlib.sha256((str(session) + "\0" + str(agent)).encode("utf-8")).hexdigest()[:16]
-    return f"{runtime}:{digest}"
+def session_key(runtime, session):
+    """Opaque key for one conversation inside the shared state document; subagents share their lead's caps."""
+    return f"{runtime}:{hashlib.sha256(str(session).encode('utf-8')).hexdigest()[:16]}"
 
 
 def event_identity(event):
     """Stable identity for deduplicating one invocation delivered twice by double registration."""
     if event.tool_use_id:
         return f"{event.runtime}:{event.session}:tool:{event.tool_use_id}", 600
+    if event.name == "PreInvocation":
+        return f"{event.runtime}:{event.session}:pre:{event.prompt_key}:{event.invocation}", 2
     blob = json.dumps(event.payload, sort_keys=True, default=str)
     digest = hashlib.sha256(f"{event.runtime}\0{event.session}\0{event.name}\0{blob}".encode("utf-8"))
     return "h:" + digest.hexdigest()[:20], 2
@@ -178,7 +201,9 @@ def _agy_project(payload):
     listed = payload.get("workspacePaths")
     spaces = [p for p in (listed if isinstance(listed, list) else ()) if isinstance(p, str) and p]
     if len(spaces) > 1:
-        inside = [p for p in spaces if cwd and (cwd == p or cwd.startswith(p.rstrip("/") + "/"))]
+        real = os.path.realpath(cwd) if cwd else ""
+        inside = [p for p in spaces if real and (real == os.path.realpath(p)
+                                                 or real.startswith(os.path.realpath(p).rstrip("/") + "/"))]
         return (inside[0], False) if len(inside) == 1 else (cwd or spaces[0], True)
     return (spaces[0] if spaces else cwd), False
 
@@ -218,9 +243,7 @@ _EDIT_TOOLS = {"apply_patch", "applypatch", "edit", "write", "multiedit", "edit_
                "file_change", "code_action", "replace_file_content", "multi_replace_file_content",
                "write_to_file"}
 _PATCH_FILE = re.compile(r"(?m)^\*\*\* (?:Add|Update|Delete) File: (.+?)\s*$")
-_EXIT_LINE = re.compile(r"(?m)^(?:Process exited with code|Exit code:?) (\d+)\b")
-_PATCH_FAILED = re.compile(r"(?m)^apply_patch verification failed")
-_PATCH_PATH_KEYS = ("file_path", "path", "TargetFile", "AbsolutePath", "FilePath", "target_file")
+_PATCH_PATH_KEYS = ("file_path", "path", "Path", "TargetFile", "AbsolutePath", "FilePath", "target_file")
 
 
 def _command_of(args):
@@ -253,61 +276,54 @@ def _output_text(response):
 
 
 def codex_outcome(response):
-    """("fail", error text) | ("ok", "") | ("unknown", "") for a Codex `tool_response`."""
-    if isinstance(response, dict):
-        if response.get("is_error") is True or response.get("isError") is True:
-            return "fail", "Tool error\n" + _output_text(response).strip()
-        for key in ("exit_code", "exitCode", "code"):
-            code = response.get(key)
-            if isinstance(code, int) and not isinstance(code, bool):
-                return _exit_result(code, _output_text(response))
-    text = _output_text(response)
-    if _PATCH_FAILED.search(text):
-        return "fail", text.strip()
-    match = _EXIT_LINE.search(text)
-    if match:
-        return _exit_result(int(match[1]), text[match.end():])
-    return "unknown", ""
+    """("fail", error text) | ("ok", "") | (None, "") for a Codex `tool_response`.
 
-
-def _exit_result(code, text):
-    if code == 0:
-        return "ok", ""
-    marker = re.search(r"(?m)^Output:[ \t]*\n?", text)
-    body = (text[marker.end():] if marker else text).strip()
-    return "fail", f"Exit code {code}" + (f"\n{body}" if body else "")
+    Codex 0.172.0 hands PostToolUse the raw output string of a shell command, with no exit status
+    (core/src/tools/context.rs, `post_tool_use_response`), and never dispatches PostToolUse for a
+    failed patch. A string therefore says nothing about success and is never guessed at; only a
+    structured result that carries an exit code or an error flag counts.
+    """
+    if not isinstance(response, dict):
+        return None, ""
+    if response.get("is_error") is True or response.get("isError") is True:
+        return "fail", "Tool error\n" + _output_text(response).strip()
+    for key in ("exit_code", "exitCode"):
+        code = response.get(key)
+        if isinstance(code, int) and not isinstance(code, bool):
+            if code == 0:
+                return "ok", ""
+            body = _output_text(response).strip()
+            return "fail", f"Exit code {code}" + (f"\n{body}" if body else "")
+    return None, ""
 
 
 def _parse_codex(payload):
     name = payload.get("hook_event_name")
     if name not in ("UserPromptSubmit", "PostToolUse", "Stop", "SessionStart"):
         return None
-    agent = _text(payload.get("agent_id"))
     base = {"session_id": _text(payload.get("session_id")), "cwd": _text(payload.get("cwd"))}
-    event = Event("codex", name, base["session_id"], base, project_dir=base["cwd"], agent=agent,
-                  tool_use_id=_text(payload.get("tool_use_id")))
+    event = Event("codex", name, base["session_id"], base, project_dir=base["cwd"],
+                  agent=_text(payload.get("agent_id")), tool_use_id=_text(payload.get("tool_use_id")))
     if name == "UserPromptSubmit":
         event.payload = {**base, "prompt": payload.get("prompt")}
         return event
     if name != "PostToolUse":
         return event
     tool = _text(payload.get("tool_name"))
-    args = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
+    raw_input = payload.get("tool_input")
+    args = raw_input if isinstance(raw_input, dict) else {"command": raw_input} if isinstance(raw_input, str) else {}
     response = payload.get("tool_response")
     lowered = tool.lower()
+    verdict, error = codex_outcome(response)
     if lowered in _SHELL_TOOLS:
         shaped = {"tool_name": "Bash", "tool_input": {"command": _command_of(args)}}
-        verdict, error = codex_outcome(response)
-        event.failed = verdict == "fail"
-        event.unparsed = verdict == "unknown"
+        if verdict is None:
+            event.skip = "codex_no_exit_status"
     elif lowered in _EDIT_TOOLS:
         shaped = {"tool_name": "Edit", "tool_input": {"file_path": _edit_path(args)}}
-        verdict, error = codex_outcome(response)
-        event.failed = verdict == "fail"
     else:
         shaped = {"tool_name": tool, "tool_input": args}
-        verdict, error = codex_outcome(response)
-        event.failed = verdict == "fail"
+    event.failed = verdict == "fail"
     event.payload = {**base, **shaped, "tool_response": response}
     if event.failed:
         event.payload["error"] = error
@@ -333,7 +349,8 @@ def _parse_antigravity(payload):
         event.payload = {**base, "prompt": prompt}
         event.prompt_key = hashlib.sha256(
             (_text(payload.get("executionId")) + "\0" + prompt).encode("utf-8")).hexdigest()[:16]
-        event.invocation = payload.get("invocationNum") if isinstance(payload.get("invocationNum"), int) else 0
+        number = payload.get("invocationNum")
+        event.invocation = number if isinstance(number, int) and not isinstance(number, bool) else -1
         return event
     if name == "PostToolUse":
         call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
@@ -390,7 +407,6 @@ def render(runtime, event_name, messages):
 
 def project_name(project_dir):
     """Short name of the seeded root holding `project_dir`, for messages."""
-    here = Path(project_dir).resolve()
-    layout = git_layout(here)
-    root = _seeded_root(here, layout[0] if layout else Path(here.anchor)) or (layout[0] if layout else here)
+    layout = git_layout(project_dir)
+    root = seeded_root(project_dir) or (layout[0] if layout else Path(project_dir).resolve())
     return root.name or str(root)

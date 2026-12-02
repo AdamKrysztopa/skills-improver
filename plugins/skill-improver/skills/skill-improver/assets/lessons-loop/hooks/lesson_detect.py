@@ -30,6 +30,7 @@ import importlib.util
 import json
 import os
 import re
+import stat
 import sys
 import threading
 import time
@@ -304,11 +305,10 @@ def find_key(provider: str, env: dict, project_dir: Path) -> str | None:
         return env[name]
     places = [Path(project_dir)]
     try:
-        main = R.main_checkout(project_dir) if R else None
+        extra = [R.seeded_root(project_dir), R.main_checkout(project_dir)] if R else []
     except OSError:
-        main = None
-    if main is not None and main not in places:
-        places.append(main)
+        extra = []
+    places += [place for place in extra if place is not None and place not in places]
     for place in places:
         value = _dotenv_value(place / ".env", name)
         if value:
@@ -363,9 +363,18 @@ def call_jev(provider: str, key: str, body: dict, *, timeout: float = TIMEOUT_S,
     request = urllib.request.Request(
         PROVIDERS[provider][0], json.dumps(body).encode("utf-8"),
         {"Authorization": "Bearer " + key, "Content-Type": "application/json"}, method="POST")
+    deadline = time.monotonic() + timeout
     try:
         with (opener or _OPENER.open)(request, timeout=timeout) as response:
-            raw = response.read()
+            chunks = []
+            while True:
+                chunk = response.read(65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                if time.monotonic() > deadline or sum(map(len, chunks)) > 1 << 20:
+                    raise TimeoutError("response too slow or too large")
+            raw = b"".join(chunks)
     except urllib.error.HTTPError as exc:
         exc.close()
         raise JevError(_HTTP_KIND.get(exc.code, "transient")) from None
@@ -416,20 +425,39 @@ def registered_events(project_dir: Path) -> dict:
 
 # --- shared state -------------------------------------------------------------
 
+class StateError(Exception):
+    """The state document exists but cannot be trusted: nothing may be spent against it."""
+
+
 def new_state() -> dict:
-    """An empty project state: the rolling budget, the block and episode records, and every session."""
-    return {"v": STATE_VERSION, "call_ts": [], "pending": [], "errs": 0, "paused_until": 0,
-            "blocked": None, "last": None, "episodes": {}, "skips": {}, "sessions": {}}
+    """An empty project state: the rolling budget, the blocks and every session."""
+    return {"v": STATE_VERSION, "call_ts": [], "pending": [], "errs": 0, "paused_until": 0, "paused_id": "",
+            "blocked": {}, "last": None, "skips": {}, "sessions": {}}
 
 
 def new_session(now: float = 0) -> dict:
     """An empty per-conversation record inside the project state."""
     return {"window": [], "fired": {}, "nudge_ts": [], "cooldown_until": 0, "outbox": [], "told": {},
-            "seen": {}, "last_prompt_key": "", "last_invocation": 0, "last_seen": now}
+            "seen": {}, "last_prompt_key": "", "last_invocation": -1, "last_seen": now}
 
 
 def _number(value) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _valid(entry: object, spec: dict) -> bool:
+    """True for a dict holding every field of `spec` with its type ("num" or str)."""
+    return isinstance(entry, dict) and all(
+        name in entry and (_number(entry[name]) if kind == "num" else isinstance(entry[name], str))
+        for name, kind in spec.items())
+
+
+_BLOCK = {"id": "", "kind": "", "since": "num", "provider": "", "key_fp": "", "retry_at": "num"}
+_OUTBOX = {"id": "", "kind": "", "ep": "", "text": "", "t": "num"}
+_TOLD = {"ep": "", "t": "num"}
+_PENDING = {"id": "", "t": "num"}
+_LAST = {"t": "num", "outcome": ""}
+MAX_BLOCKS = 8
 
 
 def _coerce(data: dict, template: dict) -> dict:
@@ -450,34 +478,65 @@ def _coerce(data: dict, template: dict) -> dict:
 
 def _clean_session(raw: object, now: float) -> dict:
     data = _coerce(raw if isinstance(raw, dict) else {}, new_session(now))
-    data["window"] = [e for e in data["window"] if isinstance(e, dict)]
+    data["window"] = [e for e in data["window"] if isinstance(e, dict) and _number(e.get("t"))
+                      and now - e["t"] < WINDOW_MAX_AGE_S]
     data["nudge_ts"] = [t for t in data["nudge_ts"] if _number(t)]
     data["fired"] = {k: v for k, v in data["fired"].items() if _number(v)}
-    data["outbox"] = [m for m in data["outbox"] if isinstance(m, dict) and isinstance(m.get("text"), str)]
-    data["told"] = {k: v for k, v in data["told"].items() if isinstance(v, dict)}
+    data["outbox"] = [m for m in data["outbox"] if _valid(m, _OUTBOX)]
+    data["told"] = {k: v for k, v in data["told"].items() if _valid(v, _TOLD)}
     data["seen"] = {k: v for k, v in data["seen"].items() if _number(v)}
     return data
 
 
-def load_state(path: Path, *, now: float) -> dict:
-    """Load the project state; anything unreadable, foreign or of another version starts fresh."""
+def _read_private(path: Path, limit: int = 1 << 20) -> str | None:
+    """The text of a private regular file this user owns; None when it does not exist."""
     try:
         fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, encoding="utf-8") as handle:
-            data = json.load(handle)
-    except (OSError, ValueError):
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise StateError(f"{path.name} cannot be opened") from exc
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise StateError(f"{path.name} is not a private file of this user")
+        data = handle.read(limit + 1)
+    if len(data) > limit:
+        raise StateError(f"{path.name} is too large")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise StateError(f"{path.name} is not text") from exc
+
+
+def load_state(path: Path, *, now: float) -> dict:
+    """Load the project state.
+
+    A missing file, or one written by another detector version, is an empty state. A file that is
+    present but unreadable, foreign or corrupt raises StateError: starting empty there would hand
+    out a fresh paid quota.
+    """
+    raw = _read_private(path)
+    if raw is None:
         return new_state()
-    if not isinstance(data, dict) or data.get("v") != STATE_VERSION:
+    try:
+        data = json.loads(raw)
+    except ValueError as exc:
+        raise StateError(f"{path.name} is not valid JSON") from exc
+    if not isinstance(data, dict):
+        raise StateError(f"{path.name} is not a state document")
+    if data.get("v") != STATE_VERSION:
         return new_state()
     state = _coerce(data, new_state())
     state["call_ts"] = [t for t in state["call_ts"] if _number(t)]
-    state["pending"] = [p for p in state["pending"] if isinstance(p, dict) and _number(p.get("t"))
-                        and isinstance(p.get("id"), str)]
-    state["episodes"] = {k: v for k, v in state["episodes"].items() if isinstance(v, dict)}
-    state["skips"] = {k: v for k, v in state["skips"].items() if isinstance(v, int)}
-    sessions = (_clean_session(v, now) for v in state["sessions"].values())
-    state["sessions"] = {k: s for k, s in zip(state["sessions"], sessions)
-                         if now - s["last_seen"] <= SESSION_TTL_S}
+    state["pending"] = [p for p in state["pending"] if _valid(p, _PENDING)]
+    state["blocked"] = {k: v for k, v in state["blocked"].items() if isinstance(k, str) and _valid(v, _BLOCK)}
+    while len(state["blocked"]) > MAX_BLOCKS:
+        state["blocked"].pop(min(state["blocked"], key=lambda k: state["blocked"][k]["since"]))
+    state["last"] = state["last"] if _valid(state["last"], _LAST) else None
+    state["skips"] = {k: v for k, v in state["skips"].items() if isinstance(v, int) and not isinstance(v, bool)}
+    sessions = {k: _clean_session(v, now) for k, v in state["sessions"].items() if isinstance(k, str)}
+    state["sessions"] = {k: s for k, s in sessions.items() if now - s["last_seen"] <= SESSION_TTL_S}
     return state
 
 
@@ -499,10 +558,8 @@ def load_limits(state_dir: Path) -> dict:
     """The call and nudge caps: the project's config.json when it sets them, else the defaults."""
     limits = {"max_calls": MAX_CALLS, "max_nudges": MAX_NUDGES}
     try:
-        fd = os.open(str(Path(state_dir) / CONFIG_FILE), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, encoding="utf-8") as handle:
-            config = json.load(handle)
-    except (OSError, ValueError):
+        config = json.loads(_read_private(Path(state_dir) / CONFIG_FILE) or "{}")
+    except (StateError, ValueError):
         return limits
     for name in limits:
         value = config.get(name) if isinstance(config, dict) else None
@@ -515,8 +572,8 @@ def load_limits(state_dir: Path) -> dict:
 def locked(path: Path, *, timeout: float = LOCK_TIMEOUT_S):
     """Serialise one read-modify-write of `path` across parallel hooks. Yields False when it cannot.
 
-    A lock that cannot be taken (timeout, a filesystem without flock, no fcntl) yields False:
-    the caller must not spend, because an unserialised budget could be overspent.
+    A lock that cannot be taken (timeout, a filesystem without flock, no fcntl, a lock file that is
+    not ours) yields False: the caller must not spend, because an unserialised budget could be overspent.
     """
     if fcntl is None:
         yield False
@@ -526,6 +583,11 @@ def locked(path: Path, *, timeout: float = LOCK_TIMEOUT_S):
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         fd = os.open(str(lock), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     except OSError:
+        yield False
+        return
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+        os.close(fd)
         yield False
         return
     deadline = time.monotonic() + timeout
@@ -608,19 +670,24 @@ def _when(t: float) -> str:
     return f"{moment.day} {moment:%b %H:%M %Z}".strip()
 
 
+def next_slot(timestamps: list, cap: int, now: float) -> float:
+    """When a rolling budget of `cap` next has room: the call that, once it ages out, leaves `cap - 1`."""
+    live = sorted(t for t in timestamps if now - t < BUDGET_S)
+    return live[len(live) - cap] + BUDGET_S if cap > 0 and len(live) >= cap else now
+
+
 def _keep_capturing() -> str:
     return f"Keep capturing lessons yourself: {CAPTURE_COMMAND}."
 
 
-def _notice(kind: str, name: str, *, provider: str, limits: dict, doc: dict, session: dict, runtime: str) -> str:
+def _notice(kind: str, name: str, *, provider: str, limits: dict, doc: dict, session: dict, runtime: str,
+            now: float) -> str:
     if kind == "budget_calls":
-        slot = min(doc["call_ts"]) + BUDGET_S if doc["call_ts"] else 0
         return (f"Lesson detection paused for {name}: all {limits['max_calls']} calls of the last 24h used. "
-                f"Next slot {_when(slot)}. {_keep_capturing()}")
+                f"Next slot {_when(next_slot(doc['call_ts'], limits['max_calls'], now))}. {_keep_capturing()}")
     if kind == "budget_nudges":
-        slot = min(session["nudge_ts"]) + BUDGET_S if session["nudge_ts"] else 0
         return (f"Lesson detection for this session is used up: {limits['max_nudges']} nudges in the last 24h. "
-                f"Next slot {_when(slot)}. {_keep_capturing()}")
+                f"Next slot {_when(next_slot(session['nudge_ts'], limits['max_nudges'], now))}. {_keep_capturing()}")
     if kind == "paused":
         return (f"Lesson detection paused for {name} after repeated failed calls to {provider}. "
                 f"It tries again at {_when(doc['paused_until'])}. {_keep_capturing()}")
@@ -630,58 +697,93 @@ def _notice(kind: str, name: str, *, provider: str, limits: dict, doc: dict, ses
                 "unaffected. Tell the user; they can top up or replace the key, or turn the feature off by "
                 f"re-running /skill-improver:seed-lessons and choosing Off. {_keep_capturing()}")
     if kind == "no_key":
-        var = PROVIDERS[provider][2]
-        return (f"Lesson detection is on for {name} but no {var} is visible to this {runtime} session, "
-                f"so nothing is scored. {_keep_capturing()}")
-    return (f"Lesson detection for {name}: {kind}. {_keep_capturing()}")
+        return (f"Lesson detection is on for {name} but no {PROVIDERS[provider][2]} is visible to this "
+                f"{runtime} session, so nothing is scored. {_keep_capturing()}")
+    return f"Lesson detection for {name}: {kind}. {_keep_capturing()}"
 
 
 _ROLLING = ("budget_calls", "budget_nudges")
+_STOPS = ("blocked_auth", "blocked_credit", "no_key")
 
 
-def _episode(doc: dict, kind: str, now: float) -> str:
-    return doc["episodes"].setdefault(kind, {"id": str(int(now)), "since": now})["id"]
+def _queue(session: dict, kind: str, text: str, now: float, *, user: bool, ep: str = "") -> None:
+    session["outbox"].append({"id": uuid.uuid4().hex, "kind": kind, "ep": ep, "text": text, "t": now, "user": user})
 
 
-def _queue(session: dict, kind: str, text: str, now: float, *, user: bool) -> None:
-    session["outbox"].append({"id": uuid.uuid4().hex, "kind": kind, "text": text, "t": now, "user": user})
+def _episode(doc: dict, session: dict, reason: str, provider: str, key_fp: str) -> str:
+    """The id of the episode a notice belongs to: stable while the condition lasts, new when it recurs."""
+    if reason == "no_key":
+        return session["told"].get("no_key", {}).get("ep") or uuid.uuid4().hex
+    if reason == "paused":
+        return doc["paused_id"]
+    if reason.startswith("blocked_"):
+        return doc["blocked"].get(_block_key(provider, key_fp), {}).get("id", "")
+    return ""
 
 
-def _notify(doc: dict, session: dict, kind: str, now: float, **context) -> None:
+def _notify(doc: dict, session: dict, kind: str, now: float, *, ep: str, **context) -> None:
     """Queue one notice for this session, unless it already has one for this episode."""
-    runtime = context["runtime"]
-    if kind == "no_key":
-        episode = _episode(doc, f"no_key:{runtime}", now)
-    elif kind == "paused":
-        episode = str(int(doc["paused_until"]))
-    elif kind in ("blocked_auth", "blocked_credit"):
-        episode = str(int((doc["blocked"] or {}).get("since", now)))
-    else:
-        episode = ""
     told = session["told"].get(kind)
-    if told and told.get("ep") == episode and not (kind in _ROLLING and now - told.get("t", 0) >= NOTICE_DEBOUNCE_S):
+    if told and told["ep"] == ep and not (kind in _ROLLING and now - told["t"] >= NOTICE_DEBOUNCE_S):
         return
-    session["told"][kind] = {"ep": episode, "t": now}
-    _queue(session, kind, _notice(kind, session=session, doc=doc, **context), now, user=True)
+    session["told"][kind] = {"ep": ep, "t": now}
+    _queue(session, kind, _notice(kind, session=session, doc=doc, now=now, **context), now, user=True, ep=ep)
 
 
-def _resume(doc: dict, episode_key: str, name: str, now: float) -> None:
-    """Close an episode that had no stated end, telling only the sessions that were told of it."""
-    episode = doc["episodes"].pop(episode_key, None)
-    if not episode:
+def _drop_pending(session: dict, kind: str) -> None:
+    session["outbox"] = [m for m in session["outbox"] if m["kind"] != kind]
+
+
+def _announce_recovery(session: dict, kinds: tuple, name: str, now: float, *, episode: str | None = None) -> None:
+    """End this session's stop notices. Only a session that was shown one is told it is over."""
+    shown = False
+    for kind in kinds:
+        told = session["told"].get(kind)
+        if told and (episode is None or told["ep"] == episode):
+            del session["told"][kind]
+            _drop_pending(session, kind)
+            shown = shown or bool(told.get("delivered"))
+    if shown:
+        _queue(session, "resume", f"Lesson detection resumed for {name}.", now, user=True)
+
+
+def _flush(session: dict, now: float) -> tuple[list[dict], list[str]]:
+    """The outbox as messages for this event; entries stay queued until the caller confirms delivery.
+
+    An entry too old to still be true is dropped, and its session is forgotten as told so a condition
+    that persists is announced again.
+    """
+    keep, messages, ids = [], [], []
+    for entry in session["outbox"]:
+        if now - entry["t"] >= OUTBOX_TTL_S:
+            told = session["told"].get(entry["kind"])
+            if told and told["ep"] == entry["ep"]:
+                del session["told"][entry["kind"]]
+            continue
+        keep.append(entry)
+        messages.append({"text": entry["text"], "user": bool(entry.get("user"))})
+        ids.append(entry["id"])
+    session["outbox"] = keep
+    return messages, ids
+
+
+def acknowledge(state_dir: Path, ids: list, now: float) -> None:
+    """Remove delivered notices from their outboxes and record that their sessions were told."""
+    if not ids:
         return
-    told_key = episode_key.split(":")[0]
-    for other in doc["sessions"].values():
-        if other["told"].get(told_key, {}).get("ep") == episode["id"]:
-            del other["told"][told_key]
-            _queue(other, "resume", f"Lesson detection resumed for {name}.", now, user=True)
-
-
-def _flush(session: dict, now: float) -> list[dict]:
-    """The outbox as messages for this event, dropping what is too old to still be true."""
-    keep = [m for m in session["outbox"] if now - m.get("t", 0) < OUTBOX_TTL_S]
-    session["outbox"] = []
-    return [{"text": m["text"], "user": bool(m.get("user"))} for m in keep]
+    path = Path(state_dir) / STATE_FILE
+    with contextlib.suppress(OSError, StateError):
+        with locked(path) as ok:
+            if not ok:
+                return
+            doc = load_state(path, now=now)
+            for session in doc["sessions"].values():
+                for entry in [m for m in session["outbox"] if m["id"] in ids]:
+                    session["outbox"].remove(entry)
+                    told = session["told"].get(entry["kind"])
+                    if told and told["ep"] == entry["ep"]:
+                        told["delivered"] = True
+            save_state(path, doc)
 
 
 # --- the hook -----------------------------------------------------------------
@@ -704,68 +806,122 @@ def _skip(doc: dict, reason: str) -> None:
         doc["skips"].pop(next(iter(doc["skips"])))
 
 
+def _block_key(provider: str, key_fp: str) -> str:
+    return f"{provider}:{key_fp}"
+
+
+def active_block(doc: dict, provider: str, key_fp: str, now: float) -> dict | None:
+    """The block recorded for exactly this provider and key, while its retry time is still ahead."""
+    block = doc["blocked"].get(_block_key(provider, key_fp))
+    return block if block and now < block["retry_at"] else None
+
+
+def _pause(doc: dict, now: float) -> None:
+    doc["paused_until"], doc["paused_id"], doc["errs"] = now + PAUSE_S, uuid.uuid4().hex, 0
+
+
+def _reap(doc: dict, now: float) -> None:
+    """A reservation never settled means its hook was killed: count it as one error, then maybe pause."""
+    live = [p for p in doc["pending"] if now - p["t"] < STALE_S]
+    doc["errs"] += len(doc["pending"]) - len(live)
+    doc["pending"] = live
+    if doc["errs"] >= 3:
+        _pause(doc, now)
+
+
+def _claim(doc: dict, now: float, limits: dict, *, block: str = "") -> str | None:
+    """Under the lock: take one call from the rolling budget and return its reservation id, or None."""
+    _reap(doc, now)
+    doc["call_ts"] = [t for t in doc["call_ts"] if now - t < BUDGET_S]
+    if len(doc["call_ts"]) >= limits["max_calls"]:
+        return None
+    reservation = uuid.uuid4().hex
+    doc["pending"].append({"id": reservation, "t": now, "block": block})
+    doc["call_ts"].append(now)
+    return reservation
+
+
 def _reserve(doc: dict, session: dict, ev: dict, provider: str, key_fp: str, limits: dict,
              now: float) -> tuple[str | None, str | None]:
     """Under the lock: claim one call from the budget, or say why not. Returns (reservation id, reason)."""
-    live = [p for p in doc["pending"] if now - p["t"] < STALE_S]
-    doc["errs"] += len(doc["pending"]) - len(live)  # a reservation never settled: its hook was killed
-    doc["pending"] = live
-    if doc["errs"] >= 3:
-        doc["paused_until"], doc["errs"] = now + PAUSE_S, 0
-    doc["call_ts"] = [t for t in doc["call_ts"] if now - t < BUDGET_S]
-    if len([t for t in session["nudge_ts"] if now - t < BUDGET_S]) >= limits["max_nudges"]:
+    session["nudge_ts"] = [t for t in session["nudge_ts"] if now - t < BUDGET_S]
+    if len(session["nudge_ts"]) >= limits["max_nudges"]:
         return None, "budget_nudges"
     if not eligible(signature(ev), session, now=now, max_nudges=limits["max_nudges"]):
         return None, "ineligible"
-    block = doc["blocked"]
-    if block and (block["provider"] != provider or block["key_fp"] != key_fp):
-        doc["blocked"] = block = None
+    block = doc["blocked"].get(_block_key(provider, key_fp))
     if block and now < block["retry_at"]:
         return None, "blocked_" + block["kind"]
+    _reap(doc, now)
     if now < doc["paused_until"]:
         return None, "paused"
-    if len(doc["call_ts"]) >= limits["max_calls"]:
-        return None, "budget_calls"
-    reservation = uuid.uuid4().hex
-    doc["pending"].append({"id": reservation, "t": now})
-    doc["call_ts"].append(now)
-    return reservation, None
+    reservation = _claim(doc, now, limits, block=block["id"] if block else "")
+    return (reservation, None) if reservation else (None, "budget_calls")
 
 
-def _block(doc: dict, kind: str, provider: str, key_fp: str, now: float) -> None:
-    previous = doc["blocked"]
-    same = bool(previous) and (previous["kind"], previous["provider"], previous["key_fp"]) == (kind, provider, key_fp)
-    since = previous["since"] if same else now
-    doc["blocked"] = {"kind": kind, "since": since, "provider": provider, "key_fp": key_fp,
-                      "retry_at": now + BLOCK_S}
-    other = "blocked_credit" if kind == "auth" else "blocked_auth"
-    doc["episodes"].pop(other, None)
-    doc["episodes"].setdefault("blocked_" + kind, {"id": str(int(since)), "since": since})
+def _set_block(doc: dict, kind: str, provider: str, key_fp: str, now: float) -> dict:
+    key = _block_key(provider, key_fp)
+    block = doc["blocked"].get(key)
+    if not block or block["kind"] != kind:
+        block = {"id": uuid.uuid4().hex, "kind": kind, "since": now, "provider": provider, "key_fp": key_fp,
+                 "retry_at": now}
+    block["retry_at"] = now + BLOCK_S
+    doc["blocked"][key] = block
+    while len(doc["blocked"]) > MAX_BLOCKS:
+        doc["blocked"].pop(min(doc["blocked"], key=lambda k: doc["blocked"][k]["since"]))
+    return block
 
 
-def _settle(doc: dict, session: dict, reservation: str, ev: dict, trigger_event: str, *, provider: str,
-            key_fp: str, runtime: str, name: str, score: float | None, exc: JevError | None, now: float,
-            limits: dict, log=_noop) -> list[dict]:
-    """Under the lock, on freshly re-read state: record the outcome and return the messages it earns."""
-    doc["pending"] = [p for p in doc["pending"] if p["id"] != reservation]
-    context = {"name": name, "provider": provider, "limits": limits, "runtime": runtime}
+def _apply_result(doc: dict, reservation: str, provider: str, key_fp: str, score: float | None,
+                  exc: JevError | None, now: float) -> dict | None:
+    """Under the lock: record one call's outcome. None when the reservation was already reaped as killed."""
+    pending = next((p for p in doc["pending"] if p["id"] == reservation), None)
+    if pending is None:
+        return None
+    doc["pending"].remove(pending)
+    result = {"block": None, "cleared": None, "paused": False}
     if exc is not None:
-        outcome = "error:" + exc.kind
-        doc["last"] = {"t": int(now), "outcome": outcome}
-        log({"e": "call", "trigger": ev["k"], "outcome": outcome})
+        doc["last"] = {"t": int(now), "outcome": "error:" + exc.kind}
         if exc.kind in ("credit", "auth"):
-            _block(doc, exc.kind, provider, key_fp, now)
-            _notify(doc, session, "blocked_" + exc.kind, now, **context)
+            result["block"] = _set_block(doc, exc.kind, provider, key_fp, now)
         else:
             doc["errs"] += 1
-        return []
+            if doc["errs"] >= 3:
+                _pause(doc, now)
+                result["paused"] = True
+        return result
     doc["errs"] = 0
-    outcome = "positive" if score >= WORTHY_MIN else "negative"
-    doc["last"] = {"t": int(now), "outcome": outcome}
+    doc["last"] = {"t": int(now), "outcome": "positive" if score >= WORTHY_MIN else "negative"}
+    block = doc["blocked"].get(_block_key(provider, key_fp))
+    if block and pending.get("block") == block["id"]:
+        del doc["blocked"][_block_key(provider, key_fp)]
+        result["cleared"] = block["id"]
+    return result
+
+
+def _settle(doc: dict, session: dict, reservation: str, ev: dict, *, provider: str, key_fp: str, runtime: str,
+            name: str, score: float | None, exc: JevError | None, now: float, limits: dict,
+            log=_noop) -> list[dict]:
+    """Under the lock, on freshly re-read state: record the outcome and return the messages it earns."""
+    result = _apply_result(doc, reservation, provider, key_fp, score, exc, now)
+    if result is None:
+        return []
+    context = {"name": name, "provider": provider, "limits": limits, "runtime": runtime}
+    if exc is not None:
+        log({"e": "call", "trigger": ev["k"], "outcome": "error:" + exc.kind})
+        if result["block"]:
+            kind = "blocked_" + exc.kind
+            _notify(doc, session, kind, now, ep=result["block"]["id"], **context)
+        elif result["paused"]:
+            _notify(doc, session, "paused", now, ep=doc["paused_id"], **context)
+        return []
+    outcome = doc["last"]["outcome"]
     log({"e": "call", "trigger": ev["k"], "score": round(score, 3), "outcome": outcome})
-    doc["blocked"] = None
-    for episode in ("blocked_auth", "blocked_credit", f"no_key:{runtime}"):
-        _resume(doc, episode, name, now)
+    _announce_recovery(session, _STOPS, name, now)
+    if result["cleared"]:
+        for other in doc["sessions"].values():
+            if other is not session:
+                _announce_recovery(other, ("blocked_auth", "blocked_credit"), name, now, episode=result["cleared"])
     sig = signature(ev)
     if score < WORTHY_MIN or not eligible(sig, session, now=now, max_nudges=limits["max_nudges"]):
         return []
@@ -782,7 +938,8 @@ def _duplicate(session: dict, event, now: float) -> bool:
     identity, span = R.event_identity(event)
     seen = session["seen"]
     again = identity in seen and now - seen[identity] <= span
-    seen[identity] = now
+    if not again:
+        seen[identity] = now
     if len(seen) > 128:
         for stale in sorted(seen, key=seen.get)[:len(seen) - 128]:
             del seen[stale]
@@ -796,52 +953,38 @@ def _event_name(runtime: str, payload: object) -> str:
     return name if isinstance(name, str) else ""
 
 
-def run(event: str | None, payload: dict, provider: str, *, env: dict, project_dir: Path,
-        state_dir: Path, now: float, transport=call_jev, runtime: str = "claude",
-        limits: dict | None = None) -> dict | None:
-    """Handle one hook event.
+def run_event(event: str | None, payload: dict, provider: str, *, env: dict, project_dir: Path,
+              state_dir: Path, now: float, transport=call_jev, runtime: str = "claude",
+              limits: dict | None = None) -> tuple[dict | None, list[str]]:
+    """Handle one hook event. Returns (hook output, ids of the queued notices that output carries).
 
-    Args:
-        event: Hook event name, when the payload does not carry it.
-        payload: The hook's stdin JSON.
-        provider: A key of PROVIDERS.
-        env: The process environment.
-        project_dir: The project root.
-        state_dir: Where this repository's state document lives.
-        now: Current time in seconds.
-        transport: Injected Jev call; defaults to call_jev.
-        runtime: claude, codex or antigravity.
-        limits: The call and nudge caps; read from the state directory's config when omitted.
-
-    Returns:
-        The hook's JSON output, or None when there is nothing to say (Antigravity always gets a
-        valid object). Without a state document that can be locked and written, the caps cannot be
-        enforced, so the detector stays inactive rather than call unbounded.
+    The notices stay queued until `acknowledge` is called with their ids, after the output is written:
+    a hook killed before that point repeats them rather than losing them.
     """
     raw = dict(payload) if isinstance(payload, dict) else {}
     if event:
         raw["hookEventName" if runtime == "antigravity" else "hook_event_name"] = event
     ev = R.parse(runtime, raw)
     if ev is None:
-        return R.render(runtime, _event_name(runtime, raw), [])
+        return R.render(runtime, _event_name(runtime, raw), []), []
     session_id = re.sub(r"[^\w.-]", "_", str(ev.session))[:64]
     log = eval_logger(env, project_dir, session_id[:36], now)
+    quiet = (R.render(runtime, ev.name, []), [])
     if is_capture_event(ev.name, ev.payload):
         if ev.name == "PostToolUse" and env.get(EVAL_ENV):
             receipt = capture_receipt(ev.payload)
             if receipt:
                 queue_id, title = receipt
                 log({"e": "queue_write", "queue_id": queue_id, "titles": [redact(title, 80)]})
-        return R.render(runtime, ev.name, [])
+        return quiet
 
-    quiet = R.render(runtime, ev.name, [])
     try:
         R.ensure_private_dir(state_dir)
     except OSError:
         return quiet
     path = Path(state_dir) / STATE_FILE
     limits = limits or load_limits(state_dir)
-    skey = R.session_key(runtime, ev.session, ev.agent)
+    skey = R.session_key(runtime, ev.session)
     name = R.project_name(project_dir)
     key = find_key(provider, env, project_dir)
     key_fp = key_fingerprint(key) if key else ""
@@ -850,9 +993,13 @@ def run(event: str | None, payload: dict, provider: str, *, env: dict, project_d
     with locked(path) as ok:
         if not ok:
             return quiet
-        doc = load_state(path, now=now)
+        try:
+            doc = load_state(path, now=now)
+        except StateError:
+            return quiet
         session = doc["sessions"].setdefault(skey, new_session(now))
         session["last_seen"] = now
+        session["window"] = _fresh(session["window"], now)
         if _duplicate(session, ev, now):
             _skip(doc, "duplicate")
             _save(path, doc)
@@ -860,20 +1007,18 @@ def run(event: str | None, payload: dict, provider: str, *, env: dict, project_d
         effective = ev.effective
         if ev.name == "PreInvocation":
             fresh = bool(ev.prompt_key) and (ev.prompt_key != session["last_prompt_key"]
-                                             or 0 < ev.invocation < session["last_invocation"])
+                                             or 0 <= ev.invocation < session["last_invocation"])
             session["last_prompt_key"], session["last_invocation"] = ev.prompt_key, ev.invocation
             effective = "UserPromptSubmit" if fresh else "PreInvocation"
-        if ev.ambiguous:
-            _skip(doc, "workspace_ambiguous")
-        if ev.unparsed:
-            _skip(doc, "unparsed_failure")
+        for reason in (["workspace_ambiguous"] if ev.ambiguous else []) + ([ev.skip] if ev.skip else []):
+            _skip(doc, reason)
         compact = None if ev.ambiguous else normalize(effective, ev.payload)
         trigger = compact is not None and compact["k"] in ("fail", "prompt")
         reservation, reason = None, None
         if compact is not None and key:
             compact = _scrub(compact, key)
             compact["t"] = now
-            session["window"] = push(_fresh(session["window"], now), compact)
+            session["window"] = push(session["window"], compact)
         if trigger and not key:
             reason = "no_key"
         elif trigger:
@@ -881,9 +1026,9 @@ def run(event: str | None, payload: dict, provider: str, *, env: dict, project_d
         if reason:
             _skip(doc, reason)
             if reason != "ineligible":
-                _notify(doc, session, reason, now, **context)
+                _notify(doc, session, reason, now, ep=_episode(doc, session, reason, provider, key_fp), **context)
         window = [dict(e) for e in session["window"]]
-        messages = [] if reservation or not ev.carrier else _flush(session, now)
+        messages, ids = ([], []) if reservation or not ev.carrier else _flush(session, now)
         if not _save(path, doc):
             return quiet
     corpus = env.get("SKILL_IMPROVER_JEV_CORPUS")
@@ -906,20 +1051,57 @@ def run(event: str | None, payload: dict, provider: str, *, env: dict, project_d
             exc = caught
         with locked(path) as ok:
             if ok:
-                doc = load_state(path, now=now)
+                try:
+                    doc = load_state(path, now=now)
+                except StateError:
+                    return quiet
                 session = doc["sessions"].setdefault(skey, new_session(now))
-                made = _settle(doc, session, reservation, compact, effective, provider=provider, key_fp=key_fp,
-                               runtime=runtime, name=name, score=score, exc=exc, now=now, limits=limits, log=log)
-                for message in made:
+                earned = _settle(doc, session, reservation, compact, provider=provider, key_fp=key_fp,
+                                 runtime=runtime, name=name, score=score, exc=exc, now=now, limits=limits, log=log)
+                messages, ids = _flush(session, now) if ev.carrier else ([], [])
+                for message in earned:
                     if ev.carrier:
                         messages.append(message)
                     else:
                         _queue(session, "nudge", message["text"], now, user=False)
-                if ev.carrier:
-                    messages += _flush(session, now)
-                _save(path, doc)
+                if not _save(path, doc):
+                    return quiet
     _sweep(state_dir, now)
-    return R.render(runtime, ev.name, messages) if messages or runtime == "antigravity" else None
+    return (R.render(runtime, ev.name, messages) if messages or runtime == "antigravity" else None), ids
+
+
+def run(event: str | None, payload: dict, provider: str, *, env: dict, project_dir: Path, state_dir: Path,
+        now: float, transport=call_jev, runtime: str = "claude", limits: dict | None = None,
+        pending_ack: list | None = None) -> dict | None:
+    """Handle one hook event and return the hook's output (see `run_event`).
+
+    Args:
+        event: Hook event name, when the payload does not carry it.
+        payload: The hook's stdin JSON.
+        provider: A key of PROVIDERS.
+        env: The process environment.
+        project_dir: The project root.
+        state_dir: Where this repository's state document lives.
+        now: Current time in seconds.
+        transport: Injected Jev call; defaults to call_jev.
+        runtime: claude, codex or antigravity.
+        limits: The call and nudge caps; read from the state directory's config when omitted.
+        pending_ack: When a list, the ids of the notices the output carries are appended to it and
+            left queued; the caller must pass them to `acknowledge` once the output is written.
+            When None, they are acknowledged at once.
+
+    Returns:
+        The hook's JSON output, or None when there is nothing to say (Antigravity always gets a
+        valid object). Without a state document that can be locked, read and written, the caps
+        cannot be enforced, so the detector stays inactive rather than call unbounded.
+    """
+    out, ids = run_event(event, payload, provider, env=env, project_dir=project_dir, state_dir=state_dir,
+                         now=now, transport=transport, runtime=runtime, limits=limits)
+    if pending_ack is not None:
+        pending_ack.extend(ids)
+    else:
+        acknowledge(state_dir, ids, now)
+    return out
 
 
 def capture_group(project_dir: Path, session: str) -> str:
@@ -927,9 +1109,46 @@ def capture_group(project_dir: Path, session: str) -> str:
     return hashlib.sha256(f"{Path(project_dir).resolve()}\0{session}".encode("utf-8")).hexdigest()[:12]
 
 
-def _active_block(doc: dict, now: float) -> dict | None:
-    block = doc["blocked"]
-    return block if block and now < block["retry_at"] else None
+def probe_call(provider: str, key: str, state_path: Path, *, limits: dict, now: float, name: str,
+               transport=call_jev) -> tuple[str, float | None]:
+    """One diagnostic call, counted in the rolling budget like any other and settled under the lock.
+
+    Returns (outcome, next slot): "ok", a JevError kind, "budget" when the 24h cap is used up,
+    "busy" when the state lock cannot be taken, or "state" when the state document cannot be trusted.
+    A matching block does not stop the probe; a successful probe lifts it.
+    """
+    key_fp = key_fingerprint(key)
+    try:
+        R.ensure_private_dir(state_path.parent)
+        with locked(state_path) as ok:
+            if not ok:
+                return "busy", None
+            doc = load_state(state_path, now=now)
+            block = doc["blocked"].get(_block_key(provider, key_fp))
+            reservation = _claim(doc, now, limits, block=block["id"] if block else "")
+            if reservation is None:
+                return "budget", next_slot(doc["call_ts"], limits["max_calls"], now)
+            save_state(state_path, doc)
+    except (OSError, StateError):
+        return "state", None
+    outcome = "ok"
+    try:
+        transport(provider, key, build_body(PROVIDERS[provider][1], [{"k": "ok", "key": "probe"}], "fail"))
+        score = 0.0
+    except JevError as exc:
+        score, outcome, failure = None, exc.kind, exc
+    with contextlib.suppress(OSError, StateError):
+        with locked(state_path) as ok:
+            if ok:
+                doc = load_state(state_path, now=now)
+                result = _apply_result(doc, reservation, provider, key_fp, score,
+                                       None if outcome == "ok" else failure, now)
+                if result and result["cleared"]:
+                    for session in doc["sessions"].values():
+                        _announce_recovery(session, ("blocked_auth", "blocked_credit"), name, now,
+                                           episode=result["cleared"])
+                save_state(state_path, doc)
+    return outcome, None
 
 
 def status(provider: str | None, *, env: dict, project_dir: Path, state_dir: Path, now: float,
@@ -938,6 +1157,7 @@ def status(provider: str | None, *, env: dict, project_dir: Path, state_dir: Pat
 
     Registration is checked first: a key and a reachable provider say nothing about whether the
     hooks run. The key is looked up as the hooks see it, with the settings `env` blocks merged in.
+    A probe is a real, counted call and runs before the state is read, so the report reflects it.
     """
     lines, problems = [], 0
     registered = registered_events(project_dir)
@@ -961,24 +1181,41 @@ def status(provider: str | None, *, env: dict, project_dir: Path, state_dir: Pat
         lines.append(f"hooks: registered for {provider}")
     hook_env = {**settings_env(project_dir, user_settings), **{k: v for k, v in env.items() if v}}
     key = find_key(provider, hook_env, project_dir)
+    key_fp = key_fingerprint(key) if key else ""
     if not key:
         lines.append(f"key: no {PROVIDERS[provider][2]} in the environment, Claude Code settings or .env")
         problems += 1
     else:
         lines.append(f"key: found for {provider}")
     state_path = Path(state_dir) / STATE_FILE
-    doc = load_state(state_path, now=now)
-    with contextlib.suppress(OSError, ValueError, AttributeError):
-        if json.loads(state_path.read_text(encoding="utf-8")).get("v") != STATE_VERSION:
-            lines.append("state: written by another version of the detector; the next hook run rebuilds it")
-            problems += 1
     limits = load_limits(state_dir)
+    probe_line = None
+    if probe and key:
+        outcome, slot = probe_call(provider, key, state_path, limits=limits, now=now,
+                                   name=R.project_name(project_dir), transport=transport)
+        probe_line = {"ok": "probe: ok",
+                      "budget": f"probe: not sent, all {limits['max_calls']} calls of the last 24h are used; "
+                                f"next slot {_when(slot or now)}",
+                      "busy": "probe: not sent, the state lock is held elsewhere",
+                      "state": "probe: not sent, the state document cannot be trusted"}.get(outcome, f"probe: {outcome}")
+        problems += outcome != "ok"
+    try:
+        doc = load_state(state_path, now=now)
+        with contextlib.suppress(OSError, ValueError, AttributeError):
+            if json.loads(state_path.read_text(encoding="utf-8")).get("v") != STATE_VERSION:
+                lines.append("state: written by another version of the detector; the next hook run rebuilds it")
+                problems += 1
+    except StateError as exc:
+        doc = new_state()
+        lines.append(f"state: {exc}; detection spends nothing until it is checked or removed")
+        problems += 1
     sessions = [s for s in doc["sessions"].values() if now - s["last_seen"] <= BUDGET_S]
     calls = [t for t in doc["call_ts"] if now - t < BUDGET_S]
     nudges = sum(len([t for t in s["nudge_ts"] if now - t < BUDGET_S]) for s in sessions)
     lines.append(f"last 24h: {len(sessions)} session(s), {len(calls)} call(s), {nudges} nudge(s)")
     if len(calls) >= limits["max_calls"]:
-        lines.append(f"budget: all {limits['max_calls']} calls used; next slot {_when(min(calls) + BUDGET_S)}")
+        lines.append(f"budget: all {limits['max_calls']} calls used; "
+                     f"next slot {_when(next_slot(calls, limits['max_calls'], now))}")
         problems += 1
     if not sessions:
         lines.append("no detector hook has run here in the last 24h — use a new session, then rerun")
@@ -988,37 +1225,25 @@ def status(provider: str | None, *, env: dict, project_dir: Path, state_dir: Pat
         lines.append(f"last call: {int(now) - last['t']}s ago, {last['outcome']}")
         if last["outcome"].startswith("error:"):
             problems += 1
-    block = _active_block(doc, now)
-    if block:
-        lines.append(f"paused by a {block['kind']} error from {block['provider']} since {_when(block['since'])}; "
-                     f"retries at {_when(block['retry_at'])}")
-        problems += 1
+    for block in doc["blocked"].values():
+        if block["provider"] != provider or now >= block["retry_at"]:
+            continue
+        if block["key_fp"] == key_fp:
+            lines.append(f"paused by a {block['kind']} error from {provider} since {_when(block['since'])}; "
+                         f"retries at {_when(block['retry_at'])}")
+            problems += 1
+        else:
+            lines.append(f"a {block['kind']} block is recorded for a different {provider} key; it does not apply here")
     if now < doc["paused_until"]:
         lines.append(f"paused after repeated failed calls until {_when(doc['paused_until'])}")
         problems += 1
+    if probe_line:
+        lines.append(probe_line)
+    lines.append("runtimes: Claude Code and Antigravity score prompts and tool failures; Codex 0.172.0 passes "
+                 "raw command output without an exit status, so there only prompts are scored")
     if doc["skips"]:
         lines.append("skipped: " + ", ".join(f"{k} {v}" for k, v in sorted(doc["skips"].items())))
-    if probe and key:
-        try:
-            transport(provider, key, build_body(PROVIDERS[provider][1], [{"k": "ok", "key": "probe"}], "fail"))
-            lines.append("probe: ok")
-            _clear_block_after_probe(state_path, provider, key_fingerprint(key), now)
-        except JevError as exc:
-            lines.append(f"probe: {exc.kind}")
-            problems += 1
     return (1 if problems else 0), "\n".join(lines)
-
-
-def _clear_block_after_probe(path: Path, provider: str, key_fp: str, now: float) -> None:
-    with contextlib.suppress(OSError):
-        with locked(path) as ok:
-            if not ok:
-                return
-            doc = load_state(path, now=now)
-            block = doc["blocked"]
-            if block and block["provider"] == provider and block["key_fp"] == key_fp:
-                doc["blocked"] = None
-                _save(path, doc)
 
 
 def _status_cli(args: list[str]) -> int:
@@ -1049,23 +1274,35 @@ def _arguments(argv: list[str]) -> tuple[str, str]:
     return runtime, provider
 
 
+def _check() -> int:
+    """Exit 0 and print `ok` only when the runtime module beside this file loads and answers."""
+    if R is None or R.render("antigravity", "Stop", []) != {"decision": ""}:
+        return 1
+    print("ok")
+    return 0
+
+
 def main() -> int:
     """Entry point: `lesson_detect.py <provider> [--runtime claude|codex|antigravity]`, payload on stdin.
 
-    Always exits 0. `--status` is the exception and never fails open: see `_status_cli`.
+    Always exits 0. `--status` is the exception and never fails open: see `_status_cli`. `--check` is
+    run by the installer to prove the detector and its runtime module load together.
     """
     if len(sys.argv) > 1 and sys.argv[1] == "--status":
         return _status_cli(sys.argv[2:])
+    if sys.argv[1:] == ["--check"]:
+        return _check()
     runtime, provider = _arguments(sys.argv[1:])
     payload: dict = {}
-    out = None
+    out, delivered, state, now = None, [], None, time.time()
     try:
         loaded = json.load(sys.stdin)
         payload = loaded if isinstance(loaded, dict) else {}
         if R is not None and provider and runtime in R.RUNTIMES and payload:
             project = Path(R.project_dir(runtime, payload, os.environ) or ".")
+            state = default_state_dir(project)
             out = run(None, payload, provider, env=dict(os.environ), project_dir=project,
-                      state_dir=default_state_dir(project), now=time.time(), runtime=runtime)
+                      state_dir=state, now=now, runtime=runtime, pending_ack=delivered)
     except Exception:  # fail open: a detector must never break the session it watches
         out = None
     if out is None and runtime == "antigravity":
@@ -1073,6 +1310,9 @@ def main() -> int:
     if out is not None:
         json.dump(out, sys.stdout)
         sys.stdout.write("\n")
+        sys.stdout.flush()
+    if delivered and state is not None:
+        acknowledge(state, delivered, now)
     return 0
 
 

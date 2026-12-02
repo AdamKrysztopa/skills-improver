@@ -114,6 +114,11 @@ class CoreTests(unittest.TestCase):
 KEY = "sk-or-v1-" + "ab12" * 16
 
 
+def private(path, text):
+    path.write_text(text)
+    path.chmod(0o600)
+
+
 def fail_payload(cmd="pytest tests/test_a.py", err="Exit code 1\nAssertionError: 3 != 4", sid="s1"):
     return {"session_id": sid, "tool_name": "Bash", "tool_input": {"command": cmd}, "error": err}
 
@@ -344,8 +349,8 @@ class IoTests(unittest.TestCase):
                 t = FakeTransport(error=kind)
                 outs = [self.run_hook("PostToolUseFailure", fail_payload(err="Exit code 1\ne%d" % i), t)
                         for i in range(6)]
-                self.assertEqual([bool(o) for o in outs], [False] * 3 + [True] + [False] * 2)
-                self.assertIn("paused", self.seen(outs[3]))
+                self.assertEqual([bool(o) for o in outs], [False, False, True, False, False, False])
+                self.assertIn("paused", self.seen(outs[2]))
                 self.assertEqual(len(t.bodies), 3)
                 resumed = self.run_hook("PostToolUseFailure", fail_payload(err="Exit code 1\nlater"), t,
                                         now=self.now + D.PAUSE_S + 1)
@@ -353,19 +358,53 @@ class IoTests(unittest.TestCase):
                 self.assertEqual(len(t.bodies), 4)
 
     # --- state -----------------------------------------------------------------
-    def test_corrupt_foreign_and_mistyped_state_start_fresh_or_heal(self):
+    def test_a_missing_or_older_state_document_is_empty_but_an_unreadable_one_is_never_a_fresh_quota(self):
         path = self.state_dir / D.STATE_FILE
         self.state_dir.mkdir(parents=True)
-        path.write_text("{not json")
         self.assertEqual(D.load_state(path, now=self.now), D.new_state())
-        path.write_text(json.dumps({"v": 2, "window": [{"k": "ok"}], "calls": 3}))
+        private(path, json.dumps({"v": 2, "window": [{"k": "ok"}], "calls": 3}))
         self.assertEqual(D.load_state(path, now=self.now), D.new_state())
-        D.save_state(path, {**D.new_state(), "call_ts": [self.now]})
-        self.assertEqual(D.load_state(path, now=self.now)["call_ts"], [self.now])
-        path.write_text(json.dumps({**D.new_state(), "call_ts": "x", "sessions": {"a": 5, "b": {"window": 7}}}))
+        for text in ("{not json", "[]", "\xff"):
+            private(path, text)
+            with self.assertRaises(D.StateError):
+                D.load_state(path, now=self.now)
+        private(path, json.dumps(D.new_state()))
+        path.chmod(0o644)
+        with self.assertRaises(D.StateError):
+            D.load_state(path, now=self.now)
+        path.unlink()
+        path.symlink_to(self.state_dir / "elsewhere")
+        (self.state_dir / "elsewhere").write_text("{}")
+        with self.assertRaises(D.StateError):
+            D.load_state(path, now=self.now)
+
+    def test_an_exhausted_budget_stays_exhausted_when_its_file_becomes_unreadable(self):
+        self.state_dir.mkdir(parents=True)
+        path = self.state_dir / D.STATE_FILE
+        D.save_state(path, {**D.new_state(), "call_ts": [self.now - 60] * D.MAX_CALLS})
+        t = FakeTransport(0.9)
+        path.chmod(0o644)
+        for i in range(3):
+            self.assertIsNone(self.run_hook("PostToolUseFailure", fail_payload(err="Exit code 1\nu%d" % i), t))
+        self.assertEqual(t.bodies, [])
+        path.chmod(0o600)
+        path.write_text("{truncated")
+        self.assertIsNone(self.run_hook("PostToolUseFailure", fail_payload(err="Exit code 1\nafter"), t))
+        self.assertEqual(t.bodies, [])
+
+    def test_mistyped_fields_inside_a_current_document_heal_without_wedging_the_hook(self):
+        path = self.state_dir / D.STATE_FILE
+        self.state_dir.mkdir(parents=True)
+        private(path, json.dumps({**D.new_state(), "call_ts": "x", "blocked": {"openrouter:a": {"kind": "auth"}},
+                                  "last": {}, "pending": [{"id": 1}],
+                                  "sessions": {"a": 5, "b": {"window": 7, "outbox": [{"text": "x", "t": "bad"}],
+                                                             "told": {"no_key": {}}}}}))
         healed = D.load_state(path, now=self.now)
-        self.assertEqual(healed["call_ts"], [])
-        self.assertEqual(healed["sessions"]["b"]["window"], [])
+        self.assertEqual((healed["call_ts"], healed["blocked"], healed["last"], healed["pending"]), ([], {}, None, []))
+        self.assertEqual((healed["sessions"]["b"]["window"], healed["sessions"]["b"]["outbox"],
+                          healed["sessions"]["b"]["told"]), ([], [], {}))
+        out = self.run_hook("PostToolUseFailure", fail_payload(), FakeTransport(0.1))
+        self.assertIsNone(out)
 
     def test_sessions_unseen_for_a_week_are_pruned(self):
         path = self.state_dir / D.STATE_FILE
@@ -522,6 +561,24 @@ class WireTests(unittest.TestCase):
                 with self.assertRaises(D.JevError) as cm:
                     self.call(opener=opener)
                 self.assertEqual(cm.exception.kind, kind)
+
+    def test_a_response_that_trickles_past_the_deadline_is_transient_not_a_long_hold(self):
+        class Trickle:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self, size=-1):
+                time.sleep(0.05)
+                return b"x"
+
+        started = time.monotonic()
+        with self.assertRaises(D.JevError) as cm:
+            self.call(opener=lambda request, timeout: Trickle(), timeout=0.2)
+        self.assertEqual(cm.exception.kind, "transient")
+        self.assertLess(time.monotonic() - started, 1.5)
 
     def test_timeout_and_unreachable_are_transient(self):
         _Handler.delay = 0.5

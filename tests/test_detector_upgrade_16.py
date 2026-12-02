@@ -59,6 +59,48 @@ class Registered(unittest.TestCase):
         self.assertEqual(S.file_state(self.lay, self.files[".claude/hooks/lesson_detect.py"]), "current")
         self.assertEqual(S.file_state(self.lay, self.files[".claude/hooks/lessons_runtime.py"]), "create")
 
+    def test_the_installer_renders_the_runtime_module_unchanged_for_every_layout(self):
+        source = (ASSETS / "hooks/lessons_runtime.py").read_text(encoding="utf-8")
+        for scripts, hooks in (("scripts", ".claude/hooks"), (".claude/scripts", ".claude/hooks")):
+            lay = S.Layout(self.root, "docs", scripts, hooks, ".claude/skills", "tests")
+            runtime = next(f for f in S.planned_files(lay, True, with_jev=True) if f["dest"].endswith("lessons_runtime.py"))
+            self.assertEqual(S.render(lay, runtime), source, scripts)
+
+    def test_the_rendered_markers_still_find_a_seeded_root(self):
+        lay = S.Layout(self.root, "docs", "scripts", ".claude/hooks", ".claude/skills", "tests")
+        for name in ("lessons_runtime.py", "lesson_detect.py"):
+            f = next(f for f in S.planned_files(lay, True, with_jev=True) if f["dest"].endswith(name))
+            dest = self.root / f["dest"]
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(S.render(lay, f), encoding="utf-8")
+        spec = importlib.util.spec_from_file_location("installed_runtime", self.root / ".claude/hooks/lessons_runtime.py")
+        installed = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installed)
+        (self.root / ".claude/hooks/lesson_detect.py").unlink()
+        (self.root / "src").mkdir()
+        self.assertEqual(installed.seeded_root(self.root / "src"), self.root.resolve())
+        self.assertNotIn(".claude/.claude", Path(installed.__file__).read_text(encoding="utf-8"))
+
+    def test_verification_proves_the_detector_and_its_runtime_load_together(self):
+        lay = S.Layout(self.root, "docs", "scripts", ".claude/hooks", ".claude/skills", "tests")
+        for name in ("lessons_runtime.py", "lesson_detect.py"):
+            f = next(f for f in S.planned_files(lay, True, with_jev=True) if f["dest"].endswith(name))
+            dest = self.root / f["dest"]
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(S.render(lay, f), encoding="utf-8")
+        self.assertEqual(S.verify_detector(lay), [])
+        (self.root / ".claude/hooks/lessons_runtime.py").write_text("raise RuntimeError('customised and broken')\n")
+        problems = S.verify_detector(lay)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("cannot load its runtime module", problems[0])
+        (self.root / ".claude/hooks/lessons_runtime.py").unlink()
+        self.assertIn("cannot load its runtime module", S.verify_detector(lay)[0])
+
+    def test_the_runtime_module_installs_before_the_detector(self):
+        order = [f["dest"] for f in S.planned_files(S.Layout(self.root, "docs", "scripts", ".claude/hooks",
+                                                             ".claude/skills", "tests"), True, with_jev=True)]
+        self.assertLess(order.index(".claude/hooks/lessons_runtime.py"), order.index(".claude/hooks/lesson_detect.py"))
+
     def test_the_capture_command_in_notices_follows_the_projects_script_directory(self):
         lay = S.Layout(self.root, "docs", ".claude/scripts", ".claude/hooks", ".claude/skills", "tests")
         detector = next(f for f in S.planned_files(lay, True, with_jev=True) if f["dest"].endswith("lesson_detect.py"))

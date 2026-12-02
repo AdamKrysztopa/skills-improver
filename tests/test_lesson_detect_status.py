@@ -71,9 +71,14 @@ class Status(unittest.TestCase):
         self.assertIn("1 nudge(s)", text)
         self.assertNotIn(KEY, text)
 
-    def test_a_block_is_a_problem_and_names_the_retry(self):
-        block = {"kind": "credit", "since": NOW - 60, "provider": "openrouter", "key_fp": "x", "retry_at": NOW + 3600}
-        self.write(calls=1, blocked=block, last={"t": int(NOW) - 60, "outcome": "error:credit"})
+    @staticmethod
+    def block(kind="auth", *, key=None, since=None, retry=3600, ident="b1"):
+        fp = D.key_fingerprint(KEY) if key is None else key
+        return {f"openrouter:{fp}": {"id": ident, "kind": kind, "since": since or NOW - 60, "provider": "openrouter",
+                                     "key_fp": fp, "retry_at": NOW + retry}}
+
+    def test_a_block_on_this_key_is_a_problem_and_names_the_retry(self):
+        self.write(calls=1, blocked=self.block("credit"), last={"t": int(NOW) - 60, "outcome": "error:credit"})
         rc, text = self.status()
         self.assertEqual(rc, 1)
         self.assertIn("error:credit", text)
@@ -81,10 +86,17 @@ class Status(unittest.TestCase):
         self.assertIn("retries at", text)
 
     def test_an_expired_block_is_not_reported_as_active(self):
-        block = {"kind": "auth", "since": NOW - 90000, "provider": "openrouter", "key_fp": "x", "retry_at": NOW - 60}
-        self.write(calls=1, blocked=block, last={"t": int(NOW) - 60, "outcome": "negative"})
+        self.write(calls=1, blocked=self.block(since=NOW - 90000, retry=-60),
+                   last={"t": int(NOW) - 60, "outcome": "negative"})
         rc, text = self.status()
         self.assertEqual(rc, 0, text)
+        self.assertNotIn("paused by", text)
+
+    def test_a_block_on_another_key_does_not_apply_here(self):
+        self.write(calls=1, blocked=self.block(key="old-key-fp"), last={"t": int(NOW) - 60, "outcome": "negative"})
+        rc, text = self.status()
+        self.assertEqual(rc, 0, text)
+        self.assertIn("recorded for a different openrouter key", text)
         self.assertNotIn("paused by", text)
 
     def test_an_exhausted_budget_names_the_next_slot(self):
@@ -94,7 +106,9 @@ class Status(unittest.TestCase):
         self.assertIn(f"all {D.MAX_CALLS} calls used; next slot", text)
 
     def test_caps_come_from_the_project_config(self):
-        (self.state / D.CONFIG_FILE).write_text(json.dumps({"max_calls": 5, "max_nudges": 1}))
+        config = self.state / D.CONFIG_FILE
+        config.write_text(json.dumps({"max_calls": 5, "max_nudges": 1}))
+        config.chmod(0o600)
         self.write(calls=5, last={"t": int(NOW) - 60, "outcome": "negative"})
         rc, text = self.status()
         self.assertEqual(rc, 1)
@@ -107,24 +121,76 @@ class Status(unittest.TestCase):
         self.assertIn("no detector hook has run here", text)
 
     def test_a_state_document_of_another_version_is_reported(self):
-        (self.state / D.STATE_FILE).write_text(json.dumps({"v": 2, "calls": 1}))
+        state = self.state / D.STATE_FILE
+        state.write_text(json.dumps({"v": 2, "calls": 1}))
+        state.chmod(0o600)
         rc, text = self.status()
         self.assertEqual(rc, 1)
         self.assertIn("written by another version", text)
 
-    def test_a_successful_probe_lifts_a_block_on_that_key(self):
-        block = {"kind": "auth", "since": NOW - 60, "provider": "openrouter", "key_fp": D.key_fingerprint(KEY),
-                 "retry_at": NOW + 3600}
-        self.write(calls=1, blocked=block, last={"t": int(NOW) - 60, "outcome": "error:auth"})
-        self.status(probe=True, transport=lambda *a: 0.1)
-        self.assertIsNone(D.load_state(self.state / D.STATE_FILE, now=NOW)["blocked"])
+    def test_an_untrusted_state_document_is_reported_and_never_read_through_a_symlink(self):
+        state = self.state / D.STATE_FILE
+        elsewhere = self.state / "elsewhere"
+        elsewhere.write_text(json.dumps(D.new_state()))
+        elsewhere.chmod(0o600)
+        state.symlink_to(elsewhere)
+        rc, text = self.status()
+        self.assertEqual(rc, 1)
+        self.assertIn("state: ", text)
+        self.assertIn("spends nothing", text)
 
-    def test_a_successful_probe_leaves_a_block_on_another_key(self):
-        block = {"kind": "auth", "since": NOW - 60, "provider": "openrouter", "key_fp": "another",
-                 "retry_at": NOW + 3600}
-        self.write(calls=1, blocked=block, last={"t": int(NOW) - 60, "outcome": "error:auth"})
-        self.status(probe=True, transport=lambda *a: 0.1)
-        self.assertIsNotNone(D.load_state(self.state / D.STATE_FILE, now=NOW)["blocked"])
+    def test_the_report_says_what_codex_can_and_cannot_score(self):
+        self.write(calls=1, last={"t": int(NOW) - 60, "outcome": "negative"}, skips={"codex_no_exit_status": 7})
+        rc, text = self.status()
+        self.assertIn("Codex 0.172.0 passes raw command output without an exit status", text)
+        self.assertIn("codex_no_exit_status 7", text)
+
+    def test_a_successful_probe_lifts_a_block_on_that_key_and_the_report_is_clean(self):
+        self.write(calls=1, blocked=self.block(), last={"t": int(NOW) - 60, "outcome": "error:auth"})
+        rc, text = self.status(probe=True, transport=lambda *a: 0.1)
+        self.assertEqual(rc, 0, text)
+        self.assertIn("probe: ok", text)
+        self.assertNotIn("paused by", text)
+        self.assertNotIn("error:auth", text)
+        self.assertEqual(D.load_state(self.state / D.STATE_FILE, now=NOW)["blocked"], {})
+
+    def test_a_probe_with_a_replacement_key_reports_clean_and_leaves_the_other_keys_block(self):
+        self.write(calls=1, blocked=self.block(key="old-key-fp"), last={"t": int(NOW) - 60, "outcome": "negative"})
+        rc, text = self.status(probe=True, transport=lambda *a: 0.1)
+        self.assertEqual(rc, 0, text)
+        self.assertIn("openrouter:old-key-fp", D.load_state(self.state / D.STATE_FILE, now=NOW)["blocked"])
+
+    def test_a_probe_is_a_counted_call_that_respects_the_rolling_cap(self):
+        self.write(calls=D.MAX_CALLS - 1, last={"t": int(NOW) - 60, "outcome": "negative"})
+        sent = []
+        self.status(probe=True, transport=lambda *a: sent.append(1) or 0.1)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(len(D.load_state(self.state / D.STATE_FILE, now=NOW)["call_ts"]), D.MAX_CALLS)
+        rc, text = self.status(probe=True, transport=lambda *a: sent.append(1) or 0.1)
+        self.assertEqual(len(sent), 1, "the 31st call in a rolling day is not sent")
+        self.assertEqual(rc, 1)
+        self.assertIn(f"probe: not sent, all {D.MAX_CALLS} calls of the last 24h are used", text)
+
+    def test_a_probe_does_not_send_on_untrusted_state(self):
+        sent = []
+        state = self.state / D.STATE_FILE
+        state.write_text("{broken")
+        state.chmod(0o600)
+        rc, text = self.status(probe=True, transport=lambda *a: sent.append(1) or 0.1)
+        self.assertEqual((rc, sent), (1, []))
+        self.assertIn("probe: not sent", text)
+
+    def test_a_failing_probe_records_a_block_for_the_key_it_used(self):
+        self.write(calls=1, last={"t": int(NOW) - 60, "outcome": "negative"})
+
+        def credit(*a):
+            raise D.JevError("credit")
+
+        rc, text = self.status(probe=True, transport=credit)
+        self.assertEqual(rc, 1)
+        self.assertIn("probe: credit", text)
+        blocks = D.load_state(self.state / D.STATE_FILE, now=NOW)["blocked"]
+        self.assertEqual(blocks[f"openrouter:{D.key_fingerprint(KEY)}"]["kind"], "credit")
 
     def test_probe_failure_is_reported(self):
         def boom(*a, **k):

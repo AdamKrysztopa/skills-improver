@@ -302,7 +302,7 @@ def planned_files(lay: Layout, empty_queue: bool, *, with_jev: bool = False) -> 
          "role": "the graph — one dated section per drain, newest first"},
         {"dest": lay.checker, "src": "scripts/lessons_graph.py", "kind": "code", "part": "checker",
          "role": "the mechanical check — oscillation, recurrence, dangling edges",
-         "legacy": ["legacy/scripts/lessons_graph.v1.4.2.py"],
+         "legacy": ["legacy/scripts/lessons_graph.v1.4.2.py", "legacy/scripts/lessons_graph.v1.5.0.py"],
          "couples": f"{lay.tests}/test_lessons_loop.py",
          "constants": {"ARCHIVE_REL": lay.archive, "QUEUE_REL": lay.queue}},
         {"dest": lay.hook, "src": "hooks/session_start_lessons.py", "kind": "code", "part": "hook",
@@ -349,7 +349,8 @@ def planned_files(lay: Layout, empty_queue: bool, *, with_jev: bool = False) -> 
         {"dest": f"{lay.scripts}/lessons_catch.py", "src": "scripts/lessons_catch.py", "kind": "code",
          "part": "catch", "role": "opt-in local check outcomes"},
         {"dest": f"{lay.scripts}/lessons_export.py", "src": "scripts/lessons_export.py", "kind": "code",
-         "part": "export", "role": "local export with remapped identifiers"},
+         "part": "export", "role": "local export with remapped identifiers",
+         "legacy": ["legacy/scripts/lessons_export.v1.5.0.py"]},
     ]
     if with_jev:
         files.append({"dest": lay.detector, "src": "hooks/lesson_detect.py", "kind": "code",

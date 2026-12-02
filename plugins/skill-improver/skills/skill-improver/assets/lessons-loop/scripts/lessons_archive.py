@@ -525,7 +525,9 @@ class _Validation:
             raise ArchiveError(f"duplicate decision ID or rule key {display} ({key})")
         if migrated:
             legacy = decision["legacy"]
-            _fields(legacy, ("line", "edge_text"))
+            _fields(legacy, ("line", "edge_text", "home_text") if "home_text" in legacy else ("line", "edge_text"))
+            if "home_text" in legacy and not isinstance(legacy["home_text"], str):
+                raise ArchiveError(f"invalid source row for {display}")
             _positive(legacy["line"], "legacy row line")
             previous_line = (drain["decisions"][ordinal - 2]["legacy"]["line"] if ordinal > 1
                              else drain["source"]["line"])
@@ -595,7 +597,10 @@ class NativeArchive:
             for d in drain["decisions"]:
                 edges = [(e["kind"], ids.get(e["target"], e["target"])) for e in d["edges"]]
                 rule = d["rule"] or f"declined: {d['reason']}"
-                entry = Entry(d["id"], rule, ", ".join(h["path"] for h in d["homes"]),
+                home = d.get("legacy", {}).get("home_text")
+                if home is None:
+                    home = ", ".join(h["path"] for h in d["homes"])
+                entry = Entry(d["id"], rule, home,
                               d["implementation_revision"] or "", edges, timestamp)
                 entry.declined = d["disposition"] == "declined"
                 entries.append(entry)
@@ -702,7 +707,23 @@ def validate_native(data: bytes) -> NativeArchive:
             raise ArchiveError(f"line {lineno}: {exc}") from exc
         record_ids.add(key)
         records.append(record)
+    for drain in drains.values():
+        if drain["provenance"] == "migrated":
+            for decision in drain["decisions"]:
+                _derive_migrated_kinds(decision)
     return NativeArchive(data, records, list(drains.values()), validation.next_seq)
+
+
+def _derive_migrated_kinds(decision):
+    """1.5.0 migrations stored one home with kind None for every compound v1.4 cell; read its kinds now."""
+    if len(decision["homes"]) != 1 or decision["homes"][0]["kind"] is not None:
+        return
+    text = decision["homes"][0]["path"]
+    raw = f"`{text}`" if text.count("`") % 2 else text
+    homes = legacy_homes(raw)
+    if homes:
+        decision["homes"] = homes
+        decision["legacy"] = {**decision["legacy"], "home_text": text}
 
 
 def read_native(path: Path) -> NativeArchive:
@@ -822,47 +843,66 @@ def path_home_kind(path):
     return None
 
 
-LEGACY_KIND_ORDER = ("hook", "ci", "test", "code", "skill", "instruction", "reference")
-LEGACY_TOKEN = re.compile(r"`([^`]+)`|([\w.\-/]+\.[A-Za-z0-9]+|Makefile|justfile|make gate)")
+LEGACY_TOKEN = re.compile(r"`([^`]+)`")
+LEGACY_BARE = re.compile(r"(?<![\w/.:-])((?:\.?[\w-]+/)+[\w.-]+\.[A-Za-z0-9]+|[\w-]+\.(?:py|sh|md|toml|ts|js|rs)|Makefile|justfile)(?![\w/])")
 CODE_SUFFIXES = (".py", ".sh", ".ts", ".tsx", ".js", ".mjs", ".rs", ".go", ".rb", ".toml", ".json", ".yml", ".yaml")
 
 
 def _token_kind(token):
-    token = token.strip().split()[0] if token.strip() else ""
     name = Path(token).name
     low = token.lower()
-    if low.startswith((".claude/hooks/", ".git/hooks/")) or "/hooks/" in low:
+    if "://" in token:
+        return None
+    if (low.startswith((".claude/hooks/", ".git/hooks/", ".githooks/")) or "/hooks/" in low
+            or name in (".pre-commit-config.yaml", "lefthook.yml")):
         return "hook"
-    if low.startswith(".github/workflows/") or name in ("Makefile", "justfile", "noxfile.py", "tox.ini") or token == "make":
+    if low.startswith(".github/workflows/") or name in ("Makefile", "justfile", "noxfile.py", "tox.ini"):
         return "ci"
     if (low.startswith(("tests/", "test/")) or "/tests/" in low or name.startswith("test_")
             or name.endswith(("_test.py", ".test.ts", ".test.js", ".spec.ts")) or name == "conftest.py"):
         return "test"
-    if name == "SKILL.md" or low.startswith((".claude/skills/", ".claude/agents/", ".claude/commands/")):
+    if name == "SKILL.md" or (low.startswith((".claude/skills/", ".claude/agents/", ".claude/commands/"))
+                              and low.endswith(".md")):
         return "skill"
     if name in ("AGENTS.md", "CLAUDE.md"):
         return "instruction"
-    if low.endswith(CODE_SUFFIXES):
+    if low.endswith(CODE_SUFFIXES) or "/scripts/" in low or low.startswith(("scripts/", "bin/")):
         return "code"
     if low.endswith(".md"):
         return "reference"
     return None
 
 
-def legacy_home_kind(cell):
-    """Kind of a migrated v1.4 home cell, which often names several artefacts.
+def legacy_homes(raw_cell):
+    """Homes of a migrated v1.4 row: one per artefact its home cell names, each with its own kind.
 
-    The cell keeps its exact text as the path; the kind is the strongest artefact it names,
-    so a rule held by a checker plus a skill counts as the checker. Unrecognised -> None.
+    v1.4 cells often name several artefacts (`scripts/x.py` (`fn`) + a SKILL.md); keeping each one
+    preserves pure-versus-mixed placement. Backticked spans are read from the raw cell, before the
+    outer backticks are stripped. "make gate" counts as the CI gate. Returns [] when nothing is recognised.
     """
-    kinds = {path_home_kind(cell)} if path_home_kind(cell) else set()
-    for quoted, bare in LEGACY_TOKEN.findall(cell):
-        kind = _token_kind(quoted or bare)
+    homes, seen = [], set()
+
+    def add(path, kind):
+        if path not in seen:
+            seen.add(path)
+            homes.append({"kind": kind, "path": path})
+
+    spans = [m.group(1).strip() for m in LEGACY_TOKEN.finditer(raw_cell)]
+    outside = LEGACY_TOKEN.sub(" ", raw_cell)
+    for span in spans:
+        first = span.split()[0] if span.split() else ""
+        kind = _token_kind(first)
         if kind:
-            kinds.add(kind)
-    if "make gate" in cell.lower():
-        kinds.add("ci")
-    return min(kinds, key=LEGACY_KIND_ORDER.index) if kinds else None
+            add(first, kind)
+        elif span.strip() == "make gate":
+            add("make gate", "ci")
+    for match in LEGACY_BARE.finditer(outside):
+        kind = _token_kind(match.group(1))
+        if kind:
+            add(match.group(1), kind)
+    if re.search(r"\bmake gate\b", outside):
+        add("make gate", "ci")
+    return homes
 
 
 def migrate_table(data: bytes) -> NativeArchive:
@@ -875,17 +915,26 @@ def migrate_table(data: bytes) -> NativeArchive:
     for section in reversed(_legacy_rows(text)):
         rows = section.pop("rows")
         decisions = []
-        for line, (id_cell, rule, home, commit, edges) in rows:
+        for line, (id_cell, rule, raw_home, commit, edges) in rows:
             display = _clean(id_cell)
-            home = _clean(home)
+            home = _clean(raw_home)
             declined = rule.lower().startswith("declined:")
+            homes, legacy = [], {"line": line, "edge_text": edges}
+            if home and not declined:
+                homes = legacy_homes(raw_home)
+                if len(homes) == 1 and homes[0]["path"] == home:
+                    pass
+                elif homes:
+                    legacy["home_text"] = home
+                else:
+                    homes = [{"kind": path_home_kind(home), "path": home}]
             decisions.append({
                 "id": display, "rule_key": f"legacy-{display}", "disposition": "declined" if declined else "applied",
                 "rule": None if declined else rule, "reason": rule.partition(":")[2].strip() if declined else None,
-                "homes": [{"kind": legacy_home_kind(home), "path": home}] if home and not declined else [],
+                "homes": homes,
                 "implementation_revision": _clean(commit) or None, "queue_ids": [],
                 "edges": [{"kind": kind, "target": f"legacy-{target}"} for kind, target in _legacy_edge_pairs(edges)],
-                "legacy": {"line": line, "edge_text": edges},
+                "legacy": legacy,
             })
         drain_id = hashlib.sha256(f"legacy:{digest}:{section['line']}".encode("ascii")).hexdigest()
         records.append({

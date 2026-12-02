@@ -194,7 +194,7 @@ class Event:
     """
 
     def __init__(self, runtime, name, session, payload, *, project_dir="", agent="", tool_use_id="",
-                 failed=False, prompt_key="", invocation=-1, ambiguous=False, skip=""):
+                 failed=False, prompt_key="", invocation=-1, ambiguous=False, skip="", execution=""):
         self.runtime = runtime
         self.name = name
         self.session = session or "nosession"
@@ -207,6 +207,7 @@ class Event:
         self.invocation = invocation
         self.ambiguous = ambiguous
         self.skip = skip
+        self.execution = execution
 
     @property
     def effective(self):
@@ -404,8 +405,8 @@ def _parse_antigravity(payload):
     if name == "PreInvocation":
         prompt = _text(payload.get("lastUserInput"))
         event.payload = {**base, "prompt": prompt}
-        event.prompt_key = hashlib.sha256(
-            (_text(payload.get("executionId")) + "\0" + prompt).encode("utf-8")).hexdigest()[:16]
+        event.execution = _text(payload.get("executionId"))
+        event.prompt_key = hashlib.sha256((event.execution + "\0" + prompt).encode("utf-8")).hexdigest()[:16]
         number = payload.get("invocationNum")
         event.invocation = number if isinstance(number, int) and not isinstance(number, bool) else -1
         return event

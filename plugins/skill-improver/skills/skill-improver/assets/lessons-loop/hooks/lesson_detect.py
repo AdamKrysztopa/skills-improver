@@ -471,7 +471,7 @@ def new_state() -> dict:
 def new_session(now: float = 0) -> dict:
     """An empty per-conversation record inside the project state."""
     return {"window": [], "fired": {}, "nudge_ts": [], "cooldown_until": 0, "outbox": [], "told": {},
-            "seen": {}, "last_prompt_key": "", "last_invocation": -1, "last_seen": now}
+            "seen": {}, "last_prompt_key": "", "prompt_keys": [], "last_invocation": -1, "last_seen": now}
 
 
 def _number(value) -> bool:
@@ -517,9 +517,18 @@ def _clean_session(raw: object, now: float) -> dict:
                       and now - e["t"] < WINDOW_MAX_AGE_S]
     data["nudge_ts"] = [t for t in data["nudge_ts"] if _number(t)]
     data["fired"] = {k: v for k, v in data["fired"].items() if _number(v)}
-    data["outbox"] = [m for m in data["outbox"] if _valid(m, _OUTBOX)
-                      and (m.get("lease") is None or _number(m["lease"]))]
+    data["outbox"] = [m for m in data["outbox"] if _valid(m, _OUTBOX)]
+    for entry in data["outbox"]:
+        for extra in ("lease", "until", "charge"):
+            if extra in entry and not _number(entry[extra]):
+                del entry[extra]
+    data["prompt_keys"] = [k for k in data["prompt_keys"] if isinstance(k, str)][-16:]
     data["told"] = {k: v for k, v in data["told"].items() if _valid(v, _TOLD)}
+    for told in data["told"].values():
+        if not _number(told.get("gen", 0)):
+            told["gen"] = 0
+        if not isinstance(told.get("key", ""), str):
+            told["key"] = ""
     data["seen"] = {k: v for k, v in data["seen"].items() if _number(v) and now - v < SEEN_KEEP_S}
     return data
 
@@ -620,12 +629,16 @@ def _bounded(state: dict) -> dict:
 
     if size() <= MAX_STATE_BYTES:
         return state
+    reference = max((x["last_seen"] for x in state["sessions"].values()), default=0)
+    for session in state["sessions"].values():
+        _expire_outbox(session, reference)
+    if size() <= MAX_STATE_BYTES:
+        return state
     for field in ("seen", "window"):
         for session in state["sessions"].values():
             session[field] = {} if field == "seen" else []
         if size() <= MAX_STATE_BYTES:
             return state
-    reference = max((x["last_seen"] for x in state["sessions"].values()), default=0)
     for key in sorted(state["sessions"], key=lambda k: state["sessions"][k]["last_seen"]):
         if _live(state["sessions"][key], reference):
             continue
@@ -808,8 +821,15 @@ def _told_key(kind: str, provider: str) -> str:
     return f"no_key:{provider}" if kind == "no_key" else kind
 
 
-def _queue(session: dict, kind: str, text: str, now: float, *, user: bool, ep: str = "") -> None:
-    session["outbox"].append({"id": uuid.uuid4().hex, "kind": kind, "ep": ep, "text": text, "t": now, "user": user})
+def _queue(session: dict, kind: str, text: str, now: float, *, user: bool, ep: str = "",
+           until: float | None = None, charge: float | None = None) -> None:
+    """Queue a message. `until` is when it stops being true; `charge` is the nudge charge it stands for."""
+    entry = {"id": uuid.uuid4().hex, "kind": kind, "ep": ep, "text": text, "t": now, "user": user}
+    if until is not None:
+        entry["until"] = until
+    if charge is not None:
+        entry["charge"] = charge
+    session["outbox"].append(entry)
 
 
 def _episode(doc: dict, session: dict, reason: str, provider: str, key_fp: str) -> str:
@@ -830,16 +850,24 @@ def _drop_pending(session: dict, kind: str) -> None:
 def _notify(doc: dict, session: dict, kind: str, now: float, *, ep: str, blockkey: str = "", **context) -> None:
     """Queue one notice for this session, unless it already has one for this episode."""
     slot = _told_key(kind, context["provider"])
+    gen = doc["blocked"].get(blockkey, {}).get("gen", 0) if blockkey else 0
     told = session["told"].get(slot)
     if told and told["ep"] == ep and not (kind in _ROLLING and now - told["t"] >= NOTICE_DEBOUNCE_S):
+        told["gen"] = gen
         return
     if kind.startswith("blocked_"):
         other = "blocked_credit" if kind == "blocked_auth" else "blocked_auth"
         session["told"].pop(other, None)
         _drop_pending(session, other)
     _drop_pending(session, slot)
-    session["told"][slot] = {"ep": ep, "t": now, "key": blockkey}
-    _queue(session, slot, _notice(kind, session=session, doc=doc, now=now, **context), now, user=True, ep=ep)
+    session["told"][slot] = {"ep": ep, "t": now, "key": blockkey, "gen": gen}
+    until = None
+    if kind == "budget_calls":
+        until = next_slot(doc["call_ts"], context["limits"]["max_calls"], now)
+    elif kind == "budget_nudges":
+        until = next_slot(session["nudge_ts"], context["limits"]["max_nudges"], now)
+    _queue(session, slot, _notice(kind, session=session, doc=doc, now=now, **context), now, user=True, ep=ep,
+           until=until)
 
 
 def _recover(session: dict, name: str, now: float, resolved) -> None:
@@ -857,26 +885,42 @@ def _recover(session: dict, name: str, now: float, resolved) -> None:
         _queue(session, "resume", f"Lesson detection resumed for {name}.", now, user=True)
 
 
+def _release(session: dict, entry: dict) -> None:
+    """A nudge that was earned but never delivered gives its charge back."""
+    charge = entry.get("charge")
+    if charge is not None and charge in session["nudge_ts"]:
+        session["nudge_ts"].remove(charge)
+
+
+def _retire(session: dict, entry: dict) -> None:
+    """Drop a queued message that is no longer true and forget that its session was told, so a
+    condition that lasts is announced again."""
+    _release(session, entry)
+    told = session["told"].get(entry["kind"])
+    if told and told["ep"] == entry["ep"]:
+        del session["told"][entry["kind"]]
+
+
 def _expire_outbox(session: dict, now: float) -> None:
-    """Drop notices too old to still be true, and forget that their session was told so a lasting
-    condition is announced again. Runs before the current event is judged."""
+    """Retire notices too old to still be true. Runs before the current event is judged."""
     keep = []
     for entry in session["outbox"]:
         if now - entry["t"] < OUTBOX_TTL_S:
             keep.append(entry)
-            continue
-        told = session["told"].get(entry["kind"])
-        if told and told["ep"] == entry["ep"]:
-            del session["told"][entry["kind"]]
+        else:
+            _retire(session, entry)
     session["outbox"] = keep
 
 
 def _still_true(entry: dict, doc: dict, now: float) -> bool:
-    """Whether a queued stop notice still describes the present: a pause not yet over, a block still held."""
+    """Whether a queued notice still describes the present: a pause not yet over, a block still held,
+    a budget slot not yet reopened."""
     if entry["kind"] == "paused":
         return entry["ep"] == doc["paused_id"] and now < doc["paused_until"]
     if entry["kind"].startswith("blocked_"):
         return any(b["id"] == entry["ep"] and now < b["retry_at"] for b in doc["blocked"].values())
+    if "until" in entry:
+        return now < entry["until"]
     return True
 
 
@@ -885,18 +929,21 @@ def _flush(session: dict, now: float, doc: dict) -> tuple[list[dict], list[str]]
 
     An entry stays queued until the caller confirms delivery. A lease keeps a concurrent carrier from
     printing the same entry; if the first carrier dies, the lease lapses and a later one takes over.
+    A deferred nudge is charged again at delivery, so the rolling cap counts when it was shown.
     """
     messages, ids = [], []
     for entry in list(session["outbox"]):
         if not _still_true(entry, doc, now):
             session["outbox"].remove(entry)
-            told = session["told"].get(entry["kind"])
-            if told and told["ep"] == entry["ep"]:
-                del session["told"][entry["kind"]]
+            _retire(session, entry)
             continue
         if (entry.get("lease") or 0) > now:
             continue
         entry["lease"] = now + LEASE_S
+        if entry.get("charge") is not None:
+            _release(session, entry)
+            session["nudge_ts"].append(now)
+            entry["charge"] = now
         messages.append({"text": entry["text"], "user": bool(entry.get("user"))})
         ids.append(entry["id"])
     return messages, ids
@@ -965,7 +1012,8 @@ def _reap(doc: dict, now: float) -> None:
         _pause(doc, max((p["t"] + STALE_S for p in dead), default=now))
 
 
-def _claim(doc: dict, now: float, limits: dict, *, block: dict | None = None) -> str | None:
+def _claim(doc: dict, now: float, limits: dict, *, block: dict | None = None,
+           seen: dict | None = None) -> str | None:
     """Under the lock: take one call from the rolling budget and return its reservation id, or None.
 
     The reservation remembers which generation of the credential's block (if any) it saw.
@@ -976,7 +1024,7 @@ def _claim(doc: dict, now: float, limits: dict, *, block: dict | None = None) ->
         return None
     reservation = uuid.uuid4().hex
     doc["pending"].append({"id": reservation, "t": now, "block": block["id"] if block else "",
-                           "gen": block["gen"] if block else 0})
+                           "gen": block["gen"] if block else 0, "seen": seen or {}})
     doc["call_ts"].append(now)
     return reservation
 
@@ -995,7 +1043,9 @@ def _reserve(doc: dict, session: dict, ev: dict, provider: str, key_fp: str, lim
     _reap(doc, now)
     if now < doc["paused_until"]:
         return None, "paused"
-    reservation = _claim(doc, now, limits, block=block)
+    observed = {slot: [told["ep"], told.get("gen", 0)] for slot, told in session["told"].items()
+                if slot.startswith("blocked_")}
+    reservation = _claim(doc, now, limits, block=block, seen=observed)
     return (reservation, None) if reservation else (None, "budget_calls")
 
 
@@ -1021,7 +1071,8 @@ def _apply_result(doc: dict, reservation: str, provider: str, key_fp: str, score
     if pending is None:
         return None
     doc["pending"].remove(pending)
-    result = {"block": None, "cleared": None, "paused": False, "reserved": pending["t"]}
+    seen = pending.get("seen")
+    result = {"block": None, "cleared": None, "paused": False, "seen": seen if isinstance(seen, dict) else {}}
     if exc is not None:
         doc["last"] = {"t": int(now), "outcome": "error:" + exc.kind}
         if exc.kind in ("credit", "auth"):
@@ -1043,13 +1094,14 @@ def _apply_result(doc: dict, reservation: str, provider: str, key_fp: str, score
 
 
 def recover_after_success(doc: dict, session: dict, provider: str, key_fp: str, cleared: str | None,
-                          name: str, now: float, reserved: float = 0) -> None:
+                          name: str, now: float, seen: dict | None = None) -> None:
     """After a successful call: end this session's stop notices that the call really settles, and the
     block-notices of other sessions when the call lifted the block they were told about.
 
     A block this session was told about is over when it was lifted, or when this call used a different
-    credential and was reserved after the notice (a rotation this session confirmed). A success that
-    started before the notice, or that left the block in force, settles nothing.
+    credential and was reserved while that very notice, at that block generation, was already shown (a
+    rotation this session confirmed). A success that started before the notice, or before the block was
+    renewed, or that left the block in force, settles nothing.
     """
     here = _block_key(provider, key_fp)
 
@@ -1057,7 +1109,7 @@ def recover_after_success(doc: dict, session: dict, provider: str, key_fp: str, 
         if slot.startswith("no_key"):
             return slot == _told_key("no_key", provider)
         if told.get("key") != here:
-            return reserved > told["t"]
+            return (seen or {}).get(slot) == [told["ep"], told.get("gen", 0)]
         return active_block(doc, provider, key_fp, now) is None
 
     _recover(session, name, now, mine)
@@ -1084,7 +1136,7 @@ def _settle(doc: dict, session: dict, reservation: str, ev: dict, *, provider: s
             _notify(doc, session, "paused", now, ep=doc["paused_id"], **context)
         return []
     log({"e": "call", "trigger": ev["k"], "score": round(score, 3), "outcome": doc["last"]["outcome"]})
-    recover_after_success(doc, session, provider, key_fp, result["cleared"], name, now, result["reserved"])
+    recover_after_success(doc, session, provider, key_fp, result["cleared"], name, now, result["seen"])
     sig = signature(ev)
     if score < WORTHY_MIN or not eligible(sig, session, now=now, max_nudges=limits["max_nudges"]):
         return []
@@ -1165,15 +1217,21 @@ def run_event(event: str | None, payload: dict, provider: str, *, env: dict, pro
         session = doc["sessions"].setdefault(skey, new_session(now))
         session["last_seen"] = now
         session["window"] = _fresh(session["window"], now)
-        _expire_outbox(session, now)
+        for each in doc["sessions"].values():
+            _expire_outbox(each, now)
         repeat = _duplicate(session, ev, now)
         effective, compact, reservation, reason = ev.effective, None, None, None
         if repeat:
             _skip(doc, "duplicate")
         else:
             if ev.name == "PreInvocation":
-                fresh = bool(ev.prompt_key) and (ev.prompt_key != session["last_prompt_key"]
-                                                 or 0 <= ev.invocation < session["last_invocation"])
+                if ev.execution:
+                    fresh = bool(ev.prompt_key) and ev.prompt_key not in session["prompt_keys"]
+                else:
+                    fresh = bool(ev.prompt_key) and (ev.prompt_key != session["last_prompt_key"]
+                                                     or 0 <= ev.invocation < session["last_invocation"])
+                if fresh:
+                    session["prompt_keys"] = (session["prompt_keys"] + [ev.prompt_key])[-16:]
                 session["last_prompt_key"], session["last_invocation"] = ev.prompt_key, ev.invocation
                 effective = "UserPromptSubmit" if fresh else "PreInvocation"
             for why in (["workspace_ambiguous"] if ev.ambiguous else []) + ([ev.skip] if ev.skip else []):
@@ -1231,7 +1289,7 @@ def run_event(event: str | None, payload: dict, provider: str, *, env: dict, pro
                     if ev.carrier:
                         messages.append(message)
                     else:
-                        _queue(session, "nudge", message["text"], now, user=False)
+                        _queue(session, "nudge", message["text"], now, user=False, charge=now)
                 if not _save(path, doc):
                     return quiet
     _sweep(state_dir, now)

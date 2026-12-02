@@ -318,7 +318,7 @@ class Outbox(Harness):
             self.hook(None, {**base, "invocationNum": n}, scores, at, runtime="antigravity")
         self.assertEqual(len(scores.calls), 1)
         self.hook(None, {**base, "invocationNum": 1}, scores, 700, runtime="antigravity")
-        self.assertEqual(len(scores.calls), 2, "the counter restarting marks a new turn even with the same text")
+        self.assertEqual(len(scores.calls), 1, "an identified execution is scored once however its calls replay")
 
     def test_an_ambiguous_antigravity_workspace_is_counted_not_scored(self):
         payload = {"hookEventName": "PostToolUse", "conversationId": "g1", "cwd": "/elsewhere",
@@ -497,6 +497,120 @@ class Delivery(Harness):
             self.hook(None, pre, scores, at, runtime="antigravity")
         self.assertEqual(self.doc()["skips"]["duplicate"], 1)
         self.assertEqual(len(scores.calls), 1)
+
+
+class Round4(Harness):
+    def agy(self, kind, **extra):
+        base = {"conversationId": "g", "workspacePaths": [str(self.project)], "cwd": str(self.project),
+                "executionId": "e", "lastUserInput": "fix the build please"}
+        return {**base, "hookEventName": kind, **extra}
+
+    def post(self, n, error="exit status 1"):
+        return self.agy("PostToolUse", error=error,
+                        toolCall={"id": f"t{n}", "name": "run_command", "args": {"CommandLine": f"make {n}"}})
+
+    def test_overlapping_requests_with_two_keys_do_not_announce_recovery_while_the_new_key_is_blocked(self):
+        doc, session = D.new_state(), D.new_session(T0)
+        limits = D.load_limits(self.state)
+        b_ev, a_ev = ({"k": "fail", "key": "Bash", "err": e} for e in ("b", "a"))
+        b, _ = D._reserve(doc, session, b_ev, "openrouter", "b", limits, T0)
+        a, _ = D._reserve(doc, session, a_ev, "openrouter", "a", limits, T0 + 1)
+        D._settle(doc, session, b, b_ev, provider="openrouter", key_fp="b", runtime="claude", name="p", score=None,
+                  exc=D.JevError("auth"), now=T0, limits=limits)
+        session["told"]["blocked_auth"]["delivered"] = True
+        session["outbox"] = []
+        D._settle(doc, session, a, a_ev, provider="openrouter", key_fp="a", runtime="claude", name="p", score=0.1,
+                  exc=None, now=T0 + 2, limits=limits)
+        self.assertIn("blocked_auth", session["told"])
+        self.assertEqual([m for m in session["outbox"] if m["kind"] == "resume"], [])
+
+    def test_a_same_kind_renewal_after_the_request_started_keeps_the_notice_in_force(self):
+        doc, session = D.new_state(), D.new_session(T0)
+        limits = D.load_limits(self.state)
+        first_ev = {"k": "fail", "key": "Bash", "err": "first"}
+        first, _ = D._reserve(doc, session, first_ev, "openrouter", "b", limits, T0)
+        D._settle(doc, session, first, first_ev, provider="openrouter", key_fp="b", runtime="claude", name="p",
+                  score=None, exc=D.JevError("auth"), now=T0, limits=limits)
+        session["told"]["blocked_auth"]["delivered"] = True
+        later = 7 * HOUR
+        retry_ev, a_ev = ({"k": "fail", "key": "Bash", "err": e} for e in ("retry", "a"))
+        retry, _ = D._reserve(doc, session, retry_ev, "openrouter", "b", limits, T0 + later)
+        a, _ = D._reserve(doc, session, a_ev, "openrouter", "a", limits, T0 + later + 1)
+        D._settle(doc, session, retry, retry_ev, provider="openrouter", key_fp="b", runtime="claude", name="p",
+                  score=None, exc=D.JevError("auth"), now=T0 + later + 2, limits=limits)
+        session["outbox"] = []
+        D._settle(doc, session, a, a_ev, provider="openrouter", key_fp="a", runtime="claude", name="p", score=0.1,
+                  exc=None, now=T0 + later + 3, limits=limits)
+        self.assertIn("blocked_auth", session["told"])
+        self.assertEqual([m for m in session["outbox"] if m["kind"] == "resume"], [])
+
+    def test_an_oversized_backlog_of_expired_notices_does_not_strip_live_context(self):
+        self.state.mkdir(parents=True)
+        doc = D.new_state()
+        for i in range(120):
+            old = D.new_session(T0 - 20 * HOUR - i)
+            old["outbox"] = [{"id": f"{i}-{n}", "kind": "no_key:openrouter", "ep": f"e{i}", "text": "x" * 500,
+                              "t": T0 - 20 * HOUR, "user": True} for n in range(10)]
+            old["told"] = {"no_key:openrouter": {"ep": f"e{i}", "t": T0 - 20 * HOUR}}
+            doc["sessions"][f"claude:old{i}"] = old
+        D.save_state(self.state / D.STATE_FILE, doc)
+        self.assertGreater(len(json.dumps(doc)), D.MAX_STATE_BYTES)
+        scores = Scores(0.1)
+        event = failure(0, "now", tool_use_id="same-tool-call")
+        self.hook("PostToolUseFailure", event, scores, 0.0)
+        self.hook("PostToolUseFailure", event, scores, 0.2)
+        self.assertEqual(len(scores.calls), 1, "the replay is still recognised")
+        live = self.doc()
+        self.assertTrue(next(s for k, s in live["sessions"].items() if s["seen"]) ["seen"])
+        self.assertFalse([s for s in live["sessions"].values() if s["outbox"]])
+
+    def test_a_budget_notice_is_dropped_once_the_slot_it_promised_has_reopened(self):
+        self.configure(max_calls=1)
+        self.state.mkdir(parents=True, exist_ok=True)
+        D.save_state(self.state / D.STATE_FILE, {**D.new_state(), "call_ts": [T0 - DAY + 100]})
+        scores = Scores(0.1)
+        self.assertEqual(self.hook(None, self.post(1), scores, 0, runtime="antigravity"), {})
+        queued = next(iter(self.doc()["sessions"].values()))["outbox"]
+        self.assertEqual([m["kind"] for m in queued], ["budget_calls"])
+        out = self.hook(None, self.agy("PreInvocation", invocationNum=1, lastUserInput="a different request now"),
+                        scores, 200, runtime="antigravity")
+        self.assertEqual(len(scores.calls), 1, "the slot reopened and the call went out")
+        self.assertEqual(out, {}, "so the old exhausted-budget notice is not shown")
+
+    def test_a_deferred_nudge_counts_against_the_cap_from_when_it_was_shown(self):
+        self.configure(max_nudges=1)
+        scores = Scores(0.95)
+        self.hook(None, self.agy("PreInvocation", invocationNum=1), Scores(0.1), -10, runtime="antigravity")
+        self.assertEqual(self.hook(None, self.post(1), scores, 0, runtime="antigravity"), {})
+        shown = self.hook(None, self.agy("PreInvocation", invocationNum=2), Scores(0.1), 6 * HOUR, runtime="antigravity")
+        self.assertIn("Possible lesson", shown["injectSteps"][0]["systemMessage"]["systemMessage"])
+        D.acknowledge(self.state, [e["id"] for e in next(iter(self.doc()["sessions"].values()))["outbox"]], T0 + 6 * HOUR)
+        self.assertEqual(self.hook(None, self.post(2, "exit status 2"), scores, 25 * HOUR, runtime="antigravity"), {})
+        later = self.hook(None, self.agy("PreInvocation", invocationNum=3), Scores(0.1), 25 * HOUR + 5,
+                          runtime="antigravity")
+        texts = [step["systemMessage"]["systemMessage"] for step in later.get("injectSteps", [])]
+        self.assertFalse([t for t in texts if "Possible lesson" in t], "19 hours after the first nudge was shown")
+
+    def test_an_undelivered_deferred_nudge_gives_its_charge_back_when_it_expires(self):
+        scores = Scores(0.95)
+        self.hook(None, self.agy("PreInvocation", invocationNum=1), Scores(0.1), -10, runtime="antigravity")
+        self.hook(None, self.post(1), scores, 0, runtime="antigravity")
+        session = next(iter(self.doc()["sessions"].values()))
+        self.assertEqual(len(session["nudge_ts"]), 1)
+        self.hook(None, self.agy("PreInvocation", invocationNum=2, lastUserInput="back again after a long while"),
+                  Scores(0.1), 13 * HOUR, runtime="antigravity")
+        session = next(iter(self.doc()["sessions"].values()))
+        self.assertEqual(session["nudge_ts"], [])
+
+    def test_a_replayed_invocation_of_an_identified_prompt_is_not_scored_again(self):
+        scores = Scores(0.1)
+        for n, at in ((1, 0), (2, 10), (1, 700)):
+            self.hook(None, self.agy("PreInvocation", invocationNum=n), scores, at, runtime="antigravity")
+        self.assertEqual(len(scores.calls), 1)
+        self.hook(None, self.agy("PreInvocation", invocationNum=1, executionId="e2"), scores, 1400, runtime="antigravity")
+        self.assertEqual(len(scores.calls), 2, "a new execution of the same words is a new turn")
+        self.hook(None, self.agy("PreInvocation", invocationNum=1, executionId="e"), scores, 2100, runtime="antigravity")
+        self.assertEqual(len(scores.calls), 2, "an earlier execution replayed later is still recognised")
 
 
 class SharedCaps(Harness):

@@ -1549,24 +1549,61 @@ def _mentions_loop(path: Path | None) -> bool | None:
     return any(marker in text for marker in _MARKERS)
 
 
-def claude_plugin(claude_dir: Path) -> dict | None:
-    """The skill-improver plugin whose hooks Claude Code runs, or None when it is absent, disabled or too old.
+def _enabled_plugins(path: Path) -> dict:
+    try:
+        found = json.loads(path.read_text(encoding="utf-8")).get("enabledPlugins")
+    except (OSError, ValueError, AttributeError, TypeError):
+        return {}
+    return found if isinstance(found, dict) else {}
 
-    Read from Claude Code's own records (`plugins/installed_plugins.json`, `enabledPlugins` in
-    `settings.json`): an install counts only when its `hooks/hooks.json` names the dispatcher.
+
+def _plugin_applies(entry: dict, project_dir: Path | None) -> bool:
+    """Whether an install record covers `project_dir`: a user-scope install covers every project, a project or
+    local one only the checkout (or its primary checkout) it was installed for."""
+    scope = entry.get("scope", "user")
+    if scope == "user":
+        return True
+    where = entry.get("projectPath")
+    if scope not in ("project", "local") or project_dir is None or not isinstance(where, str):
+        return False
+    here = Path(project_dir).resolve()
+    places = [here, *here.parents]
+    primary = R.main_checkout(here) if R is not None else None
+    if primary is not None:
+        places += [primary, *primary.parents]
+    return Path(where).resolve() in places
+
+
+def claude_plugin(claude_dir: Path, project_dir: Path | None = None) -> dict | None:
+    """The skill-improver plugin whose hooks Claude Code runs in `project_dir`, or None when it is absent, off
+    there or too old.
+
+    Read from Claude Code's own records (`plugins/installed_plugins.json` and `enabledPlugins`, user settings
+    first, then the project's `settings.json` and `settings.local.json`, each overriding the one before): an
+    install counts only when its scope covers the project, something enables it, and its `hooks/hooks.json`
+    names the dispatcher.
     """
     try:
         plugins = json.loads((claude_dir / "plugins" / "installed_plugins.json").read_text(encoding="utf-8"))["plugins"]
-        enabled = json.loads((claude_dir / "settings.json").read_text(encoding="utf-8")).get("enabledPlugins")
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None
-    enabled = enabled if isinstance(enabled, dict) else {}
+    layers = [_enabled_plugins(claude_dir / "settings.json")]
+    if project_dir is not None:
+        layers += [_enabled_plugins(Path(project_dir) / ".claude" / name) for name in ("settings.json", "settings.local.json")]
     found = None
     for key, entries in plugins.items() if isinstance(plugins, dict) else ():
-        if key.split("@")[0] != "skill-improver" or enabled.get(key) is False or not isinstance(entries, list):
+        if key.split("@")[0] != "skill-improver" or not isinstance(entries, list):
+            continue
+        state = None
+        for layer in layers:
+            if isinstance(layer.get(key), bool):
+                state = layer[key]
+        if state is not True:
             continue
         for entry in entries:
-            where = entry.get("installPath") if isinstance(entry, dict) else None
+            if not isinstance(entry, dict) or not _plugin_applies(entry, project_dir):
+                continue
+            where = entry.get("installPath")
             try:
                 names_dispatcher = isinstance(where, str) and "lessons_dispatch.py" in (
                     Path(where) / "hooks" / "hooks.json").read_text(encoding="utf-8")
@@ -1615,29 +1652,39 @@ def _hook_commands(path: Path, *, named: bool = False) -> list:
 def find_duplicates(project_dir: Path, *, codex_home: Path, gemini_dir: Path, claude_dir: Path | None = None) -> list:
     """Other registrations that deliver the same lessons or detection as the loop's own hooks.
 
-    Each row: {runtime, where, what, step}. Only the loop's own entries (the dispatcher) are never listed;
-    nothing here is removed by the installer, which prints `step` for the owner to follow.
+    Each row: {runtime, where, what, step, scope}. Only the loop's own entries (the dispatcher) are never
+    listed. A user-wide registration counts only for a project that has the script it runs, and its step
+    says what else may rely on it. Nothing here is removed by the installer, which prints `step` for the
+    owner to follow; until then the dispatcher leaves the events these registrations serve to them.
     """
     rows = []
     project = Path(project_dir)
-    files = [("codex", project / ".codex" / "hooks.json", False), ("codex", codex_home / "hooks.json", False),
-             ("antigravity", project / ".agents" / "hooks.json", True),
-             ("antigravity", gemini_dir / "hooks.json", True)]
+    files = [("codex", project / ".codex" / "hooks.json", False, "project"), ("codex", codex_home / "hooks.json", False, "user"),
+             ("antigravity", project / ".agents" / "hooks.json", True, "project"),
+             ("antigravity", gemini_dir / "hooks.json", True, "user")]
     for rel in PROJECT_SETTINGS:
-        files.append(("claude", project / rel, False))
+        files.append(("claude", project / rel, False, "project"))
     if claude_dir is not None:
-        files.append(("claude", claude_dir / "settings.json", False))
-    for runtime, path, named in files:
+        files.append(("claude", claude_dir / "settings.json", False, "user"))
+    for runtime, path, named, scope in files:
         for where, command in _hook_commands(path, named=named):
             if "lessons_dispatch.py" in command:
                 continue
             marker = next((m for m in _DUPLICATE_MARKERS if m in command), None)
             if marker is None or (runtime == "claude" and marker in ("lesson_detect.py", "session_start_lessons.py")):
                 continue
+            if scope == "user" and marker != "project-lessons.py" and not (project / ".claude" / "hooks" / marker).is_file():
+                continue
             key = where.split("/")[0] if named else None
-            step = (f'remove the "{key}" entry from {path}' if key else
-                    f"remove the hook that runs {marker} ({where}) from {path}")
-            rows.append({"runtime": runtime, "where": str(path), "what": f"{where} runs {marker}", "step": step})
+            if scope == "project":
+                step = (f'remove the "{key}" entry from {path}' if key else
+                        f"remove the hook that runs {marker} ({where}) from {path}")
+            else:
+                what = f'the "{key}" set' if key else "the hook"
+                step = (f"{what} in {path} runs {marker} for every project that has it; "
+                        "remove it only once each of them has the loop's own hook")
+            rows.append({"runtime": runtime, "where": str(path), "what": f"{where} runs {marker}", "step": step,
+                         "scope": scope})
     return rows
 
 
@@ -1660,12 +1707,18 @@ def status_report(provider: str | None, *, env: dict, project_dir: Path, state_d
                   "probe": None, "skips": {}}
     registered = registered_events(project_dir)
     config = load_config(state_dir)
-    plugin = claude_plugin(claude_dir or (user_settings.parent if user_settings else Path.home() / ".claude"))
+    plugin = claude_plugin(claude_dir or (user_settings.parent if user_settings else Path.home() / ".claude"),
+                           project_dir)
     data["config"] = {"provider": config.get("provider"), "runtimes": config["runtimes"],
                       "include_reply": config["include_reply"]}
     if provider is None and config.get("provider") == "off":
         lines.append("detector: off — the project's config.json says provider off, so nothing is sent from any runtime "
                      "(turn it on with seed_lessons.py --detector-provider <provider>)")
+        data["duplicates"] = find_duplicates(project_dir, codex_home=codex_home or Path.home() / ".codex",
+                                             gemini_dir=gemini_dir or Path.home() / ".gemini" / "config",
+                                             claude_dir=claude_dir or (user_settings.parent if user_settings else None))
+        lines += [f"duplicate ({row['runtime']}): {row['what']} in {row['where']} — {row['step']}"
+                  for row in data["duplicates"]]
         return {"rc": 0, "text": "\n".join(lines), **data}
     if provider is None and config.get("provider") in PROVIDERS:
         provider = config["provider"]
@@ -1858,7 +1911,7 @@ def _status_cli(args: list[str]) -> int:
 
 
 def _arguments(argv: list[str]) -> tuple[str, str]:
-    runtime, provider = "claude", ""
+    runtime, provider = "", ""
     items = iter(argv)
     for item in items:
         if item == "--runtime":
@@ -1866,6 +1919,14 @@ def _arguments(argv: list[str]) -> tuple[str, str]:
         elif item in PROVIDERS:
             provider = item
     return runtime, provider
+
+
+def _host_runtime(payload: dict) -> str:
+    """The runtime a hook registered without --runtime (before 1.6) is running in. Only Codex puts a turn id in
+    its payloads, so a call that carries one is Codex's and must answer to Codex's consent, not Claude's."""
+    if not isinstance(payload, dict):
+        return "claude"
+    return "codex" if "turn_id" in payload else "antigravity" if "hookEventName" in payload else "claude"
 
 
 def _check() -> int:
@@ -1911,6 +1972,7 @@ def main() -> int:
     try:
         loaded = json.load(sys.stdin)
         payload = loaded if isinstance(loaded, dict) else {}
+        runtime = runtime or _host_runtime(payload)
         if R is not None and runtime in R.RUNTIMES and payload:
             project = Path(R.project_dir(runtime, payload, os.environ) or ".")
             state = default_state_dir(project)

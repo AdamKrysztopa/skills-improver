@@ -206,17 +206,24 @@ trust the lessons-loop entries. Until then `--status` reports `untrusted` and no
 one named set, `skill-improver`, to `~/.gemini/config/hooks.json` and leaves every other set alone.
 
 The installer puts the `lessons-loop` skill in `~/.agents/skills/` (Codex, and Antigravity reads it too)
-and in `~/.gemini/config/skills/`, and puts the dispatcher at
-`~/.local/share/skill-improver/lessons_dispatch.py`. The hook command lines never change, so a trusted Codex
-hook stays trusted when the dispatcher is updated. Skills and hooks are installed for a tool only when
-that tool is installed, and only when a detector provider is chosen or you ask with `--user-hooks` and
-`--user-skills`. `--no-user-hooks` leaves both files alone; `--uninstall-user-hooks` removes only what the
-installer added.
+and in `~/.gemini/config/skills/` for every one of those tools that is installed, with or without a
+detector provider (`--no-user-skills` skips them). It puts the dispatcher at
+`~/.local/share/skill-improver/lessons_dispatch.py` and registers it as `python3 -I <that path>`, so the
+first Python process never imports anything from the checkout it runs in. The hook command lines never
+change, so a trusted Codex hook stays trusted when the dispatcher is updated. Hooks are registered for a tool
+only when it is installed and a detector provider is chosen or you ask with `--user-hooks`.
+`--no-user-hooks` leaves both hooks files alone. `--uninstall-user-hooks` removes only entries that are
+exactly the ones the installer wrote, in every profile it registered them in, and then the dispatcher
+(which stays while any registration still names it); with `--dry-run` it only says what it would remove.
+Codex keys its trust on a group's position, so ours are appended and a removal leaves an empty group
+behind when another group follows it.
 
-The dispatcher runs a repository's own hooks only when you gave that repository a config (the installer
-writes it, outside the repository), so a repository you merely cloned cannot start itself in Codex or
-Antigravity. Without a provider in the config nothing is ever sent; the config alone only allows the
-session-start text.
+Your consent binds to code, not to a path. The installer records, outside the repository, which repository
+the config is for and the sha256 of every hook file it installed. The dispatcher runs a repository's hooks
+only when the config exists and those files still hash to what you approved; a clone, a worktree or a
+branch with other files runs nothing (the primary checkout's approved files run instead where they match),
+and you get one notice per session. Run `--upgrade` again to approve changed files. Without a provider in
+the config nothing is ever sent; the config alone only allows the session-start text.
 
 Choose the detector explicitly. It sends bounded, redacted event snippets to the provider you name, so the
 installer never picks one for you; without a choice it lists which API keys are visible (names only) and the
@@ -240,7 +247,8 @@ tool. The choices live in `$XDG_STATE_HOME/lessons-loop/<repository key>/config.
 Update the plugin, then run `/skill-improver:seed-lessons --upgrade` in each project (or the `lessons-loop`
 skill from Codex or Antigravity). A project that had detection switched on keeps its provider, its
 `jev-1.13` model and its endpoint: the choice moves from `.claude/settings.local.json` into the
-config above. With the plugin active the project's own registration is removed once the config is in
+config above, for Claude Code only (name more runtimes with `--runtimes`). Only a personal file counts:
+one that git tracks or other users can write is not read as consent. With the plugin active the project's own registration is removed once the config is in
 place; without it the local registration stays. The detector, the runtime and provider modules and the
 SessionStart hook are refreshed with the same 3-way merge as before; a file that carries your edits is
 staged for review, and the printed command takes the shipped version instead. Other registrations that

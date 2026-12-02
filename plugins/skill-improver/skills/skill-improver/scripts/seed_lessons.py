@@ -29,7 +29,7 @@ from __future__ import annotations
 import argparse
 import difflib
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import hashlib
 import shlex
 import ast
@@ -203,15 +203,30 @@ def recover_layout(root: Path, args) -> dict:
     return found
 
 
+def manifest_layout(root: Path) -> dict:
+    """The scripts and tests directories an install recorded in its manifest, for a loop whose SessionStart hook
+    is not there to read them from (moved aside to take the shipped version, or deleted)."""
+    components = read_merge_metadata(root / ".claude" / FORMAT_NAME).get("components")
+    found = {}
+    for dest in components if isinstance(components, dict) else ():
+        name = posixpath.basename(dest)
+        if name == "lessons_graph.py":
+            found["scripts"] = posixpath.dirname(dest) or "."
+        elif name == "test_lessons_loop.py" and (root / dest).is_file():
+            found["tests"] = posixpath.dirname(dest) or "."
+    return found
+
+
 def detect_layout(args) -> Layout:
     root = Path(args.root).resolve()
     known = recover_layout(root, args) if root.is_dir() else {}
+    hints = manifest_layout(root) if root.is_dir() and not known else {}
     docs = args.docs_dir or known.get("docs") or first_existing(root, DOC_DIR_CANDIDATES, "docs")
-    scripts = args.scripts_dir or known.get("scripts") or first_existing(root, SCRIPT_DIR_CANDIDATES, "scripts")
+    scripts = args.scripts_dir or known.get("scripts") or hints.get("scripts") or first_existing(root, SCRIPT_DIR_CANDIDATES, "scripts")
     if args.tests_dir:
         tests = f"{args.tests_dir}/lessons_loop"
-    elif "tests" in known:
-        tests = known["tests"]
+    elif "tests" in known or "tests" in hints:
+        tests = known.get("tests") or hints["tests"]
     else:
         tests_base = first_existing(root, TEST_DIR_CANDIDATES, "")
         tests = f"{tests_base}/lessons_loop" if tests_base else f"{scripts}/lessons_loop_tests"
@@ -420,6 +435,7 @@ class Journal:
         self._dirs: list[Path] = []
         self._archives = {}
         self._modes = {}
+        self._atomic = set()
 
     def _backup_for(self, path: Path, prior: bytes) -> Path | None:
         n = 0
@@ -441,7 +457,9 @@ class Journal:
             self._dirs.append(d)
 
     def write(self, path: Path, text: str, *, backup: bool = True, mode: int | None = None,
-              create_only: bool = False, expected=UNPLANNED) -> None:
+              create_only: bool = False, expected=UNPLANNED, atomic: bool = False) -> None:
+        """`atomic` publishes with one rename over the live file (never a moment without it): for files another
+        tool reads while we run. The caller holds the lock that keeps other installers out."""
         prior = existing_bytes(path)
         if expected is not UNPLANNED and prior != expected:
             raise OSError(f"{path} changed after merge planning; re-run the upgrade")
@@ -455,11 +473,13 @@ class Journal:
         written = text.encode("utf-8")
         try:
             _replace_with(path, written, mode if mode is not None else prior_mode,
-                          create_only=create_only or prior is None, expected=prior)
+                          create_only=create_only or prior is None, expected=prior, atomic=atomic)
         except BaseException:
             if bak:
                 bak.unlink(missing_ok=True)
             raise
+        if atomic:
+            self._atomic.add(path)
         self._undo.append((path, prior, prior_mode, bak, written))
 
     def protect_archive(self, path, data, reader):
@@ -495,7 +515,7 @@ class Journal:
                 if prior is None:
                     replace_checked(path, written)
                 else:
-                    _replace_with(path, prior, mode, expected=written)
+                    _replace_with(path, prior, mode, expected=written, atomic=path in self._atomic)
             except OSError as exc:
                 print(f"Could not restore {path} during rollback: {exc}")
                 continue
@@ -517,6 +537,7 @@ class Journal:
             except OSError:
                 pass
         self._undo, self._dirs, self._modes, self._archives = [], [], {}, {}
+        self._atomic = set()
 
 
 def _create_new(path: Path, data: bytes) -> None:
@@ -551,7 +572,7 @@ def replace_checked(path, expected, replacement=None):
 
 
 def _replace_with(path: Path, data: bytes, mode: int, *, create_only: bool = False,
-                  expected=UNPLANNED) -> None:
+                  expected=UNPLANNED, atomic: bool = False) -> None:
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
     try:
         with os.fdopen(fd, "wb") as handle:
@@ -570,7 +591,7 @@ def _replace_with(path: Path, data: bytes, mode: int, *, create_only: bool = Fal
         if create_only:
             os.link(tmp, path)
             Path(tmp).unlink()
-        elif expected is not UNPLANNED and path.name != FORMAT_NAME:
+        elif expected is not UNPLANNED and path.name != FORMAT_NAME and not atomic:
             replace_checked(path, expected, tmp)
             Path(tmp).unlink()
         else:
@@ -915,6 +936,22 @@ def jev_settings_action(lay: Layout, provider: str, include_reply: bool = False)
     return (f"register Jev hooks ({provider})", settings)
 
 
+def personal_local_settings(lay: Layout) -> tuple[bool, str]:
+    """Whether `.claude/settings.local.json` is the owner's own: untracked, theirs, and writable by no one else.
+
+    A file that arrived with the repository says what its author wants, not what the owner agreed to.
+    """
+    try:
+        info = (lay.root / LOCAL_SETTINGS).stat()
+    except OSError:
+        return False, "missing"
+    if info.st_uid != os.getuid() or info.st_mode & 0o022:
+        return False, "not private to this user"
+    if is_tracked(lay.root, LOCAL_SETTINGS):
+        return False, "tracked by git"
+    return True, ""
+
+
 def jev_state(lay: Layout) -> tuple[str, str | None]:
     """What this project's personal settings say about Jev, read from the artefacts alone.
 
@@ -1006,12 +1043,16 @@ def dotenv_unignored(root: Path) -> bool:
     return proc.returncode == 1
 
 
-def report_jev(lay: Layout, provider: str, verdict: str, *, dry_run: bool, mode: str = "local") -> None:
+def report_jev(lay: Layout, provider: str, verdict: str, *, dry_run: bool, mode: str = "local",
+               runtimes: dict | None = None) -> None:
     """The Jev report, or a plain statement that it could not be enabled."""
     if verdict.startswith(("UNPARSEABLE", "REFUSED")):
         if provider != "off":
-            print("\nJev-assisted lesson detection is NOT enabled (see above). "
-                  "The base lessons loop is installed and unaffected.")
+            others = [n for n, on in (runtimes or {}).items() if on and n != "claude"]
+            print("\nJev-assisted lesson detection is NOT enabled for Claude Code (see above)."
+                  + (f" It is enabled for {', '.join(others)}." if others else
+                     " It is enabled nowhere, and nothing was recorded.")
+                  + " The base lessons loop is installed and unaffected.")
         return
     jev_report(lay, provider, dry_run=dry_run, mode=mode)
 
@@ -1063,12 +1104,10 @@ RUNTIME_SOURCE = ASSETS / "hooks" / "lessons_runtime.py"
 USER_SKILL_SOURCE = ASSETS / "user-skills" / "lessons-loop" / "SKILL.md"
 USER_SKILL_NAME = "lessons-loop"
 USER_SKILL_MARK = "<!-- installed by skill-improver: seed_lessons.py --user-skills -->"
-OURS = "skill-improver/lessons_dispatch.py"
-CODEX_COMMAND = "python3 ~/.local/share/skill-improver/lessons_dispatch.py codex"
-AGY_COMMAND = "python3 ~/.local/share/skill-improver/lessons_dispatch.py antigravity"
+OURS = "lessons_dispatch.py"
 AGY_KEY = "skill-improver"
 HOOK_TIMEOUT_S = 10
-USER_LOCK_WAIT_S = 5
+INSTALL_LOCK_WAIT_S = 60
 CODEX_EVENTS = ("SessionStart", "UserPromptSubmit", "PostToolUse", "Stop")
 AGY_EVENTS = ("SessionStart", "PreInvocation", "PostToolUse", "Stop")
 CONFIG_VERSION = 1
@@ -1091,6 +1130,8 @@ class UserDirs:
         self.data = home / ".local" / "share" / "skill-improver"
         self.dispatcher = self.data / "lessons_dispatch.py"
         self.runtime_copy = self.data / "lessons_runtime.py"
+        self.registry = self.data / "registered.json"
+        self.commands = {name: f"python3 -I {shlex.quote(str(self.dispatcher))} {name}" for name in RUNTIME_NAMES[1:]}
         self.hooks = {"codex": self.codex / "hooks.json", "antigravity": self.gemini / "hooks.json"}
         self.skills = {"codex": home / ".agents" / "skills" / USER_SKILL_NAME / "SKILL.md",
                        "antigravity": self.gemini / "skills" / USER_SKILL_NAME / "SKILL.md"}
@@ -1105,8 +1146,9 @@ def ask_codex(cwd: Path) -> list:
     return load_detector()._codex_hooks_list(cwd)
 
 
-def claude_plugin() -> dict | None:
-    return load_detector().claude_plugin(USER_CLAUDE_DIR)
+def claude_plugin(root: Path | None = None) -> dict | None:
+    """The plugin Claude Code runs in the project at `root`: installed for it (scope), enabled for it, and 1.6 or later."""
+    return load_detector().claude_plugin(USER_CLAUDE_DIR, root)
 
 
 def parse_runtimes(text: str | None) -> set | None:
@@ -1128,7 +1170,8 @@ def local_events(include_reply: bool) -> tuple:
 # consent ---------------------------------------------------------------------
 
 def config_path(root: Path) -> Path:
-    return load_detector().R.state_dir(root) / "config.json"
+    """Where `root`'s consent record lives; `root` is named outright because its markers may not exist yet."""
+    return load_detector().R.state_dir(root, root=root) / "config.json"
 
 
 def read_config(root: Path) -> dict | None:
@@ -1139,7 +1182,20 @@ def read_config(root: Path) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
-def planned_config(args, effective: str | None, existing: dict | None) -> dict | None:
+def resolve_runtimes(args, existing: dict | None, migrated: bool) -> dict:
+    """{runtime: on}: what `--runtimes` names; else what the record already says; else (a migrated 1.5.1 consent,
+    which only ever covered Claude Code) Claude alone; else every runtime."""
+    chosen = parse_runtimes(args.runtimes)
+    flags = (existing or {}).get("runtimes")
+    flags = flags if isinstance(flags, dict) else {}
+    if chosen is not None:
+        return {name: name in chosen for name in RUNTIME_NAMES}
+    if migrated:
+        return {name: name == "claude" for name in RUNTIME_NAMES}
+    return {name: flags.get(name) is not False for name in RUNTIME_NAMES}
+
+
+def planned_config(args, effective: str | None, existing: dict | None, runtimes: dict) -> dict | None:
     """The config.json the project should end up with, or None when the existing one already is it.
 
     A project that has chosen no provider records nothing, unless the owner asked for the user-wide
@@ -1164,19 +1220,49 @@ def planned_config(args, effective: str | None, existing: dict | None) -> dict |
     cfg.setdefault("include_reply", False)
     cfg.setdefault("max_calls", det.MAX_CALLS)
     cfg.setdefault("max_nudges", det.MAX_NUDGES)
-    runtimes = dict(cfg["runtimes"]) if isinstance(cfg.get("runtimes"), dict) else {}
-    chosen = parse_runtimes(args.runtimes)
-    for name in RUNTIME_NAMES:
-        runtimes[name] = (name in chosen) if chosen is not None else runtimes.get(name) is not False
-    cfg["runtimes"] = runtimes
+    cfg["runtimes"] = dict(runtimes)
     return cfg if cfg != existing else None
 
 
-def write_config(journal: Journal, root: Path, cfg: dict) -> Path:
+def code_hashes(lay: Layout) -> dict:
+    """The sha256 of every file a hook of the loop runs or imports, as installed now: {group: {path: digest}}.
+
+    `detect` is what `lesson_detect.py` loads; `start` is what `session_start_lessons.py` loads. The dispatcher
+    runs a group only while every file in it still has the digest the owner approved.
+    """
+    groups = {"detect": (lay.detector, lay.detector_runtime, lay.detector_providers),
+              "start": (lay.hook, lay.reader, f"{lay.scripts}/lessons_catch.py", lay.checker)}
+    found = {}
+    for group, rels in groups.items():
+        digests = {rel: hashlib.sha256((lay.root / rel).read_bytes()).hexdigest() for rel in rels
+                   if (lay.root / rel).is_file()}
+        if rels[0] in digests:
+            found[group] = digests
+    return found
+
+
+def approval_lines(before: dict | None, after: dict) -> list:
+    """What the owner is approving by this run, for the report: the files whose digest is new or different."""
+    old = (before or {}).get("code") if isinstance((before or {}).get("code"), dict) else {}
+    lines = []
+    for group, digests in after["code"].items():
+        for rel, digest in digests.items():
+            if (old.get(group) or {}).get(rel) != digest:
+                lines.append(f"approved {rel} (sha256 {digest[:12]})")
+    return lines
+
+
+def with_approval(lay: Layout, cfg: dict) -> dict:
+    """`cfg` plus the owner's approval of the code now installed: which repository, and which bytes."""
+    return {**cfg, "repo": load_detector().R.identity(lay.root), "code": code_hashes(lay)}
+
+
+def write_config(journal: Journal, root: Path, cfg: dict, expected) -> Path:
+    """Publish the consent record; `expected` is the record as planning read it, so a change since fails the run."""
     path = config_path(root)
     load_detector().R.ensure_private_dir(path.parent)
     journal.write(path, json.dumps(cfg, indent=2, sort_keys=True) + "\n", backup=False, mode=0o600,
-                  expected=existing_bytes(path))
+                  expected=expected, atomic=True)
     return path
 
 
@@ -1203,12 +1289,24 @@ def _handler(command: str) -> dict:
     return {"type": "command", "command": command, "timeout": HOOK_TIMEOUT_S}
 
 
-def _is_ours(hook) -> bool:
-    return isinstance(hook, dict) and OURS in str(hook.get("command", ""))
+def _owned(hook, command: str) -> bool:
+    """A handler is ours only when it is exactly the command this installer writes."""
+    return isinstance(hook, dict) and hook.get("command") == command
 
 
-def plan_codex_hooks(data: dict, *, install: bool):
-    """(events changed, merged document). Raises ValueError for a shape that is not merged into."""
+def _refuse_foreign(handlers, command: str, where: str) -> None:
+    for hook in handlers:
+        if isinstance(hook, dict) and OURS in str(hook.get("command", "")) and not _owned(hook, command):
+            raise ValueError(f"{where} holds a hook that runs the dispatcher but is not the entry this installer "
+                             f"writes ({hook.get('command')!r})")
+
+
+def plan_codex_hooks(data: dict, command: str, *, install: bool):
+    """(events changed, merged document, notes). Raises ValueError for a shape that is not merged into.
+
+    Codex trusts a hook by file, event, group index and handler index, so foreign groups and handlers never
+    move: ours are appended, and on removal a group that is not the last stays behind empty.
+    """
     hooks = data.get("hooks", {})
     if not isinstance(hooks, dict):
         raise ValueError('"hooks" is not an object')
@@ -1216,64 +1314,133 @@ def plan_codex_hooks(data: dict, *, install: bool):
         if not isinstance(groups, list) or not all(
                 isinstance(g, dict) and isinstance(g.get("hooks", []), list) for g in groups):
             raise ValueError(f'"hooks.{event}" is not a list of hook groups')
+        for group in groups:
+            _refuse_foreign(group.get("hooks", []), command, f'"hooks.{event}"')
     merged = deepcopy(data)
-    hooks, changed = merged.get("hooks", {}), []
+    hooks, changed, notes = merged.get("hooks", {}), [], []
     if install:
         hooks = merged.setdefault("hooks", {})
         for event in CODEX_EVENTS:
             groups = hooks.setdefault(event, [])
-            ours = [h for g in groups for h in g.get("hooks", []) if _is_ours(h)]
-            if any(h.get("command") == CODEX_COMMAND for h in ours):
+            if any(_owned(h, command) for g in groups for h in g.get("hooks", [])):
                 continue
-            if ours:
-                for hook in ours:
-                    hook["command"] = CODEX_COMMAND
-            else:
-                groups.append({"hooks": [_handler(CODEX_COMMAND)]})
+            groups.append({"hooks": [_handler(command)]})
             changed.append(event)
-        return changed, merged
+        return changed, merged, notes
     for event in list(hooks):
-        kept = []
-        for group in hooks[event]:
+        groups, emptied = hooks[event], set()
+        for index, group in enumerate(groups):
             inner = group.get("hooks", [])
-            if any(_is_ours(h) for h in inner):
-                changed.append(event)
-                left = [h for h in inner if not _is_ours(h)]
-                if left:
-                    kept.append({**group, "hooks": left})
+            ours = [i for i, h in enumerate(inner) if _owned(h, command)]
+            if not ours:
                 continue
-            kept.append(group)
-        if kept:
-            hooks[event] = kept
-        else:
+            if any(not _owned(h, command) for h in inner[ours[0]:]):
+                notes.append(f"hooks.{event}[{index}] runs another hook after ours; removing ours would change that "
+                             "hook's Codex trust key, so the group is left as it is — remove our handler by hand")
+                continue
+            groups[index] = {**group, "hooks": [h for h in inner if not _owned(h, command)]}
+            changed.append(event)
+            if not groups[index]["hooks"]:
+                emptied.add(index)
+        while groups and len(groups) - 1 in emptied:
+            groups.pop()
+            emptied.discard(len(groups))
+        if emptied:
+            notes.append(f"hooks.{event}: an empty group stays where ours was, so Codex keeps the trust it gave the groups after it")
+        if not groups:
             del hooks[event]
-    return sorted(set(changed)), merged
+    return sorted(set(changed)), merged, notes
 
 
-def agy_entry(existing) -> dict:
-    handler = _handler(AGY_COMMAND)
-    entry = {"SessionStart": [dict(handler)], "PreInvocation": [dict(handler)],
-             "PostToolUse": [{"matcher": "*", "hooks": [dict(handler)]}], "Stop": [dict(handler)]}
-    if isinstance(existing, dict) and "enabled" in existing:
-        entry = {"enabled": existing["enabled"], **entry}
-    return entry
+def _agy_wanted(command: str) -> dict:
+    handler = _handler(command)
+    return {"SessionStart": dict(handler), "PreInvocation": dict(handler),
+            "PostToolUse": {"matcher": "*", "hooks": [dict(handler)]}, "Stop": dict(handler)}
 
 
-def plan_agy_hooks(data: dict, *, install: bool):
+def _agy_handlers(items):
+    for item in items:
+        if isinstance(item, dict) and isinstance(item.get("hooks"), list):
+            yield from item["hooks"]
+        else:
+            yield item
+
+
+def plan_agy_hooks(data: dict, command: str, *, install: bool):
+    """(events changed, merged document, notes) for Antigravity's named set: our handlers are added to it or
+    removed from it one by one, and anything else in the set stays."""
     existing = data.get(AGY_KEY)
     if existing is not None and not isinstance(existing, dict):
         raise ValueError(f'"{AGY_KEY}" is not an object')
-    merged = deepcopy(data)
+    entry = deepcopy(existing) if existing else {}
+    for event in AGY_EVENTS:
+        items = entry.get(event, [])
+        if not isinstance(items, list):
+            raise ValueError(f'"{AGY_KEY}.{event}" is not a list')
+        _refuse_foreign(_agy_handlers(items), command, f'"{AGY_KEY}.{event}"')
+    merged, changed = deepcopy(data), []
     if install:
-        desired = agy_entry(existing)
-        if existing == desired:
-            return [], merged
-        merged[AGY_KEY] = desired
-        return list(AGY_EVENTS), merged
-    if existing is None:
-        return [], merged
-    del merged[AGY_KEY]
-    return list(AGY_EVENTS), merged
+        for event, wanted in _agy_wanted(command).items():
+            items = entry.setdefault(event, [])
+            if not any(_owned(h, command) for h in _agy_handlers(items)):
+                items.append(wanted)
+                changed.append(event)
+        if changed:
+            merged[AGY_KEY] = entry
+        return [e for e in AGY_EVENTS if e in changed], merged, []
+    for event in AGY_EVENTS:
+        kept = []
+        for item in entry.get(event) or []:
+            if isinstance(item, dict) and isinstance(item.get("hooks"), list):
+                inner = [h for h in item["hooks"] if not _owned(h, command)]
+                if len(inner) != len(item["hooks"]):
+                    changed.append(event)
+                if inner:
+                    kept.append({**item, "hooks": inner})
+            elif _owned(item, command):
+                changed.append(event)
+            else:
+                kept.append(item)
+        if kept:
+            entry[event] = kept
+        else:
+            entry.pop(event, None)
+    if changed:
+        if set(entry) <= {"enabled"}:
+            merged.pop(AGY_KEY, None)
+        else:
+            merged[AGY_KEY] = entry
+    return [e for e in AGY_EVENTS if e in changed], merged, []
+
+
+def plan_hooks_file(runtime: str, path: Path, command: str, *, install: bool) -> dict:
+    """What the user-wide step would do to one hooks file, as data: nothing is written."""
+    row = {"path": path, "changed": [], "merged": None, "raw": None, "problem": None, "notes": []}
+    data, problem, row["raw"] = read_hooks_file(path)
+    if problem:
+        row["problem"] = f"{path} {problem}"
+        return row
+    try:
+        planner = plan_codex_hooks if runtime == "codex" else plan_agy_hooks
+        changed, merged, row["notes"] = planner(data, command, install=install)
+    except ValueError as exc:
+        row["problem"] = f"{path}: {exc}"
+        return row
+    row["changed"], row["merged"] = changed, merged if changed else None
+    return row
+
+
+def write_hooks_file(journal: Journal, row: dict, *, install: bool) -> str | None:
+    """Publish a planned hooks file in one rename (through a symlink, to its target); returns a report line."""
+    path = row["path"]
+    if row["merged"] is None:
+        return None
+    try:
+        journal.write(Path(os.path.realpath(path)), json.dumps(row["merged"], indent=2, ensure_ascii=False) + "\n",
+                      expected=row["raw"], atomic=True)
+    except OSError as exc:
+        return f"!! {path} could not be written ({exc})"
+    return f"{path} ({'registered' if install else 'removed'}: {', '.join(row['changed'])})"
 
 
 def registered_user_events(runtime: str, dirs: UserDirs) -> list:
@@ -1281,29 +1448,32 @@ def registered_user_events(runtime: str, dirs: UserDirs) -> list:
     data, problem, _ = read_hooks_file(dirs.hooks[runtime])
     if problem:
         return None
+    command = dirs.commands[runtime]
     try:
         if runtime == "codex":
             found = {event for event, groups in data.get("hooks", {}).items()
-                     for g in groups for h in g.get("hooks", []) if _is_ours(h)}
+                     for g in groups for h in g.get("hooks", []) if _owned(h, command)}
             return [e for e in CODEX_EVENTS if e in found]
         entry = data.get(AGY_KEY)
-        return [e for e in AGY_EVENTS if e in entry] if isinstance(entry, dict) else []
+        return [e for e in AGY_EVENTS if isinstance(entry, dict)
+                and any(_owned(h, command) for h in _agy_handlers(entry.get(e) or []))]
     except (AttributeError, TypeError):
         return None
 
 
 @contextmanager
-def user_lock(dirs: UserDirs):
-    """One installer at a time edits the user-wide files; yields False when it cannot be had."""
+def install_lock():
+    """One installer at a time changes consent or the user-wide files, from planning to the end of a rollback;
+    yields False when the lock cannot be had in INSTALL_LOCK_WAIT_S."""
     try:
         import fcntl
-        dirs.data.mkdir(parents=True, exist_ok=True)
-        fd = os.open(str(dirs.data / ".lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        base = load_detector().R.ensure_private_dir(load_detector().R.state_base())
+        fd = os.open(str(base / ".install.lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     except (ImportError, OSError):
         yield False
         return
     try:
-        deadline = time.monotonic() + USER_LOCK_WAIT_S
+        deadline = time.monotonic() + INSTALL_LOCK_WAIT_S
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1318,6 +1488,16 @@ def user_lock(dirs: UserDirs):
         os.close(fd)
 
 
+def read_registry(dirs: UserDirs) -> list:
+    """[(runtime, hooks file)] this installer registered itself in, across profiles (several CODEX_HOMEs)."""
+    try:
+        files = json.loads(dirs.registry.read_text(encoding="utf-8")).get("files")
+    except (OSError, ValueError, AttributeError):
+        return []
+    return [(f["runtime"], Path(f["path"])) for f in files if isinstance(f, dict) and f.get("runtime") in RUNTIME_NAMES[1:]
+            and isinstance(f.get("path"), str)] if isinstance(files, list) else []
+
+
 def dispatcher_text() -> str:
     return DISPATCH_SOURCE.read_text(encoding="utf-8")
 
@@ -1326,35 +1506,22 @@ def user_skill_text() -> str:
     return USER_SKILL_SOURCE.read_text(encoding="utf-8").replace("@@SEED_SCRIPT@@", str(Path(__file__).resolve()))
 
 
+def skill_action(dirs: UserDirs, name: str, *, install: bool):
+    """"create" | "refresh" | "current" | "keep" | "remove" | None for the entry skill of one runtime."""
+    found = existing_bytes(dirs.skills[name])
+    if install:
+        return ("create" if found is None else "keep" if USER_SKILL_MARK.encode() not in found
+                else "current" if found == user_skill_text().encode("utf-8") else "refresh")
+    return "remove" if found is not None and USER_SKILL_MARK.encode() in found else None
+
+
 def user_side_plan(dirs: UserDirs, runtimes: list, *, install: bool) -> dict:
     """What the user-wide step would do for each runtime in `runtimes`, as data: nothing is written.
 
-    Each runtime maps to {hooks, skill, problem}. `hooks` is (events changed, merged, raw), `skill` is
-    "create" | "refresh" | "current" | "keep" | None, `problem` explains a file that is left alone.
+    Each runtime maps to {hooks, skill}: `hooks` is `plan_hooks_file`'s row, `skill` is `skill_action`'s.
     """
-    plan = {}
-    for name in runtimes:
-        row = {"hooks": ([], None, None), "skill": None, "problem": None}
-        data, problem, raw = read_hooks_file(dirs.hooks[name])
-        if problem:
-            row["problem"] = f"{dirs.hooks[name]} {problem}"
-        else:
-            try:
-                planner = plan_codex_hooks if name == "codex" else plan_agy_hooks
-                changed, merged = planner(data, install=install)
-                row["hooks"] = (changed, merged if changed else None, raw)
-            except ValueError as exc:
-                row["problem"] = f"{dirs.hooks[name]}: {exc}"
-        skill = dirs.skills[name]
-        found = existing_bytes(skill)
-        if install:
-            wanted = user_skill_text()
-            row["skill"] = ("create" if found is None else "keep" if USER_SKILL_MARK.encode() not in found
-                            else "current" if found == wanted.encode("utf-8") else "refresh")
-        else:
-            row["skill"] = "remove" if found is not None and USER_SKILL_MARK.encode() in found else None
-        plan[name] = row
-    return plan
+    return {name: {"hooks": plan_hooks_file(name, dirs.hooks[name], dirs.commands[name], install=install),
+                   "skill": skill_action(dirs, name, install=install)} for name in runtimes}
 
 
 def apply_user_side(journal: Journal, dirs: UserDirs, plan: dict, *, install: bool, hooks: bool = True,
@@ -1369,24 +1536,25 @@ def apply_user_side(journal: Journal, dirs: UserDirs, plan: dict, *, install: bo
             if found == wanted.encode("utf-8"):
                 continue
             try:
-                journal.write(path, wanted, backup=False, mode=mode, expected=found)
+                journal.write(path, wanted, backup=False, mode=mode, expected=found, atomic=True)
                 lines.append(f"{path} ({'created' if found is None else 'updated'})")
             except OSError as exc:
                 lines.append(f"!! {path} could not be written ({exc}); Codex and Antigravity hooks stay off")
                 return lines
+    registered = []
     for name, row in plan.items():
-        changed, merged, raw = row["hooks"]
-        if not hooks:
-            pass
-        elif row["problem"]:
-            lines.append(f"!! {row['problem']} — not touched; add the {name} entry by hand "
-                         f"(`python3 ~/.local/share/skill-improver/lessons_dispatch.py {name}`)")
-        elif merged is not None:
-            try:
-                journal.write(dirs.hooks[name], json.dumps(merged, indent=2, ensure_ascii=False) + "\n", expected=raw)
-                lines.append(f"{dirs.hooks[name]} ({'registered' if install else 'removed'}: {', '.join(changed)})")
-            except OSError as exc:
-                lines.append(f"!! {dirs.hooks[name]} could not be written ({exc})")
+        if hooks:
+            hooks_row = row["hooks"]
+            if hooks_row["problem"]:
+                lines.append(f"!! {hooks_row['problem']} — not touched; add the {name} entry by hand "
+                             f"(`{dirs.commands[name]}`)")
+            else:
+                line = write_hooks_file(journal, hooks_row, install=install)
+                if line:
+                    lines.append(line)
+                if install and not (line or "").startswith("!!"):
+                    registered.append((name, hooks_row["path"]))
+                lines.extend(hooks_row["notes"])
         skill = dirs.skills[name]
         if skills and row["skill"] in ("create", "refresh"):
             try:
@@ -1397,10 +1565,17 @@ def apply_user_side(journal: Journal, dirs: UserDirs, plan: dict, *, install: bo
         elif row["skill"] == "remove":
             try:
                 skill.unlink()
-                skill.parent.rmdir()
                 lines.append(f"{skill} (removed)")
+                skill.parent.rmdir()
             except OSError:
                 pass
+    if registered:
+        known = read_registry(dirs)
+        merged = known + [item for item in registered if item not in known]
+        if merged != known:
+            journal.write(dirs.registry, json.dumps({"files": [{"runtime": r, "path": str(p)} for r, p in merged]},
+                                                    indent=2) + "\n", backup=False, mode=0o600,
+                          expected=existing_bytes(dirs.registry))
     return lines
 
 
@@ -1410,7 +1585,7 @@ def verify_dispatcher(dirs: UserDirs) -> list:
     causes = []
     for runtime in RUNTIME_NAMES[1:]:
         try:
-            proc = subprocess.run([sys.executable, "-I", str(dirs.dispatcher), runtime], input=b"{}",
+            proc = subprocess.run([sys.executable, "-I", "-B", str(dirs.dispatcher), runtime], input=b"{}",
                                   capture_output=True, timeout=15, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
             if proc.returncode or (runtime == "antigravity" and not isinstance(json.loads(proc.stdout), dict)):
                 raise ValueError(f"exit {proc.returncode}")
@@ -1419,32 +1594,87 @@ def verify_dispatcher(dirs: UserDirs) -> list:
     return causes
 
 
-def uninstall_user_side(dirs: UserDirs) -> tuple:
-    """Remove the dispatcher registrations, the user skills and the dispatcher file, and nothing else.
+def verify_routes(lay: Layout, scripts: dict) -> list:
+    """Ask each dispatcher a hook will run (`scripts`: runtime -> path) whether it would run this project's
+    approved files; the registration it replaces is retired only when every answer is yes."""
+    causes = []
+    for runtime, script in scripts.items():
+        try:
+            proc = subprocess.run([sys.executable, "-I", "-B", str(script), "--check", runtime, str(lay.root)],
+                                  capture_output=True, text=True, timeout=30,
+                                  env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+        except (OSError, subprocess.SubprocessError) as exc:
+            causes.append(f"{runtime}: the dispatcher {script} could not be run ({exc})")
+            continue
+        if proc.returncode:
+            causes.append(f"{runtime}: {proc.stdout.strip() or proc.stderr.strip() or 'the dispatcher refused this project'}")
+    return causes
+
+
+def uninstall_user_side(dirs: UserDirs, *, dry_run: bool = False) -> tuple:
+    """Remove the dispatcher registrations (in this profile and in every profile it was registered in), the user
+    skills, and last the dispatcher itself, which stays whenever a registration could not be removed.
 
     Returns (report lines, exit code). A hooks file that cannot be merged into is left as it is.
     """
-    journal, lines, code = Journal(), [], 0
-    with user_lock(dirs) as locked_ok:
-        if not locked_ok:
+    journal, lines = Journal(), []
+    with install_lock() as locked:
+        if not locked:
             return (["!! another install is editing the user-wide hooks; try again"], 1)
-        plan = user_side_plan(dirs, list(RUNTIME_NAMES[1:]), install=False)
+        targets = [(name, dirs.hooks[name]) for name in RUNTIME_NAMES[1:]]
+        targets += [item for item in read_registry(dirs) if item not in targets]
+        rows = [(name, plan_hooks_file(name, path, dirs.commands[name], install=False)) for name, path in targets]
+        skills = {name: skill_action(dirs, name, install=False) for name in RUNTIME_NAMES[1:]}
+        if dry_run:
+            for _, row in rows:
+                if row["problem"]:
+                    lines.append(f"!! {row['problem']} — would be left as it is")
+                elif row["changed"]:
+                    lines.append(f"{row['path']}: would remove {', '.join(row['changed'])}")
+                lines.extend(row["notes"])
+            lines += [f"{dirs.skills[name]}: would remove" for name, action in skills.items() if action == "remove"]
+            lines.append("the dispatcher would be removed last, and kept if any registration is left")
+            return (lines, 0)
         try:
-            lines = apply_user_side(journal, dirs, plan, install=False, skills=True)
-            for owned in (dirs.dispatcher, dirs.runtime_copy):
-                if existing_bytes(owned) is not None:
-                    owned.unlink()
-                    lines.append(f"{owned} (removed)")
+            for _, row in rows:
+                if row["problem"]:
+                    lines.append(f"!! {row['problem']} — not touched")
+                    continue
+                line = write_hooks_file(journal, row, install=False)
+                lines += ([line] if line else []) + row["notes"]
+            lines += apply_user_side(journal, dirs, {n: {"hooks": {"problem": None, "merged": None, "notes": [],
+                                                                    "path": dirs.hooks[n], "changed": []},
+                                                         "skill": a} for n, a in skills.items()},
+                                     install=False, hooks=False, skills=True)
         except OSError as exc:
             journal.rollback()
             return ([f"could not finish: {exc}"], 1)
-    for leftover in (dirs.data / ".lock", dirs.data):
-        try:
-            leftover.unlink() if leftover.is_file() else leftover.rmdir()
-        except OSError:
-            pass
-    code = int(any(line.startswith("!!") for line in lines))
-    return (lines or ["nothing of ours is registered"], code)
+        still = []
+        for _, path in targets:
+            try:
+                raw = existing_bytes(path)
+            except OSError:
+                still.append(f"{path} (unreadable)")
+                continue
+            if raw is not None and os.fsencode(str(dirs.dispatcher)) in raw:
+                still.append(str(path))
+        if still or any(line.startswith("!!") for line in lines):
+            lines.append(f"!! the dispatcher stays at {dirs.dispatcher}: " + (", ".join(still) if still else
+                         "a registration could not be removed") + " still names it. Fix that, then run this again.")
+        else:
+            try:
+                for owned in (dirs.dispatcher, dirs.runtime_copy, dirs.registry):
+                    if existing_bytes(owned) is not None:
+                        owned.unlink()
+                        lines.append(f"{owned} (removed)")
+            except OSError as exc:
+                lines.append(f"!! could not remove {owned}: {exc}")
+    shutil.rmtree(dirs.data / "__pycache__", ignore_errors=True)
+    try:
+        dirs.data.rmdir()
+    except OSError:
+        pass
+    return (lines or ["nothing of ours is registered"], int(any(line.startswith("!!") for line in lines)))
 
 
 # Claude Code -----------------------------------------------------------------
@@ -1493,7 +1723,12 @@ def runtime_rows(lay: Layout, ctx: dict) -> list:
             local = ctx["local_registered"]
             row["current"] = ("plugin hooks " + plugin["version"] if plugin else "no plugin hooks") + (
                 f"; local registration ({local})" if local else "")
-            if effective in (None,):
+            if ctx.get("claude_blocked"):
+                row["proposed"] = "not enabled: " + ctx["claude_blocked"]
+            elif effective in JEV_PROVIDERS and not ctx["runtimes_on"].get("claude", True):
+                row["proposed"] = "claude is switched off for this project" + (
+                    "; local registration removed" if local else "")
+            elif effective in (None,):
                 row["proposed"] = "no change (no provider chosen)"
             elif effective == "off":
                 row["proposed"] = "detection off in config; local registration removed" if local else "detection off in config"
@@ -2343,7 +2578,7 @@ def main(argv: list[str]) -> int:
     p.add_argument("--user-hooks", action="store_true",
                    help="register the Codex and Antigravity dispatcher even when no provider is enabled in this run")
     p.add_argument("--user-skills", action=argparse.BooleanOptionalAction, default=None,
-                   help="install the lessons-loop skill for Codex and Antigravity (default: with a detector provider)")
+                   help="install the lessons-loop skill for Codex and Antigravity (default: for each of them that is installed)")
     p.add_argument("--uninstall-user-hooks", action="store_true",
                    help="remove the dispatcher registrations, the user skills and the dispatcher file; nothing else")
     p.add_argument("--list-models", action="store_true",
@@ -2360,7 +2595,7 @@ def main(argv: list[str]) -> int:
     if args.list_models:
         return list_models()
     if args.uninstall_user_hooks:
-        lines, code = uninstall_user_side(UserDirs())
+        lines, code = uninstall_user_side(UserDirs(), dry_run=args.dry_run)
         print("\n".join(lines))
         return code
     if args.resolve_merge and not args.upgrade:
@@ -2375,12 +2610,50 @@ def main(argv: list[str]) -> int:
         p.error("pick one of --seed, --seed-from-session, --upgrade, or --dry-run")
 
     reader = load_archive_reader()
+    changes_consent = not args.dry_run and (args.upgrade or args.detector_provider is not None or args.user_hooks
+                                            or args.user_skills is not False)
     try:
-        with reader.project_lock(Path(args.root).resolve(), exclusive=not args.dry_run):
+        with reader.project_lock(Path(args.root).resolve(), exclusive=not args.dry_run), \
+                (install_lock() if changes_consent else nullcontext(True)) as locked:
+            if not locked:
+                print("error: another install is changing the consent record or the user-wide hooks; try again",
+                      file=sys.stderr)
+                return 1
             return install_project(args, reader)
     except (OSError, reader.ArchiveError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
+
+
+def revoke(lay: Layout, new_cfg: dict | None, existing_raw, verdict: str, merged: dict) -> int:
+    """Stop all sending now, before and whatever else this run does: `off` goes into the consent record, and a
+    pre-1.6 detector registered in the personal settings (which ignores that record) is unregistered. A run that
+    stages merge conflicts or refuses a file has still done this."""
+    try:
+        if new_cfg is not None:
+            path = write_config(Journal(), lay.root, new_cfg, existing_raw)
+            print(f"{path} (detector config: provider off)")
+    except OSError as exc:
+        print(f"error: could not record `off` ({exc}); nothing was changed", file=sys.stderr)
+        return 1
+    if verdict.startswith(("UNPARSEABLE", "REFUSED")):
+        print(f"!! {LOCAL_SETTINGS} {verdict}: a detector registered there keeps running until you remove it.")
+    elif verdict not in ("already registered", "not registered"):
+        journal = Journal()
+        try:
+            write_settings(lay.root / LOCAL_SETTINGS, merged, journal, private=True,
+                           expected=existing_bytes(lay.root / LOCAL_SETTINGS))
+            print(f"{LOCAL_SETTINGS} ({verdict})")
+        except OSError as exc:
+            journal.rollback()
+            print(f"!! {LOCAL_SETTINGS} could not be rewritten ({exc}): a detector registered there keeps running "
+                  "until you remove it.")
+    print("DETECTION OFF — nothing is sent from any runtime from now on.")
+    left = [row for row in load_detector().find_duplicates(lay.root, codex_home=UserDirs().codex, gemini_dir=UserDirs().gemini,
+                                                           claude_dir=USER_CLAUDE_DIR) if "lesson_detect.py" in row["what"]]
+    for row in left:
+        print(f"!! still registered: {row['what']} in {row['where']}; a detector from before 1.6 ignores `off` — {row['step']}")
+    return 0
 
 
 def install_project(args, reader):
@@ -2394,35 +2667,60 @@ def install_project(args, reader):
         return 1
 
     explicit = args.detector_provider
+    try:
+        existing_raw = existing_bytes(config_path(lay.root))
+    except OSError as exc:
+        print(f"error: the detector config cannot be read ({exc})", file=sys.stderr)
+        return 1
     existing_cfg = read_config(lay.root)
     cfg_provider = (existing_cfg or {}).get("provider")
     legacy_state, legacy_provider = jev_state(lay)
+    legacy_note = ""
+    if legacy_state == "enabled":
+        personal, why = personal_local_settings(lay)
+        if not personal:
+            legacy_note = (f"{LOCAL_SETTINGS} registers the detector but is {why}, so it is not read as your consent: "
+                           "nothing is migrated from it. Choose a provider with --detector-provider.")
+            legacy_state, legacy_provider = "off", None
     refreshing = args.upgrade or args.dry_run
+    from_legacy = bool(not explicit and refreshing and cfg_provider not in (*JEV_PROVIDERS, "off")
+                       and legacy_state == "enabled")
     effective = explicit or (cfg_provider if refreshing and cfg_provider in (*JEV_PROVIDERS, "off") else None) or (
-        legacy_provider if refreshing and legacy_state == "enabled" else None)
+        legacy_provider if from_legacy else None)
     if not explicit and effective and jev_registration_blocker(lay):
         effective = None
-    dirs, plugin = UserDirs(), claude_plugin()
+        from_legacy = False
+    dirs, plugin = UserDirs(), claude_plugin(lay.root)
     mode = claude_mode(args, plugin)
     include_reply = args.include_reply if args.include_reply is not None else bool((existing_cfg or {}).get("include_reply"))
-    local_provider = (effective if mode == "local" else "off") if effective in JEV_PROVIDERS else effective
-    new_cfg = planned_config(args, effective, existing_cfg)
+    runtimes_on = resolve_runtimes(args, existing_cfg, from_legacy)
+    claude_local = mode == "local" and runtimes_on["claude"]
+    local_provider = (effective if claude_local else "off") if effective in JEV_PROVIDERS else effective
     jev_verdict, jev_merged = jev_settings_action(lay, local_provider, include_reply) if local_provider else ("", {})
+    local_blocked = effective in JEV_PROVIDERS and claude_local and jev_verdict.startswith(("UNPARSEABLE", "REFUSED"))
+    if local_blocked:
+        runtimes_on["claude"] = False
+    if effective in JEV_PROVIDERS and not any(runtimes_on.values()):
+        effective = None
+    new_cfg = planned_config(args, effective, existing_cfg, runtimes_on)
     pending_jev_settings = (jev_merged if local_provider and not jev_verdict.startswith(("UNPARSEABLE", "REFUSED"))
                             else None)
     jev_blocker = jev_registration_blocker(lay, pending_jev_settings)
     wants_jev = effective in JEV_PROVIDERS or ((args.upgrade or args.dry_run) and (lay.root / lay.detector).exists())
-    chosen = parse_runtimes(args.runtimes)
-    runtimes_on = {name: name in chosen if chosen is not None else
-                   ((new_cfg or existing_cfg or {}).get("runtimes") or {}).get(name) is not False
-                   for name in RUNTIME_NAMES}
     automatic = effective in JEV_PROVIDERS
     do_user_hooks = not args.no_user_hooks and (args.user_hooks or automatic) and not args.dry_run
-    do_user_skills = (args.user_skills if args.user_skills is not None else automatic) and not args.dry_run
+    do_user_skills = (args.user_skills if args.user_skills is not None else True) and not args.dry_run
     user_targets = [n for n in RUNTIME_NAMES[1:] if tool_available(n, dirs) and runtimes_on[n]]
+    skill_targets = [n for n in RUNTIME_NAMES[1:] if tool_available(n, dirs)]
     ctx = {"dirs": dirs, "plugin": plugin, "mode": mode, "effective": effective, "runtimes_on": runtimes_on,
            "local_registered": jev_state(lay)[1] or "", "user_hooks": not args.no_user_hooks and (args.user_hooks or automatic),
-           "no_user_hooks": args.no_user_hooks}
+           "no_user_hooks": args.no_user_hooks, "claude_blocked": jev_verdict if local_blocked else ""}
+    if explicit == "off" and not args.dry_run:
+        if revoke(lay, new_cfg, existing_raw, jev_verdict, jev_merged) != 0:
+            return 1
+        existing_raw, existing_cfg, new_cfg = existing_bytes(config_path(lay.root)), read_config(lay.root), None
+        jev_verdict, jev_merged = jev_settings_action(lay, "off", include_reply)
+        jev_blocker = jev_registration_blocker(lay, jev_merged if not jev_verdict.startswith(("UNPARSEABLE", "REFUSED")) else None)
     files = planned_files(lay, empty_queue=True, with_jev=wants_jev)
     try:
         for f in files:
@@ -2534,6 +2832,11 @@ def install_project(args, reader):
         print(f"  {'':34} └─ " + (jev_command(lay, local_provider) if local_provider != "off" else
                                  "no detector hooks registered here" + (
                                      "; the plugin's hooks run it" if mode == "plugin" and effective != "off" else "")))
+    if legacy_note:
+        print(f"  note: {legacy_note}")
+    if from_legacy and effective:
+        print(f"  migrating   : your consent in {LOCAL_SETTINGS} (provider {effective}) moves to the detector config "
+              "(outside the repository), for Claude Code only; --runtimes claude,codex,antigravity extends it.")
     if effective or new_cfg is not None:
         print(f"  {('update' if existing_cfg else 'create') if new_cfg is not None else 'already set':34} "
               "detector config (outside the repository)")
@@ -2561,9 +2864,11 @@ def install_project(args, reader):
 
     if args.dry_run:
         if explicit:
-            report_jev(lay, explicit, jev_verdict, dry_run=True, mode=mode)
+            report_jev(lay, explicit, jev_verdict, dry_run=True, mode=mode, runtimes=runtimes_on)
         elif installed_already:
             report_jev_state(lay)
+        else:
+            report_proposals(lay)
         print_runtime_rows(runtime_rows(lay, ctx), "RUNTIMES (current -> proposed)")
         report_customised(customised, held)
         report_wiring(lay)
@@ -2599,18 +2904,19 @@ def install_project(args, reader):
             print("  (nothing — every file was already current or preserved)")
         wrote_settings(lay, merged, verdict, local_provider, jev_merged if local_provider else None,
                        jev_verdict if local_provider else "", journal, expected)
-        if new_cfg is not None:
-            print(f"  {write_config(journal, lay.root, new_cfg)} (detector config)")
+        base_cfg = new_cfg if new_cfg is not None else existing_cfg
+        if base_cfg is not None:
+            approved = with_approval(lay, base_cfg)
+            if approved != existing_cfg:
+                print(f"  {write_config(journal, lay.root, approved, existing_raw)} (detector config)")
+                for line in approval_lines(existing_cfg, approved):
+                    print(f"  {line}")
         if do_user_hooks:
-            with user_lock(dirs) as got:
-                if not got:
-                    user_lines = ["!! another install is editing the user-wide hooks; rerun to register them"]
-                else:
-                    user_lines = apply_user_side(journal, dirs, user_side_plan(dirs, user_targets, install=True),
-                                                 install=True, hooks=True, skills=do_user_skills)
-        elif do_user_skills:
-            user_lines = apply_user_side(journal, dirs, user_side_plan(dirs, user_targets, install=True),
-                                         install=True, hooks=False, skills=True)
+            user_lines += apply_user_side(journal, dirs, user_side_plan(dirs, user_targets, install=True),
+                                          install=True, hooks=True, skills=False)
+        if do_user_skills and skill_targets:
+            user_lines += apply_user_side(journal, dirs, user_side_plan(dirs, skill_targets, install=True),
+                                          install=True, hooks=False, skills=True)
         for line in user_lines:
             print(f"  {line}")
         checking = True
@@ -2635,6 +2941,12 @@ def install_project(args, reader):
     failed_compatibility = bool(causes) and checking
     if not causes and do_user_hooks and dirs.dispatcher.is_file():
         causes = verify_dispatcher(dirs)
+    if not causes and (new_cfg is not None or existing_cfg is not None):
+        scripts = {name: dirs.dispatcher for name in user_targets if do_user_hooks}
+        if mode == "plugin" and plugin and effective in JEV_PROVIDERS and runtimes_on["claude"]:
+            scripts["claude"] = Path(plugin["path"]) / "skills" / "skill-improver" / "assets" / "lessons-loop" / \
+                "dispatch" / "lessons_dispatch.py"
+        causes = verify_routes(lay, scripts)
     if not causes:
         try:
             for file in files:
@@ -2724,9 +3036,11 @@ def install_project(args, reader):
             except OSError as exc:
                 print(f"Could not exclude local state {rel} ({exc}).")
     if explicit:
-        report_jev(lay, explicit, jev_verdict, dry_run=False, mode=mode)
+        report_jev(lay, explicit, jev_verdict, dry_run=False, mode=mode, runtimes=runtimes_on)
     elif installed_already:
         report_jev_state(lay)
+    else:
+        report_proposals(lay)
     if effective or installed_already:
         print_runtime_rows(runtime_rows(lay, {**ctx, "local_registered": jev_state(lay)[1] or ""}), "RUNTIMES")
     report_customised(customised, held)

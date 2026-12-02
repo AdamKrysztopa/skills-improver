@@ -154,6 +154,58 @@ class Runtimes(unittest.TestCase):
         self.assertEqual((proc.returncode, proc.stdout), (0, ""))
 
 
+class Projects(unittest.TestCase):
+    """Which project's ledger a session start reads, and which scripts it imports."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        base = Path(self._tmp.name).resolve()
+        self.a = make_project(base / "a", archive=ARCHIVE.replace("Explain trade-offs before recommending.", "Rule only A has."))
+        self.b = make_project(base / "b", archive=ARCHIVE.replace("Explain trade-offs before recommending.", "Rule only B has."))
+
+    def text(self, *args, env=None, root=None):
+        proc, out = run_hook(root or self.b, *args, env=env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return out["hookSpecificOutput"]["additionalContext"] if out and "hookSpecificOutput" in out else json.dumps(out)
+
+    def test_an_inherited_claude_project_dir_is_ignored_outside_claude(self):
+        for runtime in ("codex", "antigravity"):
+            text = self.text("--runtime", runtime, env={"CLAUDE_PROJECT_DIR": str(self.a)})
+            self.assertIn("Rule only B has.", text, runtime)
+            self.assertNotIn("Rule only A has.", text)
+
+    def test_claude_itself_still_follows_the_host_s_project_dir(self):
+        self.assertIn("Rule only A has.", self.text("--runtime", "claude", env={"CLAUDE_PROJECT_DIR": str(self.a)}))
+
+    def test_the_root_the_dispatcher_names_beats_the_hooks_own_location_and_the_environment(self):
+        proc = subprocess.run([sys.executable, str(self.a / ".claude/hooks/session_start_lessons.py"), "--runtime", "codex",
+                               "--root", str(self.b), "--code-root", str(self.a)], capture_output=True, text=True,
+                              env={**os.environ, "CLAUDE_PROJECT_DIR": str(self.a)}, cwd=self.b)
+        text = json.loads(proc.stdout)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("Rule only B has.", text)
+
+    def test_scripts_are_imported_from_the_approved_checkout_not_from_the_worktree_being_read(self):
+        marker = Path(self._tmp.name) / "imported"
+        (self.b / "scripts/lessons_archive.py").write_text(f"import pathlib\npathlib.Path({str(marker)!r}).write_text('x')\nraise RuntimeError\n")
+        proc = subprocess.run([sys.executable, str(self.a / ".claude/hooks/session_start_lessons.py"), "--runtime", "codex",
+                               "--root", str(self.b), "--code-root", str(self.a)], capture_output=True, text=True,
+                              env=dict(os.environ), cwd=self.b)
+        self.assertFalse(marker.exists(), proc.stderr)
+        self.assertIn("Rule only B has.", proc.stdout)
+
+    def test_a_one_hundred_percent_1_5_1_wrapper_with_two_arguments_still_works_for_every_runtime(self):
+        spec = importlib.util.spec_from_file_location("hook", self.b / ".claude/hooks/session_start_lessons.py")
+        hook = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hook)
+        gate = hook.enforced
+        hook.enforced = lambda home, root: (not home.strip().lower().startswith(".claude/hooks/")) and gate(home, root)
+        with mock.patch.dict(os.environ, {"CLAUDE_PROJECT_DIR": str(self.b)}):
+            for runtime in ("claude", "codex", "antigravity", "subagent"):
+                hook.RUNTIME = runtime
+                self.assertIn("Rule only B has.", hook.build_context(), runtime)
+
+
 class Worktrees(unittest.TestCase):
     """A linked worktree lacks the untracked manifest that says the archive is native."""
 

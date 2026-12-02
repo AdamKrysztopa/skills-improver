@@ -74,6 +74,7 @@ def git_worktree(main: Path, tree: Path, name: str = "wt1") -> Path:
     (meta / "commondir").write_text("../..\n")
     tree.mkdir(parents=True)
     (tree / ".git").write_text(f"gitdir: {meta}\n")
+    (meta / "gitdir").write_text(f"{tree / '.git'}\n")
     return tree
 
 
@@ -135,6 +136,7 @@ class RepoKey(Tmp):
         wt = self.tmp / "sub-wt"
         (wt / "pkg" / "a" / "src").mkdir(parents=True)
         (wt / ".git").write_text(f"gitdir: {meta}\n")
+        (meta / "gitdir").write_text(f"{wt / '.git'}\n")
         self.assertEqual(R.main_checkout(wt / "pkg/a/src"), primary / "pkg" / "a")
         self.assertEqual(R.repo_key(wt / "pkg/a/src"), R.repo_key(primary / "pkg/a"))
         self.assertEqual(R.seeded_root(wt / "pkg/a/src"), wt / "pkg" / "a")
@@ -153,6 +155,7 @@ class RepoKey(Tmp):
         wt = self.tmp / "sub-wt"
         (wt / "pkg" / "a" / "src").mkdir(parents=True)
         (wt / ".git").write_text(f"gitdir: {meta}\n")
+        (meta / "gitdir").write_text(f"{wt / '.git'}\n")
         self.assertEqual(R.main_checkout(wt / "pkg/a/src"), primary / "pkg" / "a")
         self.assertEqual(R.repo_key(wt / "pkg/a/src"), R.repo_key(primary / "pkg/a"))
 

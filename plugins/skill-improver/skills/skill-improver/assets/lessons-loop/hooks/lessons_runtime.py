@@ -31,11 +31,32 @@ _CARRIERS = {
 
 # --- where state lives --------------------------------------------------------
 
+def _points_back(gitdir, top):
+    """True when the linked-worktree record in `gitdir` names `top`'s `.git` file as its own."""
+    try:
+        recorded = (gitdir / "gitdir").read_text(encoding="utf-8").strip()
+    except OSError:
+        return False
+    return (gitdir / recorded).resolve() == (top / ".git").resolve()
+
+
+def _owns_worktree(gitdir, top):
+    """True when the git directory `gitdir` of a submodule names `top` as its working tree."""
+    try:
+        config = (gitdir / "config").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    value = _git_config_value(config, "core", "worktree")
+    return bool(value) and (gitdir / value).resolve() == top.resolve()
+
+
 def git_layout(start):
     """(worktree top, common git dir) for the checkout holding `start`, or None outside git.
 
     A linked worktree has a `.git` file pointing at `<common>/worktrees/<name>`, whose `commondir`
-    file names the shared directory; a submodule has no `commondir` and is its own repository.
+    file names the shared directory; a submodule has no `commondir` and is its own repository. A `.git`
+    file is believed only when the directory it names points back at this checkout, so a crafted file
+    cannot borrow another repository's identity.
     """
     here = Path(start).resolve()
     for top in (here, *here.parents):
@@ -45,17 +66,30 @@ def git_layout(start):
         if dot.is_file():
             try:
                 match = re.match(r"gitdir:\s*(.+)", dot.read_text(encoding="utf-8").strip())
-            except OSError:
-                return None
-            if not match:
-                return None
-            gitdir = (top / match[1].strip()).resolve()
-            try:
+                if not match:
+                    return None
+                gitdir = (top / match[1].strip()).resolve()
+                if not (gitdir / "commondir").is_file():
+                    return (top, gitdir) if _owns_worktree(gitdir, top) else None
+                if not _points_back(gitdir, top):
+                    return None
                 common = (gitdir / (gitdir / "commondir").read_text(encoding="utf-8").strip()).resolve()
             except OSError:
-                common = gitdir
+                return None
             return top, common
     return None
+
+
+def identity(project_dir):
+    """What names this loop for the owner's record: {"common": git common dir ("" outside git), "root": seeded
+    root relative to the checkout top (the absolute root outside git)}."""
+    here = Path(project_dir).resolve()
+    layout = git_layout(here)
+    if layout is None:
+        return {"common": "", "root": str(_seeded_root(here, Path(here.anchor)) or here)}
+    top, common = layout
+    root = _seeded_root(here, top, _main_top(common))
+    return {"common": str(common), "root": root.relative_to(top).as_posix() if root else "."}
 
 
 def _has_marker(directory):
@@ -137,15 +171,18 @@ def seeded_root(project_dir):
     return _seeded_root(here, layout[0], _main_top(layout[1]))
 
 
-def repo_key(project_dir):
-    """16 hex chars naming one loop: shared by linked worktrees, distinct per seeded sub-root."""
+def repo_key(project_dir, root=None):
+    """16 hex chars naming one loop: shared by linked worktrees, distinct per seeded sub-root.
+
+    `root` names the seeded root outright, for an installer that is about to create the loop's markers there.
+    """
     here = Path(project_dir).resolve()
     layout = git_layout(here)
     if layout is None:
-        root = _seeded_root(here, Path(here.anchor)) or here
+        root = (Path(root).resolve() if root else None) or _seeded_root(here, Path(here.anchor)) or here
         return hashlib.sha256(os.fsencode(root)).hexdigest()[:16]
     top, common = layout
-    root = _seeded_root(here, top, _main_top(common))
+    root = Path(root).resolve() if root else _seeded_root(here, top, _main_top(common))
     relative = root.relative_to(top).as_posix() if root else "."
     return hashlib.sha256(os.fsencode(common) + b"\0" + relative.encode("utf-8")).hexdigest()[:16]
 
@@ -162,12 +199,17 @@ def main_checkout(project_dir):
     return primary / root.relative_to(top)
 
 
-def state_dir(project_dir, env=None):
-    """`$XDG_STATE_HOME/lessons-loop/<repo_key>` (not created)."""
+def state_base(env=None):
+    """`$XDG_STATE_HOME/lessons-loop` (not created)."""
     env = os.environ if env is None else env
     base = env.get("XDG_STATE_HOME") or ""
     base = Path(base) if os.path.isabs(base) else Path.home() / ".local" / "state"
-    return base / STATE_NAME / repo_key(project_dir)
+    return base / STATE_NAME
+
+
+def state_dir(project_dir, env=None, root=None):
+    """`$XDG_STATE_HOME/lessons-loop/<repo_key>` (not created)."""
+    return state_base(env) / repo_key(project_dir, root)
 
 
 def ensure_private_dir(path):

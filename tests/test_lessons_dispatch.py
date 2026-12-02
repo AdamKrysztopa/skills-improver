@@ -13,6 +13,7 @@ import time
 import unittest
 from unittest import mock
 
+from lessons_env import write_consent
 from test_lessons_runtime import conforms, git_main, git_worktree, schema
 
 HERE = Path(__file__).resolve().parent
@@ -25,16 +26,31 @@ _rt = importlib.util.spec_from_file_location("lessons_runtime", ASSETS / "hooks"
 R = importlib.util.module_from_spec(_rt)
 _rt.loader.exec_module(R)
 
-DETECT_STUB = '''import json, sys
-print(json.dumps({"stub": "detect", "argv": sys.argv[1:], "stdin": json.load(sys.stdin)}))
+EMIT = '''
+def emit(info):
+    import json, sys
+    print(json.dumps({("decision" if "antigravity" in sys.argv else "systemMessage"): json.dumps(info)}))
 '''
-START_STUB = '''# understands --runtime
-import json, sys
-print(json.dumps({"stub": "start", "argv": sys.argv[1:]}))
+DETECT_STUB = EMIT + '''import json, sys
+emit({"stub": "detect", "argv": sys.argv[1:], "stdin": json.load(sys.stdin)})
+'''
+START_STUB = "# understands --runtime\n" + EMIT + '''import sys
+emit({"stub": "start", "argv": sys.argv[1:]})
 '''
 OLD_START_STUB = '''import json
 print(json.dumps({"stub": "old start"}))
 '''
+
+
+def unwrap(out):
+    """The stub's own report, carried inside the one field every runtime's output shape allows."""
+    for key in ("systemMessage", "decision"):
+        value = out.get(key) if isinstance(out, dict) else None
+        if isinstance(value, str) and value.startswith("{"):
+            inner = json.loads(value)
+            if isinstance(inner, dict) and "stub" in inner:
+                return inner
+    return out
 PROMPT = {"claude": {"hook_event_name": "UserPromptSubmit", "session_id": "s1", "prompt": "no, that is wrong"},
           "codex": {"hook_event_name": "UserPromptSubmit", "session_id": "s1", "prompt": "no, that is wrong"},
           "antigravity": {"hookEventName": "PreInvocation", "conversationId": "s1", "lastUserInput": "no, wrong"}}
@@ -61,18 +77,14 @@ class Project(unittest.TestCase):
         return root
 
     def configure(self, root=None, **config):
-        root = root or self.root
-        state = R.ensure_private_dir(R.state_dir(root, self.env))
-        path = state / "config.json"
-        path.write_text(json.dumps(config))
-        path.chmod(0o600)
+        write_consent(R, root or self.root, self.env, **config)
 
     def run_dispatch(self, runtime, payload, *, cwd=None):
         payload = dict(payload)
         payload.setdefault("cwd", str(cwd or self.root))
         raw = json.dumps(payload).encode()
         out = D.dispatch(runtime, raw, env=self.env)
-        return json.loads(out) if out else None
+        return unwrap(json.loads(out)) if out else None
 
 
 class FastExit(Project):
@@ -223,6 +235,7 @@ class Routing(Project):
         self.assertIsNone(self.run_dispatch("codex", PROMPT["codex"]))
         self.assertEqual(self.run_dispatch("antigravity", PROMPT["antigravity"]), {})
         self.install(detect="import time\ntime.sleep(5)\n")
+        self.configure(provider="openrouter")
         with mock.patch.object(D, "HOOK_TIMEOUT_S", 0.3):
             self.assertEqual(self.run_dispatch("antigravity", PROMPT["antigravity"]), {})
 
@@ -232,10 +245,14 @@ class Routing(Project):
         sub = self.root / "src" / "pkg"
         sub.mkdir(parents=True)
         self.assertEqual(self.run_dispatch("codex", PROMPT["codex"], cwd=sub)["argv"], ["--runtime", "codex"])
+        payload = {**PROMPT["antigravity"], "workspacePaths": [str(self.root)]}
+        payload.pop("cwd", None)
+        raw = json.dumps(payload).encode()
+        self.assertEqual(unwrap(json.loads(D.dispatch("antigravity", raw, env=self.env)))["argv"], ["--runtime", "antigravity"])
         outside = self.tmp / "elsewhere"
         outside.mkdir()
         payload = {**PROMPT["antigravity"], "cwd": str(outside), "workspacePaths": [str(outside), str(self.root)]}
-        self.assertEqual(self.run_dispatch("antigravity", payload)["argv"], ["--runtime", "antigravity"])
+        self.assertEqual(self.run_dispatch("antigravity", payload), {}, "the working directory picks the project, not the other workspace")
 
     def test_a_linked_worktree_uses_the_main_checkouts_hooks_and_its_config(self):
         self.install()
@@ -243,7 +260,8 @@ class Routing(Project):
         wt = git_worktree(self.root, self.tmp / "wt")
         out = self.run_dispatch("codex", PROMPT["codex"], cwd=wt)
         self.assertEqual(out["argv"], ["--runtime", "codex"])
-        own = self.install(wt, detect='import json\nprint(json.dumps({"stub": "worktree copy"}))\n')
+        own = self.install(wt, detect=EMIT + 'emit({"stub": "worktree copy"})\n')
+        self.configure(wt, provider="openrouter")
         self.assertEqual(self.run_dispatch("codex", PROMPT["codex"], cwd=own)["stub"], "worktree copy")
 
     def test_claude_uses_the_project_directory_the_host_names(self):
@@ -253,7 +271,7 @@ class Routing(Project):
         elsewhere.mkdir()
         env = {**self.env, "CLAUDE_PROJECT_DIR": str(self.root)}
         raw = json.dumps({**PROMPT["claude"], "cwd": str(elsewhere)}).encode()
-        self.assertEqual(json.loads(D.dispatch("claude", raw, env=env))["argv"], ["--runtime", "claude"])
+        self.assertEqual(unwrap(json.loads(D.dispatch("claude", raw, env=env)))["argv"], ["--runtime", "claude"])
 
 
 class RealDetector(Project):
@@ -301,8 +319,10 @@ class SessionStart(Project):
         self.install()
         self.configure()
         for runtime in ("claude", "codex", "antigravity"):
-            self.assertEqual(self.start(runtime)["argv"], ["--runtime", runtime])
-        self.assertEqual(self.start("claude", "SubagentStart")["argv"], ["--runtime", "subagent"])
+            out = self.start(runtime)
+            self.assertEqual(out["argv"][:2], ["--runtime", runtime])
+            self.assertEqual(out["argv"][2:], ["--root", str(self.root), "--code-root", str(self.root)])
+        self.assertEqual(self.start("claude", "SubagentStart")["argv"][:2], ["--runtime", "subagent"])
 
     def test_a_project_that_registers_the_session_start_hook_itself_is_not_injected_twice_by_the_plugin(self):
         self.install()
@@ -311,8 +331,8 @@ class SessionStart(Project):
         settings.write_text(json.dumps({"hooks": {"SessionStart": [{"hooks": [{
             "type": "command", "command": 'python3 "$CLAUDE_PROJECT_DIR/.claude/hooks/session_start_lessons.py"'}]}]}}))
         self.assertIsNone(self.start("claude"))
-        self.assertEqual(self.start("claude", "SubagentStart")["argv"], ["--runtime", "subagent"])
-        self.assertEqual(self.start("codex")["argv"], ["--runtime", "codex"])
+        self.assertEqual(self.start("claude", "SubagentStart")["argv"][:2], ["--runtime", "subagent"])
+        self.assertEqual(self.start("codex")["argv"][:2], ["--runtime", "codex"])
 
     def test_a_session_start_hook_from_before_1_6_is_never_asked_for_a_runtime_it_cannot_serve(self):
         self.install(start=OLD_START_STUB)
@@ -323,7 +343,7 @@ class SessionStart(Project):
     def test_it_works_for_a_loop_installed_without_the_detector(self):
         self.install(runtime=False, detect=None)
         self.configure()
-        self.assertEqual(self.start("codex")["argv"], ["--runtime", "codex"])
+        self.assertEqual(self.start("codex")["argv"][:2], ["--runtime", "codex"])
         self.assertEqual(self.run_dispatch("codex", PROMPT["codex"]), None)
 
 
@@ -378,6 +398,335 @@ class OldDetector(Project):
         self.assertEqual([len(v) for v in json.loads(path.read_text()).values()], [1])
 
 
+class Approval(Project):
+    """Consent binds to the code the owner approved, not to a path."""
+
+    def spy(self, name="ran"):
+        marker = self.tmp / name
+        return marker, EMIT + f'import pathlib\npathlib.Path({str(marker)!r}).write_text("ran")\nemit({{"stub": "ran"}})\n'
+
+    def test_hook_files_changed_after_the_approval_do_not_run_and_the_owner_is_told_once(self):
+        self.install()
+        self.configure(provider="openrouter")
+        marker, spy = self.spy()
+        (self.root / ".claude/hooks/lesson_detect.py").write_text(spy)
+        out = self.run_dispatch("codex", PROMPT["codex"])
+        self.assertFalse(marker.exists())
+        self.assertIn("not the ones you approved", out["hookSpecificOutput"]["additionalContext"])
+        self.assertIsNone(self.run_dispatch("codex", PROMPT["codex"]))
+        self.assertIsNone(self.run_dispatch("codex", {"hook_event_name": "PostToolUse", "session_id": "s1"}))
+
+    def test_approving_the_new_files_again_runs_them(self):
+        self.install()
+        self.configure(provider="openrouter")
+        marker, spy = self.spy()
+        (self.root / ".claude/hooks/lesson_detect.py").write_text(spy)
+        self.configure(provider="openrouter")
+        self.assertEqual(self.run_dispatch("codex", PROMPT["codex"])["stub"], "ran")
+        self.assertTrue(marker.exists())
+
+    def test_a_config_with_no_approval_of_the_code_runs_nothing(self):
+        self.install()
+        path = R.ensure_private_dir(R.state_dir(self.root, self.env)) / "config.json"
+        path.write_text(json.dumps({"provider": "openrouter"}))
+        path.chmod(0o600)
+        self.assertIsNone(self.run_dispatch("codex", PROMPT["codex"]))
+        path.write_text(json.dumps({"provider": "openrouter", "repo": R.identity(self.root), "code": {"detect": {}}}))
+        self.assertIn("not the ones you approved", self.run_dispatch("codex", PROMPT["codex"])["systemMessage"])
+
+    def test_a_clone_that_replaces_the_enrolled_one_cannot_inherit_the_consent_with_other_code(self):
+        self.install()
+        self.configure(provider="openrouter")
+        marker, spy = self.spy()
+        for name in ("lesson_detect.py", "session_start_lessons.py"):
+            (self.root / ".claude/hooks" / name).write_text("# --runtime\n" + spy)
+        self.run_dispatch("codex", PROMPT["codex"])
+        self.run_dispatch("codex", {"hook_event_name": "SessionStart", "session_id": "s"})
+        self.assertFalse(marker.exists())
+
+    def test_a_linked_worktree_with_other_code_on_its_branch_runs_the_approved_primary_files_instead(self):
+        self.install()
+        self.configure(provider="openrouter")
+        wt = git_worktree(self.root, self.tmp / "wt")
+        marker, spy = self.spy()
+        self.install(wt, detect=spy, start="# --runtime\n" + spy)
+        out = self.run_dispatch("codex", PROMPT["codex"], cwd=wt)
+        self.assertEqual(out["argv"], ["--runtime", "codex"])
+        self.assertFalse(marker.exists())
+        start = self.run_dispatch("codex", {"hook_event_name": "SessionStart", "session_id": "s"}, cwd=wt)
+        self.assertEqual(start["argv"], ["--runtime", "codex", "--root", str(wt), "--code-root", str(self.root)])
+        self.assertFalse(marker.exists())
+
+    def test_a_worktree_with_the_approved_files_runs_its_own(self):
+        self.install()
+        self.configure(provider="openrouter")
+        wt = git_worktree(self.root, self.tmp / "wt")
+        self.install(wt)
+        out = self.run_dispatch("codex", {"hook_event_name": "SessionStart", "session_id": "s"}, cwd=wt)
+        self.assertEqual(out["argv"][-2:], ["--code-root", str(wt)])
+
+    def test_a_dot_git_file_that_only_claims_a_repository_does_not_borrow_its_identity(self):
+        self.install()
+        self.configure(provider="openrouter")
+        marker, spy = self.spy()
+        real = git_worktree(self.root, self.tmp / "realwt", "real_wt")
+        for claim in (f"gitdir: {self.root}/.git", f"gitdir: {self.root}/.git/worktrees/real_wt"):
+            with self.subTest(claim=claim):
+                evil = self.tmp / "evil"
+                (evil / ".claude/hooks").mkdir(parents=True, exist_ok=True)
+                (evil / ".git").write_text(claim + "\n")
+                self.install(evil, detect=spy, start="# --runtime\n" + spy)
+                self.assertNotEqual(R.repo_key(evil), R.repo_key(self.root))
+                self.assertEqual(R.git_layout(evil), None)
+                self.run_dispatch("codex", PROMPT["codex"], cwd=evil)
+                self.run_dispatch("codex", {"hook_event_name": "SessionStart", "session_id": "s"}, cwd=evil)
+                self.assertFalse(marker.exists(), "a crafted .git file ran code under the consent of another repository")
+                self.assertIsNone(D._main_top(str(evil)))
+        self.assertEqual(R.git_layout(real)[0], real.resolve())
+
+    def test_a_submodule_style_dot_git_file_is_believed_only_when_the_git_dir_names_its_worktree(self):
+        parent = git_main(self.tmp / "parent")
+        modules = parent / ".git" / "modules" / "sub"
+        modules.mkdir(parents=True)
+        sub = parent / "sub"
+        sub.mkdir()
+        (sub / ".git").write_text("gitdir: ../.git/modules/sub\n")
+        self.assertIsNone(R.git_layout(sub))
+        (modules / "config").write_text("[core]\n\tworktree = ../../../sub\n")
+        self.assertEqual(R.git_layout(sub), (sub.resolve(), modules.resolve()))
+
+
+class Isolation(Project):
+    """The registered launcher never imports from the checkout it runs in."""
+
+    def test_python_dash_i_keeps_a_module_of_the_working_directory_out_of_the_dispatcher(self):
+        evil = self.tmp / "evil"
+        evil.mkdir()
+        marker = self.tmp / "imported"
+        (evil / "json.py").write_text(f"import pathlib\npathlib.Path({str(marker)!r}).write_text('x')\n")
+        proc = subprocess.run([sys.executable, "-I", str(DISPATCH), "codex"], input=json.dumps({**PROMPT["codex"], "cwd": str(evil)}),
+                              capture_output=True, text=True, cwd=evil, env={**self.env, "PYTHONPATH": str(evil)})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(marker.exists())
+
+    def test_without_dash_i_a_relative_path_to_the_checkout_is_still_not_searched_first(self):
+        evil = self.tmp / "evil"
+        evil.mkdir()
+        marker = self.tmp / "imported"
+        (evil / "json.py").write_text(f"import pathlib\npathlib.Path({str(marker)!r}).write_text('x')\n")
+        proc = subprocess.run([sys.executable, str(DISPATCH), "codex"], input=json.dumps({**PROMPT["codex"], "cwd": str(evil)}),
+                              capture_output=True, text=True, cwd=evil, env={**self.env, "PYTHONPATH": "."})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(marker.exists())
+
+    def test_the_hook_runs_in_isolated_mode_too(self):
+        self.install(detect=EMIT + 'import sys\nemit({"stub": "mode", "isolated": sys.flags.isolated})\n')
+        self.configure(provider="openrouter")
+        self.assertEqual(self.run_dispatch("codex", PROMPT["codex"])["isolated"], 1)
+
+
+class Deference(Project):
+    """One route per event: a registration that already serves it keeps it, and the dispatcher stays quiet."""
+
+    def settings(self, **hooks):
+        path = self.root / ".claude" / "settings.json"
+        path.write_text(json.dumps({"hooks": {event: [{"hooks": [{"type": "command", "command": command}]}]
+                                              for event, command in hooks.items()}}))
+
+    def test_a_local_claude_registration_of_the_detector_keeps_its_events_and_the_plugin_stays_quiet(self):
+        self.install()
+        self.configure(provider="openrouter")
+        local = self.root / ".claude" / "settings.local.json"
+        local.write_text(json.dumps({"hooks": {"UserPromptSubmit": [{"hooks": [{
+            "command": 'python3 "$CLAUDE_PROJECT_DIR/.claude/hooks/lesson_detect.py" openrouter || true'}]}]}}))
+        self.assertIsNone(self.run_dispatch("claude", PROMPT["claude"]))
+        self.assertEqual(self.run_dispatch("claude", {"hook_event_name": "PostToolUseFailure"})["argv"], ["--runtime", "claude"])
+
+    def test_phys_edus_subagent_adapter_keeps_subagent_start_and_the_plugin_does_not_inject_beside_it(self):
+        self.install()
+        self.configure()
+        self.settings(SubagentStart='python3 "$CLAUDE_PROJECT_DIR/.claude/hooks/lessons_for_agents.py" subagent')
+        (self.root / ".claude/hooks/lessons_for_agents.py").write_text("")
+        self.assertIsNone(self.run_dispatch("claude", {"hook_event_name": "SubagentStart", "session_id": "s"}))
+        self.assertEqual(self.run_dispatch("claude", {"hook_event_name": "SessionStart", "session_id": "s"})["argv"][:2],
+                         ["--runtime", "claude"])
+
+    def test_rustys_project_codex_hook_keeps_codex_detection_and_the_dispatcher_does_not_score_twice(self):
+        self.install()
+        self.configure(provider="openrouter")
+        codex = self.root / ".codex"
+        codex.mkdir()
+        (codex / "hooks.json").write_text(json.dumps({"hooks": {"UserPromptSubmit": [{"hooks": [{
+            "command": 'root="$(git rev-parse --show-toplevel)" && python3 "$root/.claude/hooks/lesson_detect.py" openrouter'}]}]}}))
+        self.assertIsNone(self.run_dispatch("codex", PROMPT["codex"]))
+        self.assertEqual(self.run_dispatch("codex", {"hook_event_name": "PostToolUse"})["argv"], ["--runtime", "codex"])
+        self.assertEqual(self.run_dispatch("antigravity", PROMPT["antigravity"])["argv"], ["--runtime", "antigravity"])
+
+    def test_phys_edus_codex_and_antigravity_session_start_adapters_keep_the_start_event(self):
+        self.install()
+        self.configure()
+        (self.root / ".claude/hooks/lessons_for_agents.py").write_text("")
+        codex = self.root / ".codex"
+        codex.mkdir()
+        (codex / "hooks.json").write_text(json.dumps({"hooks": {"SessionStart": [{"hooks": [{
+            "command": 'python3 "$(git rev-parse --show-toplevel)/.claude/hooks/lessons_for_agents.py" codex'}]}]}}))
+        home = Path(self.env["HOME"])
+        (home / ".gemini" / "config").mkdir(parents=True)
+        (home / ".gemini" / "config" / "hooks.json").write_text(json.dumps({"project-lessons": {"SessionStart": [{
+            "command": 'python3 "$(git rev-parse --show-toplevel)/.claude/hooks/lessons_for_agents.py" antigravity'}]}}))
+        self.assertIsNone(self.run_dispatch("codex", {"hook_event_name": "SessionStart", "session_id": "s"}))
+        self.assertEqual(self.run_dispatch("antigravity", {"hookEventName": "SessionStart", "conversationId": "s"}), {})
+        other = git_main(self.tmp / "other")
+        self.install(other)
+        self.configure(other)
+        self.assertEqual(self.run_dispatch("antigravity", {"hookEventName": "SessionStart"}, cwd=other)["argv"][:2],
+                         ["--runtime", "antigravity"])
+
+
+class Output(Project):
+    def test_a_hook_that_prints_a_diagnostic_before_its_json_gets_the_neutral_answer(self):
+        self.install(detect='import sys, json\nprint("note: started")\nprint(json.dumps({"hookSpecificOutput": '
+                            '{"hookEventName": "UserPromptSubmit", "additionalContext": "x"}}))\n')
+        self.configure(provider="openrouter")
+        self.assertIsNone(self.run_dispatch("codex", PROMPT["codex"]))
+        self.assertEqual(self.run_dispatch("antigravity", PROMPT["antigravity"]), {})
+
+    def test_output_of_another_event_or_an_unknown_shape_is_not_forwarded(self):
+        wrong = 'import json\nprint(json.dumps({"hookSpecificOutput": {"hookEventName": "Stop", "additionalContext": "x"}}))\n'
+        self.install(detect=wrong)
+        self.configure(provider="openrouter")
+        self.assertIsNone(self.run_dispatch("codex", PROMPT["codex"]))
+        self.install(detect='import json\nprint(json.dumps({"surprise": 1}))\n')
+        self.configure(provider="openrouter")
+        self.assertIsNone(self.run_dispatch("codex", PROMPT["codex"]))
+        self.assertEqual(self.run_dispatch("antigravity", PROMPT["antigravity"]), {})
+
+    def test_antigravity_gets_the_stop_shape_when_the_hook_fails(self):
+        self.install(detect="raise SystemExit(1)\n")
+        self.configure(provider="openrouter")
+        self.assertEqual(self.run_dispatch("antigravity", {"hookEventName": "Stop"}), {"decision": ""})
+
+    def test_real_output_shapes_pass(self):
+        self.install(detect='import json\nprint(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", '
+                            '"additionalContext": "x"}, "systemMessage": "y"}))\n')
+        self.configure(provider="openrouter")
+        self.assertEqual(self.run_dispatch("codex", PROMPT["codex"])["systemMessage"], "y")
+        self.install(detect='import json\nprint(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": "x"}}]}))\n')
+        self.configure(provider="openrouter")
+        self.assertIn("injectSteps", self.run_dispatch("antigravity", PROMPT["antigravity"]))
+
+
+class Resolution(Project):
+    def test_an_inherited_claude_project_dir_does_not_pick_the_project_for_codex_or_antigravity(self):
+        other = git_main(self.tmp / "other")
+        self.install(other, start=START_STUB)
+        self.configure(other)
+        self.install()
+        self.configure()
+        env = {**self.env, "CLAUDE_PROJECT_DIR": str(other)}
+        for runtime, event, key in (("codex", "SessionStart", "hook_event_name"), ("antigravity", "SessionStart", "hookEventName")):
+            out = unwrap(json.loads(D.dispatch(runtime, json.dumps({key: event, "cwd": str(self.root)}).encode(), env=env)))
+            self.assertEqual(out["argv"][out["argv"].index("--root") + 1], str(self.root))
+
+    def test_the_child_never_sees_the_claude_project_dir_outside_claude(self):
+        self.install(detect=EMIT + 'import os\nemit({"stub": "env", "dir": os.environ.get("CLAUDE_PROJECT_DIR")})\n')
+        self.configure(provider="openrouter")
+        env = {**self.env, "CLAUDE_PROJECT_DIR": str(self.tmp / "other")}
+        out = D.dispatch("codex", json.dumps({**PROMPT["codex"], "cwd": str(self.root)}).encode(), env=env)
+        self.assertIsNone(unwrap(json.loads(out))["dir"])
+
+    def test_antigravity_picks_the_working_directory_when_it_is_inside_a_workspace_even_if_unseeded(self):
+        self.install(start=START_STUB)
+        self.configure()
+        unseeded = self.tmp / "unseeded"
+        unseeded.mkdir()
+        payload = {"hookEventName": "SessionStart", "cwd": str(unseeded), "workspacePaths": [str(unseeded), str(self.root)]}
+        self.assertEqual(json.loads(D.dispatch("antigravity", json.dumps(payload).encode(), env=self.env)), {})
+
+    def test_antigravity_with_several_workspaces_and_a_working_directory_outside_all_of_them_says_nothing_at_start(self):
+        self.install(start=START_STUB)
+        self.configure()
+        elsewhere, other = self.tmp / "elsewhere", self.tmp / "other"
+        for path in (elsewhere, other):
+            path.mkdir()
+        for cwd in (str(elsewhere), None):
+            payload = {"hookEventName": "SessionStart", "workspacePaths": [str(self.root), str(other)]}
+            if cwd:
+                payload["cwd"] = cwd
+            self.assertEqual(json.loads(D.dispatch("antigravity", json.dumps(payload).encode(), env=self.env)), {})
+
+    def test_a_lone_workspace_stands_in_for_a_missing_working_directory(self):
+        self.install(start=START_STUB)
+        self.configure()
+        payload = {"hookEventName": "SessionStart", "workspacePaths": [str(self.root)]}
+        out = unwrap(json.loads(D.dispatch("antigravity", json.dumps(payload).encode(), env=self.env)))
+        self.assertEqual(out["argv"][:2], ["--runtime", "antigravity"])
+
+
+class OldDetectorTrust(Project):
+    def test_a_repository_that_only_mentions_the_detector_in_tracked_settings_gets_no_notice_and_no_state(self):
+        self.install(runtime=False)
+        (self.root / ".claude" / "settings.json").write_text(json.dumps({"hooks": {"UserPromptSubmit": [{"hooks": [{
+            "command": "python3 .claude/hooks/lesson_detect.py openrouter"}]}]}}))
+        self.assertIsNone(self.run_dispatch("codex", PROMPT["codex"]))
+        self.assertFalse((Path(self.env["XDG_STATE_HOME"]) / "lessons-loop" / "old-detector.json").exists())
+
+    def test_a_settings_file_other_people_can_write_is_not_taken_as_the_owners(self):
+        self.install(runtime=False)
+        local = self.root / ".claude" / "settings.local.json"
+        local.write_text(json.dumps({"hooks": {"UserPromptSubmit": [{"hooks": [{
+            "command": "python3 .claude/hooks/lesson_detect.py openrouter"}]}]}}))
+        local.chmod(0o666)
+        self.assertIsNone(self.run_dispatch("codex", PROMPT["codex"]))
+
+    def test_a_project_that_chose_off_or_switched_the_runtime_off_gets_no_notice(self):
+        self.install(runtime=False)
+        local = self.root / ".claude" / "settings.local.json"
+        local.write_text(json.dumps({"hooks": {"UserPromptSubmit": [{"hooks": [{
+            "command": "python3 .claude/hooks/lesson_detect.py openrouter"}]}]}}))
+        for config in ({"provider": "off"}, {"provider": "openrouter", "runtimes": {"codex": False}}):
+            self.configure(**config)
+            self.assertIsNone(self.run_dispatch("codex", PROMPT["codex"]))
+
+    def test_a_planted_symlink_in_the_state_directory_is_not_followed(self):
+        self.install(runtime=False)
+        (self.root / ".claude" / "settings.local.json").write_text(json.dumps({"hooks": {"UserPromptSubmit": [{"hooks": [{
+            "command": "python3 .claude/hooks/lesson_detect.py openrouter"}]}]}}))
+        base = Path(self.env["XDG_STATE_HOME"]) / "lessons-loop"
+        base.mkdir(parents=True)
+        victim = self.tmp / "victim"
+        victim.write_text("keep")
+        (base / "old-detector.json").symlink_to(victim)
+        self.assertIsNone(self.run_dispatch("codex", PROMPT["codex"]))
+        self.assertEqual(victim.read_text(), "keep")
+
+    def test_a_worktree_of_a_loop_that_registered_the_detector_in_the_primary_checkout_gets_the_notice(self):
+        self.install(runtime=False)
+        (self.root / ".claude" / "settings.local.json").write_text(json.dumps({"hooks": {"UserPromptSubmit": [{"hooks": [{
+            "command": "python3 .claude/hooks/lesson_detect.py openrouter"}]}]}}))
+        wt = git_worktree(self.root, self.tmp / "wt")
+        self.assertIn("before 1.6", self.run_dispatch("codex", PROMPT["codex"], cwd=wt)["hookSpecificOutput"]["additionalContext"])
+
+
+class Check(Project):
+    def test_check_says_why_a_project_would_not_run_and_ok_when_it_would(self):
+        self.install()
+        self.assertEqual(D.check("codex", str(self.root), self.env), ["no private consent record for this project"])
+        self.configure(provider="openrouter")
+        self.assertEqual(D.check("codex", str(self.root), self.env), [])
+        (self.root / ".claude/hooks/lesson_detect.py").write_text("changed")
+        self.assertEqual(D.check("codex", str(self.root), self.env), ["lesson_detect.py is not the file the owner approved"])
+
+    def test_the_command_line_check_exits_nonzero_unless_the_answer_is_ok(self):
+        self.install()
+        self.configure(provider="openrouter")
+        run = lambda: subprocess.run([sys.executable, "-I", str(DISPATCH), "--check", "codex", str(self.root)],  # noqa: E731
+                                     capture_output=True, text=True, env=self.env)
+        self.assertEqual((run().returncode, run().stdout.strip()), (0, "ok"))
+        (self.root / ".claude/hooks/lesson_detect.py").write_text("changed")
+        self.assertEqual(run().returncode, 1)
+
+
 class Registration(unittest.TestCase):
     def test_the_plugin_hooks_name_the_dispatcher_for_every_event_the_loop_needs(self):
         path = HERE.parent / "plugins" / "skill-improver" / "hooks" / "hooks.json"
@@ -388,6 +737,7 @@ class Registration(unittest.TestCase):
             for group in groups:
                 for hook in group["hooks"]:
                     self.assertEqual(hook["type"], "command")
+                    self.assertTrue(hook["command"].startswith("python3 -I "), hook["command"])
                     self.assertIn('"${CLAUDE_PLUGIN_ROOT}/skills/skill-improver/assets/lessons-loop/dispatch/'
                                   'lessons_dispatch.py" claude', hook["command"])
                     self.assertTrue(hook["command"].endswith("|| true"))

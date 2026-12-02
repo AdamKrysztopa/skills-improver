@@ -161,6 +161,7 @@ class Spend(Harness):
         (wt / "pkg/a/.claude/hooks").mkdir(parents=True)
         (wt / "pkg/a/.claude/hooks/lesson_detect.py").write_text("")
         (wt / ".git").write_text(f"gitdir: {meta}\n")
+        (meta / "gitdir").write_text(f"{wt / '.git'}\n")
         xdg = {"XDG_STATE_HOME": str(self.tmp / "xdg")}
         dirs = {name: D.R.state_dir(path, xdg) for name, path in
                 (("main_a", main / "pkg/a"), ("wt_a", wt / "pkg/a"), ("main_b", main / "pkg/b"))}
@@ -671,6 +672,7 @@ class DotEnv(Harness):
         wt = self.tmp / "wt"
         (wt / "pkg" / "a" / "src").mkdir(parents=True)
         (wt / ".git").write_text(f"gitdir: {meta}\n")
+        (meta / "gitdir").write_text(f"{wt / '.git'}\n")
         return main, wt
 
     def test_the_worktrees_root_env_beats_the_main_checkouts_even_from_a_subdirectory(self):

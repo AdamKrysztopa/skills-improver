@@ -40,55 +40,80 @@ AGY_FILE = {
 }
 
 
+CODEX_CMD = "python3 -I /h/.local/share/skill-improver/lessons_dispatch.py codex"
+AGY_CMD = "python3 -I /h/.local/share/skill-improver/lessons_dispatch.py antigravity"
+
+
 class Plans(unittest.TestCase):
     def test_codex_gets_one_appended_group_per_event_and_nothing_else_moves(self):
-        changed, merged = S.plan_codex_hooks(copy.deepcopy(CODEX_FILE), install=True)
+        changed, merged, notes = S.plan_codex_hooks(copy.deepcopy(CODEX_FILE), CODEX_CMD, install=True)
         self.assertEqual(changed, list(S.CODEX_EVENTS))
         for event, groups in CODEX_FILE["hooks"].items():
             self.assertEqual(merged["hooks"][event][:len(groups)], groups, "existing groups keep their positions")
         self.assertEqual(merged["description"], "mine")
         for event in S.CODEX_EVENTS:
             ours = merged["hooks"][event][-1]["hooks"]
-            self.assertEqual(ours, [{"type": "command", "command": S.CODEX_COMMAND, "timeout": 10}])
-        self.assertEqual(S.CODEX_COMMAND, "python3 ~/.local/share/skill-improver/lessons_dispatch.py codex")
+            self.assertEqual(ours, [{"type": "command", "command": CODEX_CMD, "timeout": 10}])
         self.assertNotIn("PostToolUse", {e for e in CODEX_FILE["hooks"]})
         self.assertEqual(len(merged["hooks"]["SessionStart"]), 3)
 
+    def test_the_registered_commands_start_python_isolated_with_an_absolute_path(self):
+        dirs = S.UserDirs()
+        for name, command in dirs.commands.items():
+            self.assertTrue(command.startswith("python3 -I /"), command)
+            self.assertTrue(command.endswith(f"lessons_dispatch.py {name}"), command)
+            self.assertNotIn("~", command)
+
     def test_codex_registration_is_idempotent_and_uninstall_removes_only_ours(self):
-        _, once = S.plan_codex_hooks(copy.deepcopy(CODEX_FILE), install=True)
-        changed, twice = S.plan_codex_hooks(copy.deepcopy(once), install=True)
+        _, once, _ = S.plan_codex_hooks(copy.deepcopy(CODEX_FILE), CODEX_CMD, install=True)
+        changed, twice, _ = S.plan_codex_hooks(copy.deepcopy(once), CODEX_CMD, install=True)
         self.assertEqual((changed, twice), ([], once))
-        gone, restored = S.plan_codex_hooks(copy.deepcopy(once), install=False)
+        gone, restored, notes = S.plan_codex_hooks(copy.deepcopy(once), CODEX_CMD, install=False)
         self.assertEqual(sorted(gone), sorted(S.CODEX_EVENTS))
         self.assertEqual(restored, CODEX_FILE, "events that had no hooks before are gone again")
-        self.assertEqual(S.plan_codex_hooks(copy.deepcopy(CODEX_FILE), install=False), ([], CODEX_FILE))
+        self.assertEqual(notes, [])
+        self.assertEqual(S.plan_codex_hooks(copy.deepcopy(CODEX_FILE), CODEX_CMD, install=False), ([], CODEX_FILE, []))
 
-    def test_a_group_that_mixes_a_foreign_hook_with_ours_keeps_the_foreign_one(self):
-        mixed = {"hooks": {"Stop": [{"matcher": "x", "hooks": [dict(ORCA), S._handler(S.CODEX_COMMAND)]}]}}
-        _, merged = S.plan_codex_hooks(copy.deepcopy(mixed), install=False)
+    def test_a_foreign_group_added_after_ours_keeps_its_index_when_ours_is_removed(self):
+        _, once, _ = S.plan_codex_hooks(copy.deepcopy(CODEX_FILE), CODEX_CMD, install=True)
+        later = {"hooks": [{"type": "command", "command": "late.sh"}]}
+        once["hooks"]["Stop"].append(copy.deepcopy(later))
+        _, merged, notes = S.plan_codex_hooks(copy.deepcopy(once), CODEX_CMD, install=False)
+        self.assertEqual(merged["hooks"]["Stop"], [{"hooks": []}, later], "the later group stays at index 1")
+        self.assertTrue(any("keeps the trust" in n for n in notes))
+        self.assertEqual(merged["hooks"]["SessionStart"], CODEX_FILE["hooks"]["SessionStart"])
+
+    def test_a_foreign_handler_after_ours_in_one_group_is_not_moved_so_ours_stays_and_is_reported(self):
+        mixed = {"hooks": {"Stop": [{"hooks": [S._handler(CODEX_CMD), dict(ORCA)]}]}}
+        changed, merged, notes = S.plan_codex_hooks(copy.deepcopy(mixed), CODEX_CMD, install=False)
+        self.assertEqual((changed, merged), ([], mixed))
+        self.assertTrue(any("trust key" in n for n in notes))
+
+    def test_a_foreign_handler_before_ours_in_a_group_is_unaffected_by_removing_ours(self):
+        mixed = {"hooks": {"Stop": [{"matcher": "x", "hooks": [dict(ORCA), S._handler(CODEX_CMD)]}]}}
+        _, merged, _ = S.plan_codex_hooks(copy.deepcopy(mixed), CODEX_CMD, install=False)
         self.assertEqual(merged, {"hooks": {"Stop": [{"matcher": "x", "hooks": [dict(ORCA)]}]}})
 
-    def test_a_stale_variant_of_our_command_is_corrected_in_place(self):
-        stale = {"hooks": {event: [{"hooks": [{"type": "command", "timeout": 3,
-                                               "command": "python3 /old/skill-improver/lessons_dispatch.py codex"}]}]
-                           for event in S.CODEX_EVENTS}}
-        changed, merged = S.plan_codex_hooks(copy.deepcopy(stale), install=True)
-        self.assertEqual(changed, list(S.CODEX_EVENTS))
-        self.assertEqual({len(g) for g in merged["hooks"].values()}, {1})
-        self.assertEqual({g[0]["hooks"][0]["command"] for g in merged["hooks"].values()}, {S.CODEX_COMMAND})
+    def test_a_command_of_the_owner_that_merely_wraps_the_dispatcher_is_not_ours_and_is_refused_not_replaced(self):
+        wrapped = {"hooks": {"Stop": [{"hooks": [{"type": "command", "timeout": 3, "command":
+                                                  "python3 -I /h/.local/share/skill-improver/lessons_dispatch.py codex; other-tool"}]}]}}
+        for install in (True, False):
+            with self.subTest(install=install), self.assertRaises(ValueError) as caught:
+                S.plan_codex_hooks(copy.deepcopy(wrapped), CODEX_CMD, install=install)
+            self.assertIn("not the entry this installer writes", str(caught.exception))
 
     def test_codex_shapes_that_are_not_merged_into_are_refused(self):
         for bad in ({"hooks": []}, {"hooks": {"Stop": {}}}, {"hooks": {"Stop": ["x"]}}, {"hooks": {"Stop": [{"hooks": 1}]}}):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
-                S.plan_codex_hooks(bad, install=True)
+                S.plan_codex_hooks(bad, CODEX_CMD, install=True)
 
     def test_antigravity_gets_one_named_set_and_the_others_survive_untouched(self):
-        changed, merged = S.plan_agy_hooks(copy.deepcopy(AGY_FILE), install=True)
+        changed, merged, _ = S.plan_agy_hooks(copy.deepcopy(AGY_FILE), AGY_CMD, install=True)
         self.assertEqual(changed, list(S.AGY_EVENTS))
         for name, entry in AGY_FILE.items():
             self.assertEqual(merged[name], entry)
         ours = merged["skill-improver"]
-        handler = {"type": "command", "command": S.AGY_COMMAND, "timeout": 10}
+        handler = {"type": "command", "command": AGY_CMD, "timeout": 10}
         self.assertEqual(ours["SessionStart"], [handler])
         self.assertEqual(ours["PreInvocation"], [handler])
         self.assertEqual(ours["Stop"], [handler])
@@ -96,20 +121,35 @@ class Plans(unittest.TestCase):
         self.assertEqual(list(merged)[-1], "skill-improver")
 
     def test_antigravity_registration_is_idempotent_keeps_a_user_disable_and_uninstalls_only_itself(self):
-        _, once = S.plan_agy_hooks(copy.deepcopy(AGY_FILE), install=True)
-        self.assertEqual(S.plan_agy_hooks(copy.deepcopy(once), install=True), ([], once))
+        _, once, _ = S.plan_agy_hooks(copy.deepcopy(AGY_FILE), AGY_CMD, install=True)
+        self.assertEqual(S.plan_agy_hooks(copy.deepcopy(once), AGY_CMD, install=True), ([], once, []))
         once["skill-improver"]["enabled"] = False
-        self.assertEqual(S.plan_agy_hooks(copy.deepcopy(once), install=True), ([], once))
-        gone, restored = S.plan_agy_hooks(copy.deepcopy(once), install=False)
+        self.assertEqual(S.plan_agy_hooks(copy.deepcopy(once), AGY_CMD, install=True), ([], once, []))
+        gone, restored, _ = S.plan_agy_hooks(copy.deepcopy(once), AGY_CMD, install=False)
         self.assertEqual(restored, AGY_FILE)
         self.assertTrue(gone)
-        self.assertEqual(S.plan_agy_hooks(copy.deepcopy(AGY_FILE), install=False), ([], AGY_FILE))
+        self.assertEqual(S.plan_agy_hooks(copy.deepcopy(AGY_FILE), AGY_CMD, install=False), ([], AGY_FILE, []))
         with self.assertRaises(ValueError):
-            S.plan_agy_hooks({"skill-improver": []}, install=True)
+            S.plan_agy_hooks({"skill-improver": []}, AGY_CMD, install=True)
+
+    def test_a_handler_the_owner_added_to_our_antigravity_set_survives_install_and_uninstall(self):
+        _, once, _ = S.plan_agy_hooks({}, AGY_CMD, install=True)
+        mine = {"type": "command", "command": "my-stop.sh"}
+        once["skill-improver"]["Stop"].append(mine)
+        once["skill-improver"]["Extra"] = [dict(mine)]
+        changed, again, _ = S.plan_agy_hooks(copy.deepcopy(once), AGY_CMD, install=True)
+        self.assertEqual((changed, again), ([], once))
+        _, gone, _ = S.plan_agy_hooks(copy.deepcopy(once), AGY_CMD, install=False)
+        self.assertEqual(gone, {"skill-improver": {"Stop": [mine], "Extra": [mine]}})
+
+    def test_an_antigravity_handler_that_only_wraps_the_dispatcher_is_refused(self):
+        wrapped = {"skill-improver": {"Stop": [{"type": "command", "command": AGY_CMD + " && other"}]}}
+        with self.assertRaises(ValueError):
+            S.plan_agy_hooks(copy.deepcopy(wrapped), AGY_CMD, install=True)
 
     def test_the_shapes_match_what_the_runtimes_documentation_and_status_check_recognise(self):
-        _, codex = S.plan_codex_hooks({}, install=True)
-        _, agy = S.plan_agy_hooks({}, install=True)
+        _, codex, _ = S.plan_codex_hooks({}, CODEX_CMD, install=True)
+        _, agy, _ = S.plan_agy_hooks({}, AGY_CMD, install=True)
         for document in (codex, agy):
             self.assertIn("lessons_dispatch.py", json.dumps(document))
         self.assertEqual(sorted(agy["skill-improver"]), sorted(S.AGY_EVENTS))
@@ -156,7 +196,7 @@ class UserWide(unittest.TestCase):
     def install(self, *args, env=None):
         out = io.StringIO()
         isolated = {"GIT_CONFIG_GLOBAL": os.devnull, **NO_KEYS, **(env or {})}
-        with mock.patch.dict(os.environ, isolated), contextlib.redirect_stdout(out):
+        with mock.patch.dict(os.environ, isolated), contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
             rc = S.main(["--root", str(self.root), *args])
         return rc, out.getvalue()
 
@@ -170,10 +210,10 @@ class UserWide(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         codex, agy = self.read(self.paths.codex / "hooks.json"), self.read(self.paths.gemini / "hooks.json")
         for event in S.CODEX_EVENTS:
-            self.assertEqual(codex["hooks"][event][-1]["hooks"][0]["command"], S.CODEX_COMMAND)
+            self.assertEqual(codex["hooks"][event][-1]["hooks"][0]["command"], S.UserDirs().commands["codex"])
         for name, entry in AGY_FILE.items():
             self.assertEqual(agy[name], entry)
-        self.assertEqual(agy["skill-improver"]["Stop"][0]["command"], S.AGY_COMMAND)
+        self.assertEqual(agy["skill-improver"]["Stop"][0]["command"], S.UserDirs().commands["antigravity"])
         dispatcher = self.paths.home / ".local" / "share" / "skill-improver" / "lessons_dispatch.py"
         self.assertEqual(dispatcher.read_text(), (SKILL / "assets/lessons-loop/dispatch/lessons_dispatch.py").read_text())
         self.assertTrue(dispatcher.stat().st_mode & stat.S_IXUSR)
@@ -215,7 +255,7 @@ class UserWide(unittest.TestCase):
         rc, out = self.install("--seed", "--user-hooks")
         self.assertEqual(rc, 0, out)
         self.assertNotIn("provider", self.read(S.config_path(self.root)))
-        self.assertIn(S.CODEX_COMMAND, (self.paths.codex / "hooks.json").read_text())
+        self.assertIn(S.UserDirs().commands["codex"], (self.paths.codex / "hooks.json").read_text())
         dispatcher = self.paths.home / ".local/share/skill-improver/lessons_dispatch.py"
         prompt = {"hook_event_name": "UserPromptSubmit", "session_id": "s", "cwd": str(self.root),
                   "prompt": "no, that is wrong again, please check it"}
@@ -242,6 +282,7 @@ class UserWide(unittest.TestCase):
         self.assertEqual(self.read(self.paths.gemini / "hooks.json"), {"skill-improver": []})
         self.assertIn("not valid JSON", out)
         self.assertIn("not an object", out)
+        self.assertIn(S.UserDirs().commands["codex"], out, "the manual entry is printed")
         self.assertTrue((self.root / "docs/lessons.md").exists(), "the base loop is unaffected")
 
     def test_a_user_skill_the_owner_wrote_is_kept_and_ours_is_refreshed_when_it_changes(self):
@@ -256,16 +297,25 @@ class UserWide(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertNotIn("stale", theirs.read_text())
 
-    def test_user_skills_can_be_asked_for_without_a_provider_and_refused_with_one(self):
-        rc, out = self.install("--seed", "--user-skills")
+    def test_the_entry_skills_come_with_every_install_for_the_tools_that_exist_and_can_be_refused(self):
+        rc, out = self.install("--seed")
         self.assertEqual(rc, 0, out)
         self.assertTrue((self.paths.home / ".agents/skills/lessons-loop/SKILL.md").exists())
-        self.assertFalse((self.paths.codex / "hooks.json").exists(), "skills do not imply hooks")
+        self.assertTrue((self.paths.gemini / "skills/lessons-loop/SKILL.md").exists())
+        self.assertFalse((self.paths.codex / "hooks.json").exists(), "skills do not imply hooks or a provider")
+        self.assertIn("DETECTOR PROVIDER — not chosen", out, "a fresh seed lists the keys and models it would propose")
         other = self.paths.home / "again"
         other.mkdir()
         with mock.patch.dict(os.environ, {"HOME": str(other)}):
             self.install("--upgrade", "--detector-provider", "openrouter", "--no-user-skills")
         self.assertFalse((other / ".agents").exists())
+
+    def test_a_dry_run_on_a_fresh_project_proposes_a_provider_and_a_model_per_visible_key(self):
+        rc, out = self.install("--dry-run", env={"OPENROUTER_API_KEY": KEY})
+        self.assertEqual(rc, 0, out)
+        self.assertIn("DETECTOR PROVIDER — not chosen", out)
+        self.assertIn("openrouter  model jev-1.13", out)
+        self.assertNotIn(KEY, out)
 
     def test_uninstall_removes_only_what_the_installer_added(self):
         self.put(self.paths.codex / "hooks.json", CODEX_FILE)
@@ -280,7 +330,7 @@ class UserWide(unittest.TestCase):
         self.assertEqual(rc, 0, out.getvalue())
         self.assertEqual(self.read(self.paths.codex / "hooks.json"), CODEX_FILE)
         self.assertEqual(self.read(self.paths.gemini / "hooks.json"), AGY_FILE)
-        self.assertFalse((self.paths.home / ".local/share/skill-improver").exists())
+        self.assertEqual(sorted(p.name for p in (self.paths.home / ".local/share/skill-improver").rglob("*")), [], rc)
         self.assertFalse((self.paths.home / ".agents/skills/lessons-loop").exists())
         self.assertFalse((self.paths.gemini / "skills/lessons-loop").exists())
         self.assertEqual(mine.read_text(), "keep\n")
@@ -289,15 +339,144 @@ class UserWide(unittest.TestCase):
             self.assertEqual(S.main(["--uninstall-user-hooks"]), 0)
         self.assertIn("nothing of ours", again.getvalue())
 
-    def test_two_installers_cannot_edit_the_files_at_once(self):
+    def uninstall(self, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = S.main(["--uninstall-user-hooks", *args])
+        return rc, out.getvalue()
+
+    def test_a_dry_run_of_the_uninstall_changes_nothing_and_says_what_it_would_do(self):
         self.put(self.paths.codex / "hooks.json", CODEX_FILE)
-        dirs = S.UserDirs()
-        with S.user_lock(dirs) as first, mock.patch.object(S, "USER_LOCK_WAIT_S", 0.2):
-            self.assertTrue(first)
+        self.install("--seed", "--detector-provider", "openrouter")
+        before = {p: p.read_bytes() for p in self.paths.home.rglob("*") if p.is_file()}
+        rc, out = self.uninstall("--dry-run")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("would remove", out)
+        self.assertEqual({p: p.read_bytes() for p in self.paths.home.rglob("*") if p.is_file()}, before)
+
+    def test_the_uninstall_keeps_the_dispatcher_while_a_registration_still_names_it(self):
+        self.install("--seed", "--detector-provider", "openrouter")
+        (self.paths.gemini / "hooks.json").write_text("{broken")
+        rc, out = self.uninstall()
+        self.assertEqual(rc, 1, out)
+        dispatcher = self.paths.home / ".local/share/skill-improver/lessons_dispatch.py"
+        self.assertTrue(dispatcher.is_file(), "the registration that remains still runs it")
+        self.assertTrue((dispatcher.parent / "lessons_runtime.py").is_file())
+        self.assertIn("stays at", out)
+        self.assertNotIn(S.UserDirs().commands["codex"], (self.paths.codex / "hooks.json").read_text())
+        (self.paths.gemini / "hooks.json").write_text("{}")
+        rc, out = self.uninstall()
+        self.assertEqual(rc, 0, out)
+        self.assertFalse(dispatcher.exists())
+
+    def test_the_uninstall_removes_the_registrations_of_every_codex_profile_it_made(self):
+        other = self.paths.home / "other-codex"
+        self.install("--seed", "--detector-provider", "openrouter")
+        with mock.patch.dict(os.environ, {"CODEX_HOME": str(other)}):
+            rc, out = self.install("--upgrade", "--detector-provider", "openrouter")
+            self.assertEqual(rc, 0, out)
+        self.assertIn("lessons_dispatch.py", (other / "hooks.json").read_text())
+        rc, out = self.uninstall()
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("lessons_dispatch.py", (other / "hooks.json").read_text())
+        self.assertNotIn("lessons_dispatch.py", (self.paths.codex / "hooks.json").read_text())
+        self.assertFalse((self.paths.home / ".local/share/skill-improver/lessons_dispatch.py").exists())
+
+    def test_a_removal_that_would_move_a_foreign_trusted_group_leaves_an_empty_slot_and_says_so(self):
+        self.install("--seed", "--detector-provider", "openrouter")
+        document = self.read(self.paths.codex / "hooks.json")
+        late = {"hooks": [{"type": "command", "command": "late.sh"}]}
+        document["hooks"]["Stop"].append(late)
+        self.put(self.paths.codex / "hooks.json", document)
+        rc, out = self.uninstall()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.read(self.paths.codex / "hooks.json")["hooks"]["Stop"], [{"hooks": []}, late])
+        self.assertIn("keeps the trust", out)
+
+    def test_a_symlinked_hooks_file_stays_a_symlink_and_its_target_is_what_changes(self):
+        target = self.paths.home / "dotfiles" / "codex-hooks.json"
+        self.put(target, CODEX_FILE)
+        self.paths.codex.mkdir(parents=True)
+        (self.paths.codex / "hooks.json").symlink_to(target)
+        rc, out = self.install("--seed", "--detector-provider", "openrouter")
+        self.assertEqual(rc, 0, out)
+        self.assertTrue((self.paths.codex / "hooks.json").is_symlink())
+        self.assertIn("lessons_dispatch.py", target.read_text())
+        rc, out = self.uninstall()
+        self.assertTrue((self.paths.codex / "hooks.json").is_symlink())
+        self.assertEqual(self.read(target), CODEX_FILE)
+
+    def test_a_hooks_file_is_published_by_one_rename_so_no_reader_ever_finds_it_missing(self):
+        self.put(self.paths.codex / "hooks.json", CODEX_FILE)
+        real = S.replace_checked
+        displaced = []
+
+        def watch(path, *args, **kwargs):
+            displaced.append(Path(path).name)
+            return real(path, *args, **kwargs)
+
+        with mock.patch.object(S, "replace_checked", watch):
             rc, out = self.install("--seed", "--detector-provider", "openrouter")
         self.assertEqual(rc, 0, out)
-        self.assertIn("another install is editing", out)
+        self.assertNotIn("hooks.json", displaced)
+        self.assertNotIn("lessons_dispatch.py", displaced)
+
+    def test_the_lock_is_held_from_planning_to_the_end_of_a_rollback(self):
+        held = []
+
+        def free():
+            with mock.patch.object(S, "INSTALL_LOCK_WAIT_S", 0.05), S.install_lock() as got:
+                return got
+
+        real_rollback = S.Journal.rollback
+
+        def rollback(journal):
+            held.append(("rollback", not free()))
+            return real_rollback(journal)
+
+        def verify(dirs):
+            held.append(("verify", not free()))
+            return ["the dispatcher broke"]
+
+        with mock.patch.object(S, "verify_dispatcher", verify), mock.patch.object(S.Journal, "rollback", rollback):
+            rc, out = self.install("--seed", "--detector-provider", "openrouter")
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(held, [("verify", True), ("rollback", True)])
+        self.assertTrue(free())
+
+    def test_a_consent_change_made_while_this_run_planned_is_not_overwritten_by_its_stale_plan(self):
+        self.install("--seed", "--detector-provider", "openrouter")
+        real = S.planned_config
+
+        def plan(*args, **kwargs):
+            result = real(*args, **kwargs)
+            path = S.config_path(self.root)
+            path.write_text(json.dumps({**json.loads(path.read_text()), "provider": "off"}))
+            return result
+
+        with mock.patch.object(S, "planned_config", plan):
+            rc, out = self.install("--upgrade", "--detector-provider", "typesafe")
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(self.read(S.config_path(self.root))["provider"], "off", "the other run's revocation stands")
+
+    def test_a_command_of_the_owners_that_only_wraps_the_dispatcher_is_left_alone_and_reported(self):
+        wrapped = {"hooks": {"Stop": [{"hooks": [{"type": "command", "command":
+                                                  f"{S.UserDirs().commands['codex']} && other-tool"}]}]}}
+        self.put(self.paths.codex / "hooks.json", wrapped)
+        rc, out = self.install("--seed", "--detector-provider", "openrouter")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.read(self.paths.codex / "hooks.json"), wrapped)
+        self.assertIn("not the entry this installer writes", out)
+
+    def test_two_installers_cannot_edit_the_files_at_once(self):
+        self.put(self.paths.codex / "hooks.json", CODEX_FILE)
+        with S.install_lock() as first, mock.patch.object(S, "INSTALL_LOCK_WAIT_S", 0.2):
+            self.assertTrue(first)
+            rc, out = self.install("--seed", "--detector-provider", "openrouter")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("another install is changing", out)
         self.assertEqual(self.read(self.paths.codex / "hooks.json"), CODEX_FILE)
+        self.assertFalse(S.config_path(self.root).exists())
 
     def test_a_failed_check_after_the_user_files_were_written_puts_them_back(self):
         self.put(self.paths.codex / "hooks.json", CODEX_FILE)
@@ -337,7 +516,7 @@ class UserWide(unittest.TestCase):
 
     def test_the_table_shows_codexs_own_trust_verdict_once_the_dispatcher_is_registered(self):
         self.install("--seed", "--detector-provider", "openrouter")
-        hook = {"command": S.CODEX_COMMAND, "trustStatus": "untrusted"}
+        hook = {"command": S.UserDirs().commands["codex"], "trustStatus": "untrusted"}
         with mock.patch.object(S, "ask_codex", return_value=[hook]):
             rc, out = self.install("--dry-run")
         self.assertEqual(rc, 0, out)
@@ -365,7 +544,8 @@ class UserWide(unittest.TestCase):
         self.assertIn("lessons_for_agents.py", out)
         self.assertIn("project-lessons", out)
         self.assertIn(f'remove the hook that runs lesson_detect.py (UserPromptSubmit) from {self.root.resolve() / ".codex/hooks.json"}', out)
-        self.assertIn(f'remove the "project-lessons" entry from {self.paths.gemini / "hooks.json"}', out)
+        self.assertIn(f'the "project-lessons" set in {self.paths.gemini / "hooks.json"} runs project-lessons.py for every project '
+                      "that has it; remove it only once each of them has the loop's own hook", out)
         self.assertEqual((self.root / ".codex/hooks.json").read_bytes(), before)
         rc, out = self.install("--seed", "--detector-provider", "openrouter")
         self.assertEqual((self.root / ".codex/hooks.json").read_bytes(), before)

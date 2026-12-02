@@ -37,3 +37,33 @@ def isolate(case, installer, *, tools=(), home: Path | None = None):
         started.start()
         case.addCleanup(started.stop)
     return paths
+
+
+def code_record(root: Path) -> dict:
+    """What an owner approving the loop installed at `root` approves: the digests the installer records."""
+    import hashlib
+
+    def digests(rels):
+        return {rel: hashlib.sha256((root / rel).read_bytes()).hexdigest() for rel in rels if (root / rel).is_file()}
+
+    detect = digests([".claude/hooks/lesson_detect.py", ".claude/hooks/lessons_runtime.py",
+                      ".claude/hooks/lesson_providers.py"])
+    start = digests([".claude/hooks/session_start_lessons.py", "scripts/lessons_archive.py",
+                     "scripts/lessons_catch.py", "scripts/lessons_graph.py"])
+    found = {}
+    if ".claude/hooks/lesson_detect.py" in detect:
+        found["detect"] = detect
+    if ".claude/hooks/session_start_lessons.py" in start:
+        found["start"] = start
+    return found
+
+
+def write_consent(runtime_module, root: Path, env: dict, **config) -> Path:
+    """Write the private config the installer would for `root`, approving the files installed there now."""
+    import json
+    state = runtime_module.ensure_private_dir(runtime_module.state_dir(root, env))
+    record = {"repo": runtime_module.identity(root), "code": code_record(root), **config}
+    path = state / "config.json"
+    path.write_text(json.dumps(record))
+    path.chmod(0o600)
+    return path

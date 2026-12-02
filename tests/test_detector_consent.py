@@ -61,9 +61,15 @@ class Consent(Base):
         path = S.config_path(self.root)
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
-        self.assertEqual(self.config(), {"v": 1, "provider": "openai", "model": "gpt-6-luna", "include_reply": True,
-                                         "max_calls": 30, "max_nudges": 3,
-                                         "runtimes": {"claude": True, "codex": True, "antigravity": False}})
+        config = self.config()
+        self.assertEqual({k: v for k, v in config.items() if k not in ("repo", "code")},
+                         {"v": 1, "provider": "openai", "model": "gpt-6-luna", "include_reply": True,
+                          "max_calls": 30, "max_nudges": 3,
+                          "runtimes": {"claude": True, "codex": True, "antigravity": False}})
+        self.assertEqual(config["repo"], DETECT.R.identity(self.root))
+        self.assertIn(".claude/hooks/lesson_detect.py", config["code"]["detect"])
+        self.assertIn(".claude/hooks/session_start_lessons.py", config["code"]["start"])
+        self.assertTrue(all(len(d) == 64 for group in config["code"].values() for d in group.values()))
         self.assertFalse(str(path).startswith(str(self.root)))
         loaded = DETECT.load_config(path.parent)
         self.assertEqual((loaded["provider"], loaded["model"], loaded["include_reply"]), ("openai", "gpt-6-luna", True))
@@ -241,7 +247,7 @@ class Obedience(Base):
         (where / "hooks" / "hooks.json").write_text((SKILL.parent.parent / "hooks" / "hooks.json").read_text())
         (self.paths.claude / "plugins" / "installed_plugins.json").write_text(json.dumps({"plugins": {
             "skill-improver@skills-improver": [{"installPath": str(where), "version": "1.6.0"}]}}))
-        (self.paths.claude / "settings.json").write_text("{}")
+        (self.paths.claude / "settings.json").write_text(json.dumps({"enabledPlugins": {"skill-improver@skills-improver": True}}))
         report = DETECT.status_report(None, env={}, project_dir=self.root, state_dir=S.config_path(self.root).parent,
                                       now=1e9, probe=False, user_settings=self.paths.claude / "settings.json",
                                       codex_home=self.paths.codex, gemini_dir=self.paths.gemini, which=lambda name: None)
@@ -265,6 +271,41 @@ class Obedience(Base):
         self.assertEqual([d["runtime"] for d in report["duplicates"]], ["codex"])
         self.assertIn("duplicate (codex): SessionStart runs lessons_for_agents.py", report["text"])
         self.assertIn("remove the hook that runs lessons_for_agents.py", report["text"])
+
+    def status(self, provider=None):
+        return DETECT.status_report(provider, env={}, project_dir=self.root, state_dir=S.config_path(self.root).parent,
+                                    now=1e9, probe=False, user_settings=self.paths.claude / "settings.json",
+                                    codex_home=self.paths.codex, gemini_dir=self.paths.gemini, which=lambda name: None)
+
+    def test_status_still_lists_startup_duplicates_when_detection_is_off(self):
+        self.run_installer("--seed", "--detector-provider", "openrouter")
+        self.run_installer("--upgrade", "--detector-provider", "off")
+        (self.root / ".codex").mkdir()
+        (self.root / ".codex/hooks.json").write_text(json.dumps({"hooks": {"SessionStart": [{"hooks": [{
+            "type": "command", "command": "python3 .claude/hooks/lessons_for_agents.py codex"}]}]}}))
+        report = self.status()
+        self.assertIn("detector: off", report["text"])
+        self.assertIn("duplicate (codex): SessionStart runs lessons_for_agents.py", report["text"])
+
+    def test_a_user_wide_set_is_a_duplicate_only_for_projects_that_have_its_script_and_the_step_is_scoped(self):
+        gemini = self.paths.gemini
+        gemini.mkdir(parents=True)
+        (gemini / "hooks.json").write_text(json.dumps({"project-lessons": {"SessionStart": [{
+            "type": "command", "command": 'python3 "$(git rev-parse --show-toplevel)/.claude/hooks/lessons_for_agents.py" antigravity'}]}}))
+        rows = DETECT.find_duplicates(self.root, codex_home=self.paths.codex, gemini_dir=gemini)
+        self.assertEqual(rows, [], "this project has no lessons_for_agents.py, so the set is not about it")
+        (self.root / ".claude/hooks").mkdir(parents=True)
+        (self.root / ".claude/hooks/lessons_for_agents.py").write_text("")
+        rows = DETECT.find_duplicates(self.root, codex_home=self.paths.codex, gemini_dir=gemini)
+        self.assertEqual([(r["runtime"], r["scope"]) for r in rows], [("antigravity", "user")])
+        self.assertIn("every project that has it", rows[0]["step"])
+        self.assertNotIn(f'remove the "project-lessons" entry', rows[0]["step"])
+
+    def test_a_hook_registered_without_runtime_that_gets_a_codex_payload_is_codex(self):
+        self.assertEqual(DETECT._host_runtime({"hook_event_name": "UserPromptSubmit", "turn_id": "t", "model": "m"}), "codex")
+        self.assertEqual(DETECT._host_runtime({"hook_event_name": "UserPromptSubmit", "session_id": "s"}), "claude")
+        self.assertEqual(DETECT._host_runtime({"hookEventName": "PreInvocation"}), "antigravity")
+        self.assertEqual(DETECT._arguments(["openrouter"]), ("", "openrouter"))
 
 
 if __name__ == "__main__":

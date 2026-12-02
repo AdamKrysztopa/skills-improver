@@ -81,6 +81,10 @@ class Plan:
                 "calibrated": self.calibrated, "contract": self.contract}
 
     def headers(self, key: str) -> dict:
+        """The request headers. A key that cannot travel in a header (a pasted line break, any control
+        character) is an auth failure, raised before transport so its text is never in a message."""
+        if not key or re.search(r"[\x00-\x20\x7f]", key):
+            raise JevError("auth")
         auth = {"x-goog-api-key": key} if self.wire == "gemini" else {"Authorization": "Bearer " + key}
         return {**auth, "Content-Type": "application/json"}
 
@@ -121,18 +125,53 @@ class Plan:
         return float(value)
 
     def classify(self, status: int, body: bytes) -> str:
-        """The error kind for an HTTP failure. The body is only inspected, never kept or shown."""
+        """The error kind for an HTTP failure. The body is only inspected, never kept or shown.
+
+        Billing, budget and credential failures are told apart from throttling by the vendors' documented
+        error codes: OpenAI `error.code` (429), OpenRouter `error.metadata.limit_source` (403), Gemini
+        403 PERMISSION_DENIED naming an outstanding balance and 400 `error.code` safety blocks.
+        """
         if status == 401:
             return "auth"
         if status == 402:
             return "credit"
         text = body[:4096].decode("utf-8", "replace") if body else ""
-        if self.provider == "openai" and status == 429 and "insufficient_quota" in text:
-            return "credit"
-        if self.provider == "gemini" and (status == 403 or (status == 400 and re.search(
-                r"API_KEY_INVALID|API key not valid|API key expired", text))):
-            return "auth"
+        error = _error_object(text)
+        code = str(error.get("code", "")).lower()
+        if self.provider == "openai" and status == 429:
+            if code in _OPENAI_CREDIT_CODES or "insufficient_quota" in (code, str(error.get("type", "")).lower()):
+                return "credit"
+        if self.provider == "openrouter" and status == 403:
+            metadata = error.get("metadata") if isinstance(error.get("metadata"), dict) else {}
+            if metadata.get("limit_source") in _OPENROUTER_BUDGETS or str(error.get("message", "")).startswith(
+                    "Budget limit exceeded"):
+                return "credit"
+        if self.provider == "gemini":
+            if status == 403:
+                return "credit" if _GEMINI_BILLING.search(text) else "auth"
+            if status == 400:
+                if re.search(r"API_KEY_INVALID|API key not valid|API key expired", text):
+                    return "auth"
+                if code in _GEMINI_SAFETY_CODES:
+                    return "refusal"
         return "transient"
+
+
+_OPENAI_CREDIT_CODES = frozenset({
+    "credit_balance_exhausted", "organization_spend_limit_exceeded", "project_spend_limit_exceeded",
+    "api_key_spend_limit_exceeded", "organization_usage_limit_exceeded", "insufficient_quota"})
+_OPENROUTER_BUDGETS = frozenset({"openrouter_guardrail_budget", "openrouter_workspace_budget", "openrouter_key_limit"})
+_GEMINI_SAFETY_CODES = frozenset({"safety", "prohibited_content", "blocklist", "image_safety", "content_blocked"})
+_GEMINI_BILLING = re.compile(r"outstanding balance|billing|payment|balance", re.I)
+
+
+def _error_object(text: str) -> dict:
+    """The `error` object of a JSON error body, or {} when the body is anything else."""
+    try:
+        error = json.loads(text).get("error")
+    except (ValueError, AttributeError, RecursionError):
+        return {}
+    return error if isinstance(error, dict) else {}
 
 
 def resolve(provider: str, config: dict | None = None) -> Plan:
@@ -159,8 +198,17 @@ def catalog(opener, *, limit: int = 60) -> list:
     data = json.loads(opener(REGISTRY["openrouter"]["catalog"])).get("data", [])
     rows = []
     for model in data:
+        if not isinstance(model, dict):
+            continue
+        endpoints = model.get("endpoints")
+        if isinstance(endpoints, list) and "/api/alpha/decisions" not in endpoints:
+            continue
         price = (model.get("pricing") or {}).get("prompt")
-        rows.append((model.get("id"), float(price) if isinstance(price, str) and price else None))
+        try:
+            number = float(price) if isinstance(price, str) and price else None
+        except ValueError:
+            number = None
+        rows.append((model.get("id"), number))
     return [row for row in rows if isinstance(row[0], str)][:limit]
 
 

@@ -102,6 +102,8 @@ RUNTIME_CONTRACT = 3
 PROVIDERS_CONTRACT = 1
 LEASE_S = 30
 SEEN_KEEP_S = 600
+PROMPT_KEEP_S = WINDOW_MAX_AGE_S
+PROMPT_KEYS_MAX = 256
 MAX_STATE_BYTES = 512 * 1024
 LOAD_LIMIT_BYTES = 1 << 20
 MAX_TIME = 1e11
@@ -241,7 +243,7 @@ def normalize(event: str, payload: dict) -> dict | None:
     return None
 
 
-_FENCE = re.compile(r"```.*?(?:```|\Z)", re.S)
+_FENCE = re.compile(r"(`{3,}|~{3,}).*?(?:\1|\Z)", re.S)
 
 
 def normalize_reply(payload: dict) -> dict | None:
@@ -289,10 +291,16 @@ def plan_body(plan, window: list[dict], trigger: str) -> dict:
 
 
 def resolve_plan(provider: str, config: dict | None = None):
-    """The provider's plan under the project's config. The legacy endpoint honours PROVIDERS, which tests redirect."""
+    """The provider's plan under the project's config.
+
+    The legacy endpoint honours PROVIDERS, which tests redirect, and a `WORTHY_MIN` edited in this file
+    (it survives an upgrade's three-way merge) stays the threshold there until the config sets one.
+    """
     plan = P.resolve(provider, config)
     if plan.wire == "systemone":
         plan.endpoint = PROVIDERS[provider][0]
+        if "threshold" not in (config or {}) and WORTHY_MIN != P.DEFAULT_THRESHOLD:
+            plan.threshold = WORTHY_MIN
     return plan
 
 
@@ -327,7 +335,7 @@ def nudge_text(trigger: str, n_events: int) -> str:
 
 # --- credentials --------------------------------------------------------------
 
-def find_key(provider: str, env: dict, project_dir: Path) -> str | None:
+def find_key(provider: str, env: dict, project_dir: Path, places: list | None = None) -> str | None:
     """Find the provider's API key: the process environment, then the seeded root's `.env`, then the main checkout's.
 
     Args:
@@ -344,17 +352,48 @@ def find_key(provider: str, env: dict, project_dir: Path) -> str | None:
     for name in names:
         if env.get(name):
             return env[name]
-    try:
-        root = R.seeded_root(project_dir) if R else None
-        places = [root or Path(project_dir), R.main_checkout(project_dir) if R else None]
-    except OSError:
-        places = [Path(project_dir)]
-    for place in dict.fromkeys(p for p in places if p is not None):
+    for place in _dotenv_places(project_dir) if places is None else places:
         for name in names:
             value = P.dotenv_value(place / ".env", name)
             if value:
                 return value
     return None
+
+
+def _dotenv_places(project_dir: Path) -> list:
+    """The directories whose `.env` may hold a key: the seeded root, then the main checkout's."""
+    try:
+        root = R.seeded_root(project_dir) if R else None
+        places = [root or Path(project_dir), R.main_checkout(project_dir) if R else None]
+    except OSError:
+        places = [Path(project_dir)]
+    return list(dict.fromkeys(p for p in places if p is not None))
+
+
+def known_keys(env: dict, project_dir: Path, places: list | None = None) -> list:
+    """Every credential value this hook can see for any provider, longest first.
+
+    Not only the selected provider's: a reply or prompt that quotes another provider's key must not
+    leave it in a stored window or send it to a different provider.
+    """
+    found = {env[name] for name in P.KEY_NAMES if isinstance(env.get(name), str)}
+    for place in _dotenv_places(project_dir) if places is None else places:
+        found.update(v for v in (P.dotenv_value(place / ".env", name) for name in P.KEY_NAMES) if v)
+    found.update({v.strip() for v in found})
+    return sorted((v for v in found if len(v) >= 8), key=len, reverse=True)
+
+
+def scrub_value(value, secrets: list):
+    """`value` (text, or lists and dicts of it) with every secret replaced by [redacted], before any truncation."""
+    if isinstance(value, str):
+        for secret in secrets:
+            value = value.replace(secret, "[redacted]")
+        return value
+    if isinstance(value, list):
+        return [scrub_value(v, secrets) for v in value]
+    if isinstance(value, dict):
+        return {k: scrub_value(v, secrets) for k, v in value.items()}
+    return value
 
 
 def key_fingerprint(key: str) -> str:
@@ -373,11 +412,23 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_NoRedirect)
 
 
+class _HttpFailure(Exception):
+    """An HTTP error status whose body, when one was needed, was read inside the deadline."""
+
+    def __init__(self, status: int, body: bytes):
+        super().__init__(status)
+        self.status, self.body = status, body
+
+
+_BODY_STATUSES = (400, 403, 429)
+
+
 def _fetch(request, timeout: float, opener) -> bytes:
     """Open and read one response inside a single wall-clock deadline.
 
     Socket timeouts apply to each operation, so a server that keeps trickling bytes could hold a
-    hook far past `timeout`. The work runs in a daemon thread that is abandoned at the deadline.
+    hook far past `timeout`. The work runs in a daemon thread that is abandoned at the deadline;
+    an error response is read and closed there too, and only for the statuses a body can change.
     """
     box: dict = {}
 
@@ -394,6 +445,17 @@ def _fetch(request, timeout: float, opener) -> bytes:
                     if size > 1 << 20:
                         raise TimeoutError("response too large")
                 box["raw"] = b"".join(chunks)
+        except urllib.error.HTTPError as exc:
+            body = b""
+            try:
+                if exc.code in _BODY_STATUSES:
+                    body = exc.read(4096)
+            except (OSError, http.client.HTTPException):
+                pass
+            finally:
+                with contextlib.suppress(Exception):
+                    exc.close()
+            box["exc"] = _HttpFailure(exc.code, body)
         except BaseException as exc:  # handed to the caller, which classifies it
             box["exc"] = exc
 
@@ -423,23 +485,22 @@ def call_jev(provider: str, key: str, body: dict, *, timeout: float = TIMEOUT_S,
         The probability in [0, 1] that the answer is TRUE, never a confidence.
 
     Raises:
-        JevError: On any failure, classified by `kind`.
+        JevError: On any failure, classified by `kind`. Its message never carries the key.
     """
     plan = plan or resolve_plan(provider)
-    request = urllib.request.Request(plan.endpoint, json.dumps(body).encode("utf-8"), plan.headers(key),
-                                     method="POST")
     try:
+        request = urllib.request.Request(plan.endpoint, json.dumps(body).encode("utf-8"), plan.headers(key),
+                                         method="POST")
         raw = _fetch(request, timeout, opener)
-    except urllib.error.HTTPError as exc:
-        try:
-            detail = exc.read(4096)
-        except (OSError, http.client.HTTPException):
-            detail = b""
-        exc.close()
-        raise JevError(plan.classify(exc.code, detail)) from None
-    except UnicodeEncodeError:
+    except JevError:
+        raise
+    except _HttpFailure as failure:
+        raise JevError(plan.classify(failure.status, failure.body)) from None
+    except (UnicodeEncodeError, ValueError):
         raise JevError("auth") from None
     except (OSError, http.client.HTTPException):
+        raise JevError("transient") from None
+    except Exception:
         raise JevError("transient") from None
     try:
         parsed = json.loads(raw)
@@ -505,7 +566,7 @@ def new_state() -> dict:
 def new_session(now: float = 0) -> dict:
     """An empty per-conversation record inside the project state."""
     return {"window": [], "fired": {}, "nudge_ts": [], "cooldown_until": 0, "outbox": [], "told": {},
-            "seen": {}, "last_prompt_key": "", "prompt_keys": [], "last_invocation": -1, "last_seen": now}
+            "seen": {}, "last_prompt_key": "", "prompt_keys": {}, "last_invocation": -1, "last_seen": now}
 
 
 def _number(value) -> bool:
@@ -556,7 +617,8 @@ def _clean_session(raw: object, now: float) -> dict:
         for extra in ("lease", "until", "charge"):
             if extra in entry and not _number(entry[extra]):
                 del entry[extra]
-    data["prompt_keys"] = [k for k in data["prompt_keys"] if isinstance(k, str)][-16:]
+    data["prompt_keys"] = _recent_prompts({k: v for k, v in data["prompt_keys"].items() if isinstance(k, str)
+                                           and _number(v)}, now)
     data["told"] = {k: v for k, v in data["told"].items() if _valid(v, _TOLD)}
     for told in data["told"].values():
         if not _number(told.get("gen", 0)):
@@ -565,6 +627,12 @@ def _clean_session(raw: object, now: float) -> dict:
             told["key"] = ""
     data["seen"] = {k: v for k, v in data["seen"].items() if _number(v) and now - v < SEEN_KEEP_S}
     return data
+
+
+def _recent_prompts(keys: dict, now: float) -> dict:
+    """Identified prompts seen within the replay window, newest PROMPT_KEYS_MAX of them."""
+    live = sorted(((k, t) for k, t in keys.items() if now - t < PROMPT_KEEP_S), key=lambda kt: kt[1])
+    return dict(live[-PROMPT_KEYS_MAX:])
 
 
 def _read_private(path: Path, limit: int = LOAD_LIMIT_BYTES) -> str | None:
@@ -668,9 +736,9 @@ def _bounded(state: dict) -> dict:
         _expire_outbox(session, reference)
     if size() <= MAX_STATE_BYTES:
         return state
-    for field in ("seen", "window"):
+    for field in ("seen", "prompt_keys", "window"):
         for session in state["sessions"].values():
-            session[field] = {} if field == "seen" else []
+            session[field] = [] if field == "window" else {}
         if size() <= MAX_STATE_BYTES:
             return state
     for key in sorted(state["sessions"], key=lambda k: state["sessions"][k]["last_seen"]):
@@ -963,8 +1031,9 @@ def _release(session: dict, entry: dict) -> None:
 
 def _retire(session: dict, entry: dict) -> None:
     """Drop a queued message that is no longer true and forget that its session was told, so a
-    condition that lasts is announced again."""
-    _release(session, entry)
+    condition that lasts is announced again. A nudge that was printed keeps its charge: it may have been shown."""
+    if not entry.get("emitted"):
+        _release(session, entry)
     told = session["told"].get(entry["kind"])
     if told and told["ep"] == entry["ep"]:
         del session["told"][entry["kind"]]
@@ -981,41 +1050,72 @@ def _expire_outbox(session: dict, now: float) -> None:
     session["outbox"] = keep
 
 
-def _still_true(entry: dict, doc: dict, now: float) -> bool:
+def _still_true(entry: dict, doc: dict, now: float, session: dict | None = None,
+                limits: dict | None = None) -> bool:
     """Whether a queued notice still describes the present: a pause not yet over, a block still held,
-    a budget slot not yet reopened."""
+    a budget slot not yet reopened and the budget still full."""
     if entry["kind"] == "paused":
         return entry["ep"] == doc["paused_id"] and now < doc["paused_until"]
     if entry["kind"].startswith("blocked_"):
         return any(b["id"] == entry["ep"] and now < b["retry_at"] for b in doc["blocked"].values())
-    if "until" in entry:
-        return now < entry["until"]
+    if "until" in entry and now >= entry["until"]:
+        return False
+    if limits and entry["kind"] == "budget_calls":
+        return len([t for t in doc["call_ts"] if now - t < BUDGET_S]) >= limits["max_calls"]
+    if limits and session is not None and entry["kind"] == "budget_nudges":
+        return len([t for t in session["nudge_ts"] if now - t < BUDGET_S]) >= limits["max_nudges"]
     return True
 
 
-def _flush(session: dict, now: float, doc: dict) -> tuple[list[dict], list[str]]:
+def _retire_stale(session: dict, doc: dict, now: float, limits: dict) -> None:
+    """Retire queued notices that no longer describe the present. Runs before the current event is judged,
+    so a condition that still holds (or holds again) is announced afresh instead of being swallowed."""
+    keep = []
+    for entry in session["outbox"]:
+        if _still_true(entry, doc, now, session, limits):
+            keep.append(entry)
+        else:
+            _retire(session, entry)
+    session["outbox"] = keep
+
+
+def _flush(session: dict, now: float, doc: dict, context: dict | None = None) -> tuple[list[dict], list[str]]:
     """The outbox as messages for this event, leasing each entry for LEASE_S seconds.
 
     An entry stays queued until the caller confirms delivery. A lease keeps a concurrent carrier from
     printing the same entry; if the first carrier dies, the lease lapses and a later one takes over.
-    A deferred nudge is charged again at delivery, so the rolling cap counts when it was shown.
+    A deferred nudge is charged when it is shown, so the rolling cap counts when it was shown; showing it
+    again after a lapsed lease is another charge and needs room under the cap. A budget notice is worded
+    from the ledger as it stands after those charges.
     """
-    messages, ids = [], []
+    limits = context["limits"] if context else None
+    sending = []
     for entry in list(session["outbox"]):
-        if not _still_true(entry, doc, now):
+        if not _still_true(entry, doc, now, session, limits):
             session["outbox"].remove(entry)
             _retire(session, entry)
             continue
         if (entry.get("lease") or 0) > now:
             continue
-        entry["lease"] = now + LEASE_S
         if entry.get("charge") is not None:
-            _release(session, entry)
+            if entry.get("emitted"):
+                live = [t for t in session["nudge_ts"] if now - t < BUDGET_S]
+                if limits and len(live) >= limits["max_nudges"]:
+                    continue
+            else:
+                _release(session, entry)
             session["nudge_ts"].append(now)
-            entry["charge"] = now
+            entry["charge"], entry["emitted"] = now, True
+        entry["lease"] = now + LEASE_S
+        sending.append(entry)
+    messages = []
+    for entry in sending:
+        if entry["kind"] == "budget_nudges" and context:
+            entry["until"] = next_slot(session["nudge_ts"], limits["max_nudges"], now)
+            entry["text"] = _notice("budget_nudges", context["name"], provider=context["provider"], limits=limits,
+                                    doc=doc, session=session, runtime=context["runtime"], now=now)
         messages.append({"text": entry["text"], "user": bool(entry.get("user"))})
-        ids.append(entry["id"])
-    return messages, ids
+    return messages, [entry["id"] for entry in sending]
 
 
 def acknowledge(state_dir: Path, ids: list, now: float) -> None:
@@ -1038,10 +1138,6 @@ def acknowledge(state_dir: Path, ids: list, now: float) -> None:
 
 
 # --- the hook -----------------------------------------------------------------
-
-def _scrub(ev: dict, key: str) -> dict:
-    return json.loads(json.dumps(ev).replace(key, "[redacted]")) if len(key) >= 8 else ev
-
 
 def _save(path: Path, state: dict) -> bool:
     try:
@@ -1178,7 +1274,11 @@ def recover_after_success(doc: dict, session: dict, provider: str, key_fp: str, 
         if slot.startswith("no_key"):
             return slot == _told_key("no_key", provider)
         if told.get("key") != here:
-            return (seen or {}).get(slot) == [told["ep"], told.get("gen", 0)]
+            observed = (seen or {}).get(slot)
+            if observed != [told["ep"], told.get("gen", 0)]:
+                return False
+            live = doc["blocked"].get(told.get("key", ""))
+            return not (live and live["id"] == told["ep"] and live["gen"] != observed[1] and now < live["retry_at"])
         return active_block(doc, provider, key_fp, now) is None
 
     _recover(session, name, now, mine)
@@ -1281,9 +1381,16 @@ def run_event(event: str | None, payload: dict, provider: str, *, env: dict, pro
 
     skey = R.session_key(runtime, ev.session)
     name = R.project_name(project_dir)
-    key = find_key(provider, env, project_dir)
+    places = _dotenv_places(project_dir)
+    key = find_key(provider, env, project_dir, places)
     key_fp = key_fingerprint(key) if key else ""
     context = {"name": name, "provider": provider, "limits": limits, "runtime": runtime}
+    secrets = known_keys(env, project_dir, places)
+    ev.payload = scrub_value(ev.payload, secrets)
+    replies = config["include_reply"]
+
+    def outgoing(events: list) -> list:
+        return [e for e in scrub_value(events, secrets) if replies or e.get("k") != "reply"]
 
     with locked(path) as ok:
         if not ok:
@@ -1294,9 +1401,10 @@ def run_event(event: str | None, payload: dict, provider: str, *, env: dict, pro
             return quiet
         session = doc["sessions"].setdefault(skey, new_session(now))
         session["last_seen"] = now
-        session["window"] = _fresh(session["window"], now)
+        session["window"] = outgoing(_fresh(session["window"], now))
         for each in doc["sessions"].values():
             _expire_outbox(each, now)
+            _retire_stale(each, doc, now, limits)
         repeat = _duplicate(session, ev, now)
         effective, compact, reservation, reason = ev.effective, None, None, None
         if repeat:
@@ -1309,7 +1417,8 @@ def run_event(event: str | None, payload: dict, provider: str, *, env: dict, pro
                     fresh = bool(ev.prompt_key) and (ev.prompt_key != session["last_prompt_key"]
                                                      or 0 <= ev.invocation < session["last_invocation"])
                 if fresh:
-                    session["prompt_keys"] = (session["prompt_keys"] + [ev.prompt_key])[-16:]
+                    session["prompt_keys"][ev.prompt_key] = now
+                session["prompt_keys"] = _recent_prompts(session["prompt_keys"], now)
                 session["last_prompt_key"], session["last_invocation"] = ev.prompt_key, ev.invocation
                 effective = "UserPromptSubmit" if fresh else "PreInvocation"
             for why in (["workspace_ambiguous"] if ev.ambiguous else []) + ([ev.skip] if ev.skip else []):
@@ -1322,7 +1431,6 @@ def run_event(event: str | None, payload: dict, provider: str, *, env: dict, pro
                 compact["k"] = "ran"
             trigger = compact is not None and compact["k"] in ("fail", "prompt")
             if compact is not None and key:
-                compact = _scrub(compact, key)
                 compact["t"] = now
                 session["window"] = push(session["window"], compact)
             if trigger and not key:
@@ -1334,8 +1442,8 @@ def run_event(event: str | None, payload: dict, provider: str, *, env: dict, pro
             if reason != "ineligible":
                 _notify(doc, session, reason, now, ep=_episode(doc, session, reason, provider, key_fp),
                         blockkey=_block_key(provider, key_fp), **context)
-        window = [dict(e) for e in session["window"]]
-        messages, ids = ([], []) if reservation or not ev.carrier else _flush(session, now, doc)
+        window = outgoing(session["window"])
+        messages, ids = ([], []) if reservation or not ev.carrier else _flush(session, now, doc, context)
         if not _save(path, doc):
             return quiet
     corpus = env.get("SKILL_IMPROVER_JEV_CORPUS")
@@ -1366,7 +1474,7 @@ def run_event(event: str | None, payload: dict, provider: str, *, env: dict, pro
                 earned = _settle(doc, session, reservation, compact, provider=provider, key_fp=key_fp,
                                  runtime=runtime, name=name, score=score, exc=exc, now=now, limits=limits, log=log,
                                  threshold=plan.threshold)
-                messages, ids = _flush(session, now, doc) if ev.carrier else ([], [])
+                messages, ids = _flush(session, now, doc, context) if ev.carrier else ([], [])
                 for message in earned:
                     if ev.carrier:
                         messages.append(message)
@@ -1484,34 +1592,49 @@ _BINARIES = {"claude": "claude", "codex": "codex", "antigravity": "agy"}
 _MARKERS = ("lesson_detect.py", "lessons_dispatch.py")
 
 
-def _codex_hooks_list(cwd: Path, timeout: float = 3.0) -> list:
+CODEX_OFFLINE_ARGV = ("codex", "-c", 'cli_auth_credentials_store="ephemeral"', "app-server")
+_CODEX_SECRET_ENV = frozenset(P.KEY_NAMES if P else ()) | {"CODEX_API_KEY", "CODEX_ACCESS_TOKEN"}
+
+
+def _codex_hooks_list(cwd: Path, timeout: float = 3.0, argv: tuple = CODEX_OFFLINE_ARGV) -> list:
     """Codex's own view of its hooks (with trust status) for `cwd`, asked of `codex app-server`.
 
-    Raises OSError, ValueError or TimeoutError when Codex cannot be asked. Nothing is written and no
-    network is used; the server is stopped as soon as it answers.
+    The real CODEX_HOME is kept, because trust is recorded against its paths, but credentials are not:
+    the credential store is forced to memory (the default would open `auth.json` and may fetch signed-in
+    cloud configuration before answering) and API keys are dropped from the child's environment.
+    Raises OSError, ValueError or TimeoutError when Codex cannot be asked. Nothing is written by us and
+    no network is used; the server is stopped as soon as it answers.
     """
     import select
-    proc = subprocess.Popen(["codex", "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL, text=True, cwd=str(cwd))
+    env = {k: v for k, v in os.environ.items() if k not in _CODEX_SECRET_ENV}
+    proc = subprocess.Popen(list(argv), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, bufsize=0, cwd=str(cwd), env=env)
     try:
+        deadline = time.monotonic() + timeout
         for message in ({"id": 1, "method": "initialize",
                          "params": {"clientInfo": {"name": "lessons-loop-status", "version": "1"}}},
                         {"method": "initialized"},
                         {"id": 2, "method": "hooks/list", "params": {"cwds": [str(cwd)]}}):
-            proc.stdin.write(json.dumps(message) + "\n")
-            proc.stdin.flush()
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            ready, _, _ = select.select([proc.stdout], [], [], 0.2)
+            proc.stdin.write((json.dumps(message) + "\n").encode("utf-8"))
+        proc.stdin.flush()
+        fd, buffered = proc.stdout.fileno(), bytearray()
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("codex did not answer hooks/list")
+            ready, _, _ = select.select([fd], [], [], min(left, 0.2))
             if not ready:
                 continue
-            line = proc.stdout.readline()
-            if not line:
-                break
-            reply = json.loads(line)
-            if reply.get("id") == 2:
-                return [hook for entry in reply["result"]["data"] for hook in entry["hooks"]]
-        raise TimeoutError("codex did not answer hooks/list")
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                raise TimeoutError("codex closed its output before answering hooks/list")
+            buffered.extend(chunk)
+            while (newline := buffered.find(b"\n")) >= 0:
+                line = bytes(buffered[:newline])
+                del buffered[:newline + 1]
+                reply = json.loads(line) if line.strip() else {}
+                if isinstance(reply, dict) and reply.get("id") == 2:
+                    return [hook for entry in reply["result"]["data"] for hook in entry["hooks"]]
     finally:
         proc.kill()
         proc.wait()
@@ -1663,58 +1786,77 @@ def status_report(provider: str | None, *, env: dict, project_dir: Path, state_d
     plugin = claude_plugin(claude_dir or (user_settings.parent if user_settings else Path.home() / ".claude"))
     data["config"] = {"provider": config.get("provider"), "runtimes": config["runtimes"],
                       "include_reply": config["include_reply"]}
-    if provider is None and config.get("provider") == "off":
-        lines.append("detector: off — the project's config.json says provider off, so nothing is sent from any runtime "
-                     "(turn it on with seed_lessons.py --detector-provider <provider>)")
-        return {"rc": 0, "text": "\n".join(lines), **data}
+    root = R.seeded_root(project_dir) or Path(project_dir)
+    rows = {
+        "claude": {"registered": bool(registered) or bool(plugin)},
+        "codex": {"registered": _mentions_loop(codex_home / "hooks.json" if codex_home else None)
+                  or _mentions_loop(Path(project_dir) / ".codex" / "hooks.json")},
+        "antigravity": {"registered": _mentions_loop(gemini_dir / "hooks.json" if gemini_dir else None)
+                        or _mentions_loop(Path(project_dir) / ".agents" / "hooks.json")},
+    }
+    elsewhere = [name for name in ("codex", "antigravity") if rows[name]["registered"]]
+    off = provider is None and config.get("provider") == "off"
     if provider is None and config.get("provider") in PROVIDERS:
         provider = config["provider"]
-    if provider is None and len(registered) == 1:
+    if provider is None and len(registered) == 1 and not off:
         provider = next(iter(registered))
-    if provider is None:
-        if registered:
+    if off:
+        lines.append("detector: off — the project's config.json says provider off, so nothing is sent from any runtime "
+                     "(turn it on with seed_lessons.py --detector-provider <provider>)")
+    elif provider is None:
+        if len(registered) > 1:
             lines.append(f"hooks: registered for {' and '.join(sorted(registered))} — name one: --status <provider>")
+        elif elsewhere or plugin:
+            lines.append("hooks: registered for " + ", ".join((["Claude Code"] if plugin else []) + elsewhere) +
+                         " but no provider is chosen in the project's config — detection is off (enable it with "
+                         "seed_lessons.py --detector-provider openrouter|typesafe|openai|gemini)")
         else:
             lines.append("hooks: not registered in .claude/settings.json or settings.local.json and no provider is "
                          "chosen in the project's config — detection is off (enable it with "
                          "seed_lessons.py --detector-provider openrouter|typesafe|openai|gemini)")
-        return {"rc": 1, "text": "\n".join(lines), **data}
-    missing = [event for event, _ in EVENTS if event not in registered.get(provider, set())]
-    if plugin and config.get("provider") == provider:
-        lines.append(f"hooks: Claude Code plugin {plugin['key']} {plugin['version']} routes events through the "
-                     "dispatcher" + (f"; a local registration for {provider} also exists (both run, duplicates are dropped)"
-                                     if provider in registered else ""))
-    elif provider not in registered:
-        lines.append(f"hooks: not registered for {provider} — detection through it is off")
         problems += 1
-    elif missing:
-        lines.append(f"hooks: {provider} is registered without {', '.join(missing)}")
-        problems += 1
-    else:
-        lines.append(f"hooks: registered for {provider}")
+    state_path = Path(state_dir) / STATE_FILE
+    limits = load_limits(state_dir)
+    plan = key = None
+    key_fp = ""
+    claude_env = settings_env(project_dir, user_settings)
+    hook_env = {**claude_env, **{k: v for k, v in env.items() if v}}
+    if provider is not None:
+        missing = [event for event, _ in EVENTS if event not in registered.get(provider, set())]
+        if plugin and config.get("provider") == provider:
+            lines.append(f"hooks: Claude Code plugin {plugin['key']} {plugin['version']} routes events through the "
+                         "dispatcher" + (f"; a local registration for {provider} also exists (both run, duplicates are dropped)"
+                                         if provider in registered else ""))
+        elif provider not in registered and elsewhere:
+            lines.append(f"hooks: not registered for {provider} in Claude Code; registered for " + ", ".join(elsewhere))
+        elif provider not in registered:
+            lines.append(f"hooks: not registered for {provider} — detection through it is off")
+            problems += 1
+        elif missing:
+            lines.append(f"hooks: {provider} is registered without {', '.join(missing)}")
+            problems += 1
+        else:
+            lines.append(f"hooks: registered for {provider}")
     lines.append("config: provider " + str(config.get("provider") or "not set (command line)") + " · runtimes " +
                  ", ".join(f"{name} {'on' if on else 'off'}" for name, on in config["runtimes"].items()) +
                  f" · replies {'sent' if config['include_reply'] else 'not sent'}")
-    state_path = Path(state_dir) / STATE_FILE
-    limits = load_limits(state_dir)
-    plan = resolve_plan(provider, config)
-    data["provider"] = plan.describe()
-    lines.append(f"provider: {plan.provider} · model {plan.model} · threshold {plan.threshold} "
-                 f"({'calibrated' if plan.calibrated else 'uncalibrated'}) · wire {plan.wire} · contract from "
-                 f"{'a live call' if plan.contract == 'live' else 'vendor documentation, not yet probed'}")
-    claude_env = settings_env(project_dir, user_settings)
-    hook_env = {**claude_env, **{k: v for k, v in env.items() if v}}
-    key = find_key(provider, hook_env, project_dir)
-    key_fp = key_fingerprint(key) if key else ""
-    if not key:
-        lines.append(f"key: no {_key_names(provider)} in the environment, "
-                     "Claude Code settings or .env")
-        problems += 1
-    else:
-        lines.append(f"key: found for {provider}")
-    root = R.seeded_root(project_dir) or Path(project_dir)
-    discovery = P.discover_keys(env, [("worktree .env", root), ("main-checkout .env", R.main_checkout(project_dir))]
-                                if R.main_checkout(project_dir) else [("worktree .env", root)], claude_env)
+    if provider is not None:
+        plan = resolve_plan(provider, config)
+        data["provider"] = plan.describe()
+        lines.append(f"provider: {plan.provider} · model {plan.model} · threshold {plan.threshold} "
+                     f"({'calibrated' if plan.calibrated else 'uncalibrated'}) · wire {plan.wire} · contract from "
+                     f"{'a live call' if plan.contract == 'live' else 'vendor documentation, not yet probed'}")
+        key = find_key(provider, hook_env, project_dir)
+        key_fp = key_fingerprint(key) if key else ""
+        if not key:
+            lines.append(f"key: no {_key_names(provider)} in the environment, "
+                         "Claude Code settings or .env")
+            problems += 1
+        else:
+            lines.append(f"key: found for {provider}")
+    main = R.main_checkout(project_dir)
+    places = [("worktree .env", root)] + ([("main-checkout .env", main)] if main and main != root else [])
+    discovery = P.discover_keys(env, places, claude_env)
     data["keys"] = discovery
     found = [f"{row['name']} via " + ", ".join(src["where"] + (" (Claude Code only)" if src["claude_code_only"] else "")
                                                 for src in row["sources"]) for row in discovery if row["visible"]]
@@ -1757,7 +1899,7 @@ def status_report(provider: str | None, *, env: dict, project_dir: Path, state_d
         lines.append(f"budget: all {limits['max_calls']} calls used; "
                      f"next slot {_when(next_slot(calls, limits['max_calls'], now))}")
         problems += 1
-    if not sessions:
+    if not sessions and provider is not None:
         lines.append("no detector hook has run here in the last 24h — use a new session, then rerun")
         problems += 1
     last = doc["last"]
@@ -1767,7 +1909,7 @@ def status_report(provider: str | None, *, env: dict, project_dir: Path, state_d
         if last["outcome"].startswith("error:"):
             problems += 1
     for block in doc["blocked"].values():
-        if block["provider"] != provider or now >= block["retry_at"]:
+        if provider is None or block["provider"] != provider or now >= block["retry_at"]:
             continue
         if block["key_fp"] == key_fp:
             lines.append(f"paused by a {block['kind']} error from {provider} since {_when(block['since'])}; "
@@ -1786,13 +1928,6 @@ def status_report(provider: str | None, *, env: dict, project_dir: Path, state_d
     lines.append("runtimes: Claude Code and Antigravity score prompts and tool failures; Codex 0.172.0 passes "
                  "raw command output without an exit status, so there only prompts are scored")
     codex_cwd = root if root.is_dir() else Path(project_dir)
-    rows = {
-        "claude": {"registered": bool(registered) or bool(plugin)},
-        "codex": {"registered": _mentions_loop(codex_home / "hooks.json" if codex_home else None)
-                  or _mentions_loop(Path(project_dir) / ".codex" / "hooks.json")},
-        "antigravity": {"registered": _mentions_loop(gemini_dir / "hooks.json" if gemini_dir else None)
-                        or _mentions_loop(Path(project_dir) / ".agents" / "hooks.json")},
-    }
     for name, row in rows.items():
         row["available"] = bool(which(_BINARIES[name]))
         mine = [s for k, s in doc["sessions"].items() if k.startswith(name + ":")]

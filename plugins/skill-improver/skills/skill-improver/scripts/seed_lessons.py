@@ -77,6 +77,7 @@ JEV_STATUS = {
     "auth": "key found, but the provider rejected it — detection stays paused and warns once",
     "transient": "provider unreachable or erroring — detection will retry silently",
     "malformed": "unexpected response from the provider — detection will skip silently",
+    "refusal": "the provider declined to answer the check — detection will skip silently",
 }
 JEV_NOT_SENT = {
     "budget": "not checked — this project has used its rolling 24h allowance of paid calls",
@@ -1032,11 +1033,13 @@ def jev_report(lay: Layout, provider: str, *, dry_run: bool, mode: str = "local"
             jev_probe(provider, key, lay.root)
             status = "OK"
         except det.JevError as exc:
-            status = JEV_STATUS[exc.kind]
+            status = JEV_STATUS.get(exc.kind, "unexpected response from the provider — detection will skip silently")
         except ProbeNotSent as exc:
             status = JEV_NOT_SENT[exc.reason]
             if exc.reason == "budget" and exc.slot:
                 status += f"; next slot {time.strftime('%d %b %H:%M', time.localtime(exc.slot))}"
+        except Exception as exc:  # type name only: str(exc) could carry the key
+            status = f"not checked — the check failed unexpectedly ({type(exc).__name__})"
     rows = [
         ("Provider", JEV_LABEL[provider]),
         ("Credential", f"found ({source})" if key else

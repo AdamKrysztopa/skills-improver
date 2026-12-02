@@ -822,6 +822,49 @@ def path_home_kind(path):
     return None
 
 
+LEGACY_KIND_ORDER = ("hook", "ci", "test", "code", "skill", "instruction", "reference")
+LEGACY_TOKEN = re.compile(r"`([^`]+)`|([\w.\-/]+\.[A-Za-z0-9]+|Makefile|justfile|make gate)")
+CODE_SUFFIXES = (".py", ".sh", ".ts", ".tsx", ".js", ".mjs", ".rs", ".go", ".rb", ".toml", ".json", ".yml", ".yaml")
+
+
+def _token_kind(token):
+    token = token.strip().split()[0] if token.strip() else ""
+    name = Path(token).name
+    low = token.lower()
+    if low.startswith((".claude/hooks/", ".git/hooks/")) or "/hooks/" in low:
+        return "hook"
+    if low.startswith(".github/workflows/") or name in ("Makefile", "justfile", "noxfile.py", "tox.ini") or token == "make":
+        return "ci"
+    if (low.startswith(("tests/", "test/")) or "/tests/" in low or name.startswith("test_")
+            or name.endswith(("_test.py", ".test.ts", ".test.js", ".spec.ts")) or name == "conftest.py"):
+        return "test"
+    if name == "SKILL.md" or low.startswith((".claude/skills/", ".claude/agents/", ".claude/commands/")):
+        return "skill"
+    if name in ("AGENTS.md", "CLAUDE.md"):
+        return "instruction"
+    if low.endswith(CODE_SUFFIXES):
+        return "code"
+    if low.endswith(".md"):
+        return "reference"
+    return None
+
+
+def legacy_home_kind(cell):
+    """Kind of a migrated v1.4 home cell, which often names several artefacts.
+
+    The cell keeps its exact text as the path; the kind is the strongest artefact it names,
+    so a rule held by a checker plus a skill counts as the checker. Unrecognised -> None.
+    """
+    kinds = {path_home_kind(cell)} if path_home_kind(cell) else set()
+    for quoted, bare in LEGACY_TOKEN.findall(cell):
+        kind = _token_kind(quoted or bare)
+        if kind:
+            kinds.add(kind)
+    if "make gate" in cell.lower():
+        kinds.add("ci")
+    return min(kinds, key=LEGACY_KIND_ORDER.index) if kinds else None
+
+
 def migrate_table(data: bytes) -> NativeArchive:
     try:
         text = data.decode("utf-8")
@@ -839,7 +882,7 @@ def migrate_table(data: bytes) -> NativeArchive:
             decisions.append({
                 "id": display, "rule_key": f"legacy-{display}", "disposition": "declined" if declined else "applied",
                 "rule": None if declined else rule, "reason": rule.partition(":")[2].strip() if declined else None,
-                "homes": [{"kind": path_home_kind(home), "path": home}] if home and not declined else [],
+                "homes": [{"kind": legacy_home_kind(home), "path": home}] if home and not declined else [],
                 "implementation_revision": _clean(commit) or None, "queue_ids": [],
                 "edges": [{"kind": kind, "target": f"legacy-{target}"} for kind, target in _legacy_edge_pairs(edges)],
                 "legacy": {"line": line, "edge_text": edges},

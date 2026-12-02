@@ -49,7 +49,7 @@ class UpgradeRoundTwo(MigrationBase):
         self.assertEqual(config["archive_format"], "native")
         self.assertEqual(config["components"][DRAIN], {
             "sha256": hashlib.sha256((ASSETS / "skills/implement-ll/SKILL.md").read_bytes()).hexdigest(),
-            "version": "1.5.0",
+            "version": S.INSTALL_VERSION,
         })
         skill.write_text(skill.read_text().replace("Run the billing smoke suite.", "Run the receipt audit."))
         after = skill.read_bytes()

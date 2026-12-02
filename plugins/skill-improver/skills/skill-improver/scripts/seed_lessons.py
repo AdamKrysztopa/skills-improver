@@ -343,7 +343,7 @@ def planned_files(lay: Layout, empty_queue: bool, *, with_jev: bool = False) -> 
          "kind": "code", "suite": True, "role": "pristine queue",
          "legacy": ["legacy/docs/lessons.v1.4.2.md"]},
         {"dest": lay.reader, "src": "scripts/lessons_archive.py", "kind": "code", "part": "reader",
-         "role": "shared archive reader and validator"},
+         "role": "shared archive reader and validator", "legacy": ["legacy/scripts/lessons_archive.v1.5.0.py"]},
         {"dest": f"{lay.scripts}/lessons_report.py", "src": "scripts/lessons_report.py", "kind": "code",
          "part": "report", "role": "structural counts and local report"},
         {"dest": f"{lay.scripts}/lessons_catch.py", "src": "scripts/lessons_catch.py", "kind": "code",
@@ -1092,7 +1092,7 @@ def code_fingerprint(text: str) -> tuple[str, list[str]] | None:
 
 
 MERGE_DIR = ".claude/lessons-merge"
-INSTALL_VERSION = "1.5.0"
+INSTALL_VERSION = "1.5.1"
 CONFLICT_LABELS = ("<<<<<<< ours", "||||||| base", ">>>>>>> theirs")
 GIT_CONFLICT_MARKER = re.compile(r"(?:<{7,}|>{7,}|\|{7,})(?: .*)?")
 

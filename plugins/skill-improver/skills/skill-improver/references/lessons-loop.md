@@ -179,7 +179,12 @@ decision models and their prices).
 
 The credential is never stored in config. It is read from the process environment, then the worktree's
 `.env`, then the main checkout's `.env` (git-ignore it; the installer warns if it isn't); an `env` block in
-a Claude Code settings file counts for Claude Code only. Discovery reports presence, never a value.
+a Claude Code settings file counts for Claude Code only. Discovery reports presence, never a value. Setup
+makes no network call: it counts a credential only for the runtimes you enabled (a key held only by Claude Code's
+settings is not a credential for a Codex-only setup) and checks connectivity only when asked, with `--probe`
+(one counted call) or `lesson_detect.py --status --probe`. A Codex entry of the project's own defers to the
+global hook only while Codex reports its current declaration as trusted; edit it after trusting and the global
+route serves the event again.
 
 ### Runtimes
 

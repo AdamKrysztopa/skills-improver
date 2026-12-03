@@ -114,12 +114,30 @@ class Plans(unittest.TestCase):
         for name, entry in AGY_FILE.items():
             self.assertEqual(merged[name], entry)
         ours = merged["skill-improver"]
-        handler = {"type": "command", "command": AGY_CMD, "timeout": 10}
-        self.assertEqual(ours["SessionStart"], [handler])
-        self.assertEqual(ours["PreInvocation"], [handler])
-        self.assertEqual(ours["Stop"], [handler])
-        self.assertEqual(ours["PostToolUse"], [{"matcher": "*", "hooks": [handler]}])
+        handler = lambda event: {"type": "command", "command": f"{AGY_CMD} {event}", "timeout": 10}  # noqa: E731
+        self.assertEqual(ours["SessionStart"], [handler("SessionStart")])
+        self.assertEqual(ours["PreInvocation"], [handler("PreInvocation")])
+        self.assertEqual(ours["Stop"], [handler("Stop")])
+        self.assertEqual(ours["PostToolUse"], [{"matcher": "*", "hooks": [handler("PostToolUse")]}])
         self.assertEqual(list(merged)[-1], "skill-improver")
+
+    def test_each_antigravity_registration_names_its_event_so_a_payload_without_one_still_routes(self):
+        _, merged, _ = S.plan_agy_hooks({}, AGY_CMD, install=True)
+        for event in S.AGY_EVENTS:
+            commands = [h["command"] for h in S._agy_handlers(merged["skill-improver"][event])]
+            self.assertEqual(commands, [f"{AGY_CMD} {event}"])
+
+    def test_an_unbound_antigravity_registration_of_ours_is_rebound_in_place_and_still_uninstalls(self):
+        unbound = {"skill-improver": {event: [{"type": "command", "command": AGY_CMD, "timeout": 10}]
+                                      for event in S.AGY_EVENTS if event != "PostToolUse"}}
+        unbound["skill-improver"]["PostToolUse"] = [{"matcher": "*", "hooks": [{"type": "command", "command": AGY_CMD,
+                                                                                "timeout": 10}]}]
+        changed, merged, _ = S.plan_agy_hooks(copy.deepcopy(unbound), AGY_CMD, install=True)
+        self.assertEqual(changed, list(S.AGY_EVENTS))
+        _, fresh, _ = S.plan_agy_hooks({}, AGY_CMD, install=True)
+        self.assertEqual(merged, fresh)
+        gone, left, _ = S.plan_agy_hooks(copy.deepcopy(unbound), AGY_CMD, install=False)
+        self.assertEqual((gone, left), (list(S.AGY_EVENTS), {}))
 
     def test_antigravity_registration_is_idempotent_keeps_a_user_disable_and_uninstalls_only_itself(self):
         _, once, _ = S.plan_agy_hooks(copy.deepcopy(AGY_FILE), AGY_CMD, install=True)
@@ -214,7 +232,7 @@ class UserWide(unittest.TestCase):
             self.assertEqual(codex["hooks"][event][-1]["hooks"][0]["command"], S.UserDirs().commands["codex"])
         for name, entry in AGY_FILE.items():
             self.assertEqual(agy[name], entry)
-        self.assertEqual(agy["skill-improver"]["Stop"][0]["command"], S.UserDirs().commands["antigravity"])
+        self.assertEqual(agy["skill-improver"]["Stop"][0]["command"], S.UserDirs().commands["antigravity"] + " Stop")
         dispatcher = self.paths.home / ".local" / "share" / "skill-improver" / "lessons_dispatch.py"
         self.assertEqual(dispatcher.read_text(), (SKILL / "assets/lessons-loop/dispatch/lessons_dispatch.py").read_text())
         self.assertTrue(dispatcher.stat().st_mode & stat.S_IXUSR)

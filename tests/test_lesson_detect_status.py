@@ -67,6 +67,22 @@ class Status(unittest.TestCase):
             doc["sessions"][f"claude:s{i}"] = session
         D.save_state(self.state / D.STATE_FILE, doc)
 
+    def test_probing_another_provider_sends_that_providers_own_model(self):
+        (self.state / "config.json").write_text(json.dumps(
+            {"v": 1, "provider": "openrouter", "model": "typesafe/jev-1.13", "threshold": 0.9}))
+        (self.state / "config.json").chmod(0o600)
+        sent = []
+
+        def transport(provider, key, body, plan=None):
+            sent.append((provider, plan.model))
+            return 0.1
+        transport.wire_aware = True
+
+        rc, text = self.status("openai", env={"OPENAI_API_KEY": "sk-proj-" + "cc33" * 16}, probe=True, transport=transport)
+        self.assertIn("model gpt-6-luna", text)
+        self.assertNotIn("typesafe/jev-1.13", text)
+        self.assertEqual([m for _, m in sent if m], ["gpt-6-luna"])
+
     def test_no_key_is_a_problem(self):
         self.write(calls=1, last={"t": int(NOW) - 60, "outcome": "negative"})
         rc, text = self.status(env={})

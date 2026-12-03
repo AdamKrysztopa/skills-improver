@@ -153,6 +153,27 @@ class Layout:
         return f"{self.hooks}/lesson_providers.py"
 
 
+def manifest_paths(lay: Layout) -> dict:
+    """The layout as the manifest records it: normalised project-relative paths, `.` for a directory that is the
+    project root (`./LESSONS-ARCHIVE.md` is written `LESSONS-ARCHIVE.md`)."""
+    return {"archive": posixpath.normpath(lay.archive), "queue": posixpath.normpath(lay.queue),
+            "scripts": posixpath.normpath(lay.scripts)}
+
+
+def dispatcher_contract(manifest: dict):
+    """What the shipped dispatcher makes of `manifest`: ("ok", layout), ("old", None) or ("unknown", None)."""
+    import importlib.util
+    saved_path, saved_bytecode = list(sys.path), sys.dont_write_bytecode
+    try:
+        spec = importlib.util.spec_from_file_location("lessons_dispatch_contract", DISPATCH_SOURCE)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module.contract(manifest)
+    finally:
+        sys.path[:] = saved_path
+        sys.dont_write_bytecode = saved_bytecode
+
+
 def first_existing(root: Path, candidates, default: str) -> str:
     for c in candidates:
         if (root / c).is_dir():
@@ -820,11 +841,13 @@ def settings_env(root: Path) -> dict:
     return load_detector().settings_env(root, claude_dir() / "settings.json")
 
 
-def find_jev_key(provider: str, root: Path) -> tuple[str | None, str]:
-    """(key, where it was found). Mirrors what the hook will see at runtime."""
+def find_jev_key(provider: str, root: Path, runtimes: dict | None = None) -> tuple[str | None, str]:
+    """(key, where it was found), as the enabled runtimes will see it. `runtimes` is {name: on}; a key that only
+    Claude Code's settings hold does not exist for a setup where Claude Code is off."""
     det = load_detector()
     name = det.PROVIDERS[provider][2]
-    from_settings = settings_env(root)
+    claude_on = runtimes is None or bool(runtimes.get("claude"))
+    from_settings = settings_env(root) if claude_on else {}
     env = {**from_settings, **{k: v for k, v in os.environ.items() if v}}
     source = "environment" if os.environ.get(name) else (
         "Claude Code settings" if from_settings.get(name) else ".env")
@@ -1057,13 +1080,13 @@ def dotenv_unignored(root: Path) -> bool:
 
 
 def report_jev(lay: Layout, provider: str, verdict: str, *, dry_run: bool, mode: str = "local",
-               runtimes: dict | None = None) -> None:
+               runtimes: dict | None = None, probe: bool = False) -> None:
     """The Jev report, or a plain statement that it could not be enabled."""
     if verdict.startswith(("UNPARSEABLE", "REFUSED")):
         if mode == "plugin" and provider != "off":
             print(f"\n!! {LOCAL_SETTINGS} {verdict}. The plugin's hooks run detection for Claude Code regardless; any "
                   "detector you registered in that file by hand would run beside them, so remove it yourself.")
-            jev_report(lay, provider, dry_run=dry_run, mode=mode)
+            jev_report(lay, provider, dry_run=dry_run, mode=mode, runtimes=runtimes, probe=probe)
             return
         if provider != "off":
             others = [n for n, on in (runtimes or {}).items() if on and n != "claude"]
@@ -1072,20 +1095,30 @@ def report_jev(lay: Layout, provider: str, verdict: str, *, dry_run: bool, mode:
                      " It is enabled nowhere, and nothing was recorded.")
                   + " The base lessons loop is installed and unaffected.")
         return
-    jev_report(lay, provider, dry_run=dry_run, mode=mode)
+    jev_report(lay, provider, dry_run=dry_run, mode=mode, runtimes=runtimes, probe=probe)
 
 
-def jev_report(lay: Layout, provider: str, *, dry_run: bool, mode: str = "local") -> None:
-    """Say plainly what is and is not active. A Jev problem never changes the exit code."""
+def jev_report(lay: Layout, provider: str, *, dry_run: bool, mode: str = "local", runtimes: dict | None = None,
+               probe: bool = False) -> None:
+    """Say plainly what is and is not active. A Jev problem never changes the exit code.
+
+    Setup makes no paid call: the connectivity check runs only for `probe` (`--probe`), with a credential the
+    enabled runtimes can see. `runtimes` is {name: on}; a key only Claude Code's settings hold is not a credential
+    for Codex or Antigravity, and is ignored when Claude Code is off."""
     if provider == "off":
         print("\nJEV-ASSISTED LESSON DETECTION: off (its hooks are unregistered; nothing is sent anywhere).")
         return
     det = load_detector()
     name = det.PROVIDERS[provider][2]
-    key, source = find_jev_key(provider, lay.root)
+    key, source = find_jev_key(provider, lay.root, runtimes)
+    others = [n for n, on in (runtimes or {}).items() if on and n != "claude"]
+    claude_only = bool(key) and source == "Claude Code settings" and bool(others)
     status = "skipped — no credential"
     if key and dry_run:
         status = "skipped (dry run)"
+    elif key and not probe:
+        status = ("not checked — setup makes no paid call; run it again with --probe, or the detector's "
+                  f"`python3 {lay.detector} --status --probe`")
     elif key:
         try:
             jev_probe(provider, key, lay.root)
@@ -1100,7 +1133,9 @@ def jev_report(lay: Layout, provider: str, *, dry_run: bool, mode: str = "local"
             status = f"not checked — the check failed unexpectedly ({type(exc).__name__})"
     rows = [
         ("Provider", JEV_LABEL[provider]),
-        ("Credential", f"found ({source})" if key else
+        ("Credential", (f"found ({source})" + (f" — visible to Claude Code only; {', '.join(others)} cannot see it, "
+                                                f"so set {name} in the environment or a git-ignored .env" if claude_only else ""))
+         if key else
          f"missing — set {name} (shell profile, or a git-ignored .env in the project); "
          "detection stays inactive until it is found"),
         ("Connectivity", status),
@@ -1300,9 +1335,9 @@ def _owned(hook, command: str) -> bool:
     return isinstance(hook, dict) and hook.get("command") == command
 
 
-def _refuse_foreign(handlers, command: str, where: str) -> None:
+def _refuse_foreign(handlers, command: str, where: str, owns=_owned) -> None:
     for hook in handlers:
-        if isinstance(hook, dict) and OURS in str(hook.get("command", "")) and not _owned(hook, command):
+        if isinstance(hook, dict) and OURS in str(hook.get("command", "")) and not owns(hook, command):
             raise ValueError(f"{where} holds a hook that runs the dispatcher but is not the entry this installer "
                              f"writes ({hook.get('command')!r})")
 
@@ -1358,10 +1393,21 @@ def plan_codex_hooks(data: dict, command: str, *, install: bool):
     return sorted(set(changed)), merged, notes
 
 
+def _agy_bound(command: str, event: str) -> str:
+    """The Antigravity registration for one event: the dispatcher command plus the event it is for. Antigravity
+    before 1.5.4 sends no event name in its payloads, so the registration carries it."""
+    return f"{command} {event}"
+
+
+def _agy_owned(hook, command: str, event: str) -> bool:
+    """Ours at this event: the bound command, or the unbound one an earlier build of 1.6 registered."""
+    return _owned(hook, _agy_bound(command, event)) or _owned(hook, command)
+
+
 def _agy_wanted(command: str) -> dict:
-    handler = _handler(command)
-    return {"SessionStart": dict(handler), "PreInvocation": dict(handler),
-            "PostToolUse": {"matcher": "*", "hooks": [dict(handler)]}, "Stop": dict(handler)}
+    wanted = {event: _handler(_agy_bound(command, event)) for event in AGY_EVENTS}
+    wanted["PostToolUse"] = {"matcher": "*", "hooks": [wanted["PostToolUse"]]}
+    return wanted
 
 
 def _agy_handlers(items):
@@ -1374,7 +1420,8 @@ def _agy_handlers(items):
 
 def plan_agy_hooks(data: dict, command: str, *, install: bool):
     """(events changed, merged document, notes) for Antigravity's named set: our handlers are added to it or
-    removed from it one by one, and anything else in the set stays."""
+    removed from it one by one, and anything else in the set stays. Each event's handler is bound to its event;
+    an unbound handler of ours is rebound in place."""
     existing = data.get(AGY_KEY)
     if existing is not None and not isinstance(existing, dict):
         raise ValueError(f'"{AGY_KEY}" is not an object')
@@ -1383,14 +1430,22 @@ def plan_agy_hooks(data: dict, command: str, *, install: bool):
         items = entry.get(event, [])
         if not isinstance(items, list):
             raise ValueError(f'"{AGY_KEY}.{event}" is not a list')
-        _refuse_foreign(_agy_handlers(items), command, f'"{AGY_KEY}.{event}"')
+        _refuse_foreign(_agy_handlers(items), command, f'"{AGY_KEY}.{event}"',
+                        owns=lambda h, c, _e=event: _agy_owned(h, c, _e))
     merged, changed = deepcopy(data), []
     if install:
         for event, wanted in _agy_wanted(command).items():
             items = entry.setdefault(event, [])
-            if not any(_owned(h, command) for h in _agy_handlers(items)):
+            bound = _agy_bound(command, event)
+            if any(_owned(h, bound) for h in _agy_handlers(items)):
+                continue
+            unbound = [h for h in _agy_handlers(items) if _owned(h, command)]
+            if unbound:
+                for hook in unbound:
+                    hook["command"] = bound
+            else:
                 items.append(wanted)
-                changed.append(event)
+            changed.append(event)
         if changed:
             merged[AGY_KEY] = entry
         return [e for e in AGY_EVENTS if e in changed], merged, []
@@ -1398,12 +1453,12 @@ def plan_agy_hooks(data: dict, command: str, *, install: bool):
         kept = []
         for item in entry.get(event) or []:
             if isinstance(item, dict) and isinstance(item.get("hooks"), list):
-                inner = [h for h in item["hooks"] if not _owned(h, command)]
+                inner = [h for h in item["hooks"] if not _agy_owned(h, command, event)]
                 if len(inner) != len(item["hooks"]):
                     changed.append(event)
                 if inner:
                     kept.append({**item, "hooks": inner})
-            elif _owned(item, command):
+            elif _agy_owned(item, command, event):
                 changed.append(event)
             else:
                 kept.append(item)
@@ -1462,7 +1517,7 @@ def registered_user_events(runtime: str, dirs: UserDirs) -> list:
             return [e for e in CODEX_EVENTS if e in found]
         entry = data.get(AGY_KEY)
         return [e for e in AGY_EVENTS if isinstance(entry, dict)
-                and any(_owned(h, command) for h in _agy_handlers(entry.get(e) or []))]
+                and any(_agy_owned(h, command, e) for h in _agy_handlers(entry.get(e) or []))]
     except (AttributeError, TypeError):
         return None
 
@@ -2608,6 +2663,9 @@ def main(argv: list[str]) -> int:
     p.add_argument("--detector-model", help="the provider's model id (default: the provider's own default)")
     p.add_argument("--include-reply", action=argparse.BooleanOptionalAction, default=None,
                    help="send a 240-character, code-free excerpt of each assistant reply as context (default: off)")
+    p.add_argument("--probe", action="store_true",
+                   help="after enabling a provider, make one paid connectivity call with a credential the enabled "
+                        "runtimes can see (default: setup makes no network call)")
     p.add_argument("--runtimes", help="where this project runs detection: all, or a list of claude,codex,antigravity")
     p.add_argument("--claude-local-hooks", action="store_true",
                    help="register the Claude Code hooks in .claude/settings.local.json even when the plugin's hooks "
@@ -2908,7 +2966,7 @@ def install_project(args, reader):
 
     if args.dry_run:
         if explicit:
-            report_jev(lay, explicit, jev_verdict, dry_run=True, mode=mode, runtimes=runtimes_on)
+            report_jev(lay, explicit, jev_verdict, dry_run=True, mode=mode, runtimes=runtimes_on, probe=args.probe)
         elif installed_already:
             report_jev_state(lay)
         else:
@@ -3006,7 +3064,10 @@ def install_project(args, reader):
             updated = {**config, "archive_format": next_mode,
                        "components": install_manifest(lay, files, states, manifest),
                        "contract": DATA_CONTRACT,
-                       "layout": {"archive": lay.archive, "queue": lay.queue, "scripts": lay.scripts}}
+                       "layout": manifest_paths(lay)}
+            if dispatcher_contract(updated)[0] != "ok":
+                raise ValueError(f"the manifest this install would write is not one the dispatcher reads "
+                                 f"(contract {updated['contract']}, layout {updated['layout']})")
             if staging:
                 baseline, data, original, create = staging
                 verify_queue_layout(reader.read_queue(lay.root / lay.queue), reader)
@@ -3082,7 +3143,7 @@ def install_project(args, reader):
             except OSError as exc:
                 print(f"Could not exclude local state {rel} ({exc}).")
     if explicit:
-        report_jev(lay, explicit, jev_verdict, dry_run=False, mode=mode, runtimes=runtimes_on)
+        report_jev(lay, explicit, jev_verdict, dry_run=False, mode=mode, runtimes=runtimes_on, probe=args.probe)
     elif installed_already:
         report_jev_state(lay)
     else:

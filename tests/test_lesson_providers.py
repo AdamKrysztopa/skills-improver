@@ -100,6 +100,16 @@ class Registry(unittest.TestCase):
         self.assertEqual((picked.wire, picked.endpoint), ("decisions", "https://openrouter.ai/api/alpha/decisions"))
         self.assertEqual(D.resolve_plan("typesafe", {"model": "jev-1.14"}).wire, "systemone")
 
+    def test_another_providers_model_and_threshold_are_not_applied_to_this_one(self):
+        openrouter = {"provider": "openrouter", "model": "typesafe/jev-1.13", "threshold": 0.9}
+        other = D.resolve_plan("openai", openrouter)
+        self.assertEqual((other.model, other.threshold), (P.REGISTRY["openai"]["default_model"], P.DEFAULT_THRESHOLD))
+        self.assertEqual(D.resolve_plan("gemini", openrouter).model, P.REGISTRY["gemini"]["default_model"])
+        own = D.resolve_plan("openrouter", openrouter)
+        self.assertEqual((own.model, own.threshold), ("typesafe/jev-1.13", 0.9))
+        free = D.resolve_plan("openai", {"model": "gpt-x", "threshold": 0.7})
+        self.assertEqual((free.model, free.threshold), ("gpt-x", 0.7), "a config that names no provider applies to any")
+
     def test_every_wire_builds_and_reads_offline(self):
         self.assertTrue(P.self_test())
 

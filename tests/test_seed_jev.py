@@ -102,7 +102,7 @@ class SeedJevTests(unittest.TestCase):
         spent = {**DETECT.new_state(), "call_ts": [time.time() - 60] * DETECT.MAX_CALLS}
         DETECT.save_state(state_dir / DETECT.STATE_FILE, spent)
         with mock.patch.object(S, "jev_probe", REAL_PROBE):
-            rc, out = self.seed("--seed", "--jev-provider", "openrouter",
+            rc, out = self.seed("--seed", "--probe", "--jev-provider", "openrouter",
                                 env={"OPENROUTER_API_KEY": KEY, "XDG_STATE_HOME": str(xdg)})
         self.assertEqual(rc, 0, out)
         self.assertIn("used its rolling 24h allowance", out)
@@ -119,7 +119,7 @@ class SeedJevTests(unittest.TestCase):
 
         with mock.patch.object(S, "jev_probe", lambda provider, key, root: REAL_PROBE(provider, key, root)), \
                 mock.patch.object(DETECT, "call_jev", transport):
-            rc, out = self.seed("--seed", "--jev-provider", "openrouter",
+            rc, out = self.seed("--seed", "--probe", "--jev-provider", "openrouter",
                                 env={"OPENROUTER_API_KEY": KEY, "XDG_STATE_HOME": str(xdg)})
         self.assertEqual((rc, sent), (0, [KEY]), out)
         state_dir = DETECT.R.state_dir(self.root, {"XDG_STATE_HOME": str(xdg)})
@@ -136,7 +136,7 @@ class SeedJevTests(unittest.TestCase):
 
     # --- enabling ----------------------------------------------------------------
     def test_seed_with_openrouter_installs_script_and_registers_three_hooks_personally(self):
-        rc, out = self.seed("--seed", "--jev-provider", "openrouter", env={"OPENROUTER_API_KEY": KEY})
+        rc, out = self.seed("--seed", "--probe", "--jev-provider", "openrouter", env={"OPENROUTER_API_KEY": KEY})
         self.assertEqual(rc, 0, out)
         self.assertTrue((self.root / HOOK_REL).exists())
         self.assertEqual(self.registered_events(), ["PostToolUse", "PostToolUseFailure", "UserPromptSubmit"])
@@ -151,7 +151,7 @@ class SeedJevTests(unittest.TestCase):
         self.assertIn("--status --probe", out)
 
     def test_seed_from_session_and_typesafe(self):
-        rc, out = self.seed("--seed-from-session", "--jev-provider", "typesafe", env={"TYPESAFE_API_KEY": KEY})
+        rc, out = self.seed("--seed-from-session", "--probe", "--jev-provider", "typesafe", env={"TYPESAFE_API_KEY": KEY})
         self.assertEqual(rc, 0, out)
         self.assertIn('capture --entry FILE.json', out)
         self.assertEqual(json.loads((self.root / ".claude/lessons-loop.json").read_text())["archive_format"], "native")
@@ -213,7 +213,7 @@ class SeedJevTests(unittest.TestCase):
     def test_key_in_project_dotenv_is_found_and_unignored_dotenv_is_flagged(self):
         subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
         (self.root / ".env").write_text("OPENROUTER_API_KEY=%s\n" % KEY)
-        rc, out = self.seed("--seed", "--jev-provider", "openrouter")
+        rc, out = self.seed("--seed", "--probe", "--jev-provider", "openrouter")
         self.assertEqual(rc, 0, out)
         self.probe.assert_called_once_with("openrouter", KEY, self.root.resolve())
         self.assertIn(".env", out)
@@ -223,7 +223,7 @@ class SeedJevTests(unittest.TestCase):
     def test_key_in_claude_settings_env_block_counts_as_found(self):
         (self.root / ".claude").mkdir()
         (self.root / LOCAL).write_text(json.dumps({"env": {"OPENROUTER_API_KEY": KEY}}))
-        rc, out = self.seed("--seed", "--jev-provider", "openrouter")
+        rc, out = self.seed("--seed", "--probe", "--jev-provider", "openrouter")
         self.assertEqual(rc, 0, out)
         self.assertIn("found (Claude Code settings)", out)
         self.probe.assert_called_once_with("openrouter", KEY, self.root.resolve())
@@ -253,7 +253,7 @@ class SeedJevTests(unittest.TestCase):
                 shutil.rmtree(self.root)
                 self.root.mkdir()
                 self.probe.side_effect = DETECT.JevError(kind)
-                rc, out = self.seed("--seed", "--jev-provider", "openrouter", env={"OPENROUTER_API_KEY": KEY})
+                rc, out = self.seed("--seed", "--probe", "--jev-provider", "openrouter", env={"OPENROUTER_API_KEY": KEY})
                 self.assertEqual(rc, 0, out)
                 self.assertIn(phrase, out)
 

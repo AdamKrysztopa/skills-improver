@@ -180,10 +180,16 @@ def _error_object(text: str) -> dict:
 def resolve(provider: str, config: dict | None = None) -> Plan:
     """The plan for `provider` under the project's config.
 
+    The config's model and threshold belong to the provider the config names: for any other provider (a status
+    check or a probe of one the project is not switched to) they are not applied. A config that names no provider
+    applies to whichever is asked.
+
     OpenRouter keeps its existing `systemone` endpoint and `jev-1.13` model until the config names another
     model; any other model goes to the `decisions` endpoint with data collection denied.
     """
     row, config = REGISTRY[provider], config or {}
+    if config.get("provider") and config.get("provider") != provider:
+        config = {}
     model = config.get("model") if isinstance(config.get("model"), str) and config.get("model") else None
     wire, endpoint = row["wire"], row["endpoint"]
     if provider == "openrouter" and model not in (None, row["default_model"]):

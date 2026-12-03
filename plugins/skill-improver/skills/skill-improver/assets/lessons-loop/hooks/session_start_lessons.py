@@ -278,42 +278,71 @@ def handoff_text(checker: str, runtime: str) -> list[str]:
     return lines
 
 
-def option(argv: list[str], name: str) -> str:
-    for i, item in enumerate(argv):
-        if item == name and i + 1 < len(argv):
-            return argv[i + 1]
-        if item.startswith(name + "="):
-            return item.split("=", 1)[1]
-    return ""
+FLAGS = ("--runtime", "--root", "--lib", "--layout", "--scripts-rel", "--archive-rel", "--queue-rel")
 
 
-def runtime_arg(argv: list[str]) -> str:
-    found = option(argv, "--runtime")
+def parse_args(argv: list[str]) -> dict[str, list[str]]:
+    """{flag: values}. Every flag takes exactly one value and consumes it whatever it looks like, so a value that
+    spells another flag (a layout path called `--lib`) is data and never an option."""
+    found: dict[str, list[str]] = {}
+    i = 0
+    while i < len(argv):
+        name, equals, value = argv[i].partition("=")
+        if name in FLAGS:
+            if not equals:
+                i += 1
+                value = argv[i] if i < len(argv) else ""
+            found.setdefault(name, []).append(value)
+        i += 1
+    return found
+
+
+def runtime_arg(args: dict[str, list[str]]) -> str:
+    found = (args.get("--runtime") or [""])[0]
     return found if found in RUNTIMES else "claude"
 
 
-def layout_arg(argv: list[str], name: str, default: str) -> str:
-    """A project-relative path the dispatcher read from the project's manifest; anything else is refused."""
-    value = option(argv, name)
-    if not value:
-        return default
+def checked_path(name: str, value: object, root_ok: bool = False) -> str:
+    """A project-relative path the dispatcher read from the project's manifest; anything else is refused.
+    `root_ok` allows `.`, the project root itself (a scripts directory kept there)."""
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{name} must be a relative path inside the project")
+    if root_ok and value == ".":
+        return value
     parts = value.split("/")
-    if value.startswith("/") or "\\" in value or any(p in ("", ".", "..") for p in parts):
+    if value.startswith("/") or "\\" in value or "\0" in value or any(p in ("", ".", "..") for p in parts):
         raise ValueError(f"{name} must be a relative path inside the project")
     return value
 
 
-def configure(argv: list[str]) -> bool:
-    """Take the engine directories and the project's layout from the dispatcher's arguments; False when a layout
-    path would leave the project."""
+def configure(args: dict[str, list[str]]) -> bool:
+    """Take the engine directories and the project's layout from the dispatcher's arguments; False when an engine
+    directory is not absolute or a layout path would leave the project.
+
+    The engine directories are the only entries that ever reach sys.path, and they must be absolute."""
     global LIB, SCRIPTS_REL, ARCHIVE_REL, QUEUE_REL
-    LIB = [argv[i + 1] for i, item in enumerate(argv[:-1]) if item == "--lib"]
+    LIB = list(args.get("--lib", ()))
     if not LIB:
         return True
+    if not all(os.path.isabs(d) for d in LIB):
+        LIB = []
+        return False
     try:
-        SCRIPTS_REL = layout_arg(argv, "--scripts-rel", SCRIPTS_REL)
-        ARCHIVE_REL = layout_arg(argv, "--archive-rel", ARCHIVE_REL)
-        QUEUE_REL = layout_arg(argv, "--queue-rel", QUEUE_REL)
+        layout = {}
+        if args.get("--layout"):
+            layout = json.loads(args["--layout"][0])
+            if not isinstance(layout, dict):
+                raise ValueError("layout must be an object")
+        for key, flag, default in (("scripts", "--scripts-rel", SCRIPTS_REL), ("archive", "--archive-rel", ARCHIVE_REL),
+                                   ("queue", "--queue-rel", QUEUE_REL)):
+            value = layout.get(key, (args.get(flag) or [default])[0])
+            checked = checked_path(flag, value, root_ok=key == "scripts")
+            if key == "scripts":
+                SCRIPTS_REL = checked
+            elif key == "archive":
+                ARCHIVE_REL = checked
+            else:
+                QUEUE_REL = checked
     except ValueError:
         return False
     return True
@@ -321,9 +350,10 @@ def configure(argv: list[str]) -> bool:
 
 def main() -> int:
     global RUNTIME, ROOT, REFUSED
-    runtime = RUNTIME = runtime_arg(sys.argv[1:])
-    ROOT = option(sys.argv[1:], "--root")
-    REFUSED = not configure(sys.argv[1:])
+    args = parse_args(sys.argv[1:])
+    runtime = RUNTIME = runtime_arg(args)
+    ROOT = (args.get("--root") or [""])[0]
+    REFUSED = not configure(args)
     try:
         context = build_context()
     except Exception:

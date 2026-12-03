@@ -217,7 +217,7 @@ class InstallerProbe(SJ.unittest.TestCase):
         lay = S.Layout(self.root, "docs", "scripts", ".claude/hooks", ".claude/skills", "tests")
         out = io.StringIO()
         with mock.patch.dict(os.environ, {"OPENROUTER_API_KEY": KEYS["openrouter"]}), contextlib.redirect_stdout(out):
-            S.jev_report(lay, "openrouter", dry_run=False)
+            S.jev_report(lay, "openrouter", dry_run=False, probe=True)
         return out.getvalue()
 
     def test_a_refusal_from_the_probe_is_reported_not_raised(self):

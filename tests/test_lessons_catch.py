@@ -4,6 +4,7 @@ import hermetic  # noqa: F401
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -42,6 +43,22 @@ class CatchTests(unittest.TestCase):
     def enable(self):
         proc = subprocess.run([sys.executable, str(SCRIPTS / "lessons_catch.py"), "--enable"],
                               env=os.environ.copy(), capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_outside_git_the_detectors_state_and_the_catch_log_do_not_share_a_directory(self):
+        spec = importlib.util.spec_from_file_location("lessons_runtime", SCRIPTS.parent / "hooks" / "lessons_runtime.py")
+        runtime = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runtime)
+        detector = runtime.ensure_private_dir(runtime.state_dir(self.root, {"XDG_STATE_HOME": str(self.state)}))
+        self.assertNotEqual(detector, self.checkout_state)
+        config = detector / "config.json"
+        config.write_text(json.dumps({"provider": "openrouter", "runtimes": {"codex": True}}))
+        config.chmod(0o600)
+        before = config.read_text()
+        self.enable()
+        self.assertEqual(config.read_text(), before, "--enable rewrote the detector's consent")
+        self.assertTrue(self.catch.enabled(self.root))
+        proc = subprocess.run([sys.executable, str(SCRIPTS / "lessons_catch.py")], env=os.environ.copy(), capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def test_explicit_opt_in_and_verification_mode_are_checkout_local(self):

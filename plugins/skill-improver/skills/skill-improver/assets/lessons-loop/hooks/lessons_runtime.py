@@ -186,7 +186,7 @@ def repo_key(project_dir, root=None):
     layout = git_layout(here)
     if layout is None:
         root = (Path(root).resolve() if root else None) or _seeded_root(here, Path(here.anchor)) or here
-        return hashlib.sha256(os.fsencode(root)).hexdigest()[:16]
+        return hashlib.sha256(b"dir\0" + os.fsencode(root)).hexdigest()[:16]
     top, common = layout
     root = Path(root).resolve() if root else _seeded_root(here, top, _main_top(common))
     relative = root.relative_to(top).as_posix() if root else "."

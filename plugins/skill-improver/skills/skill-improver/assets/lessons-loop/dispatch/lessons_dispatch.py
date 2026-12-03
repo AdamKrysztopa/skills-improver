@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """One stable hook entry point for Codex, Antigravity and the Claude Code plugin.
 
-    python3 -I lessons_dispatch.py claude|codex|antigravity     (hook payload JSON on stdin)
+    python3 -I lessons_dispatch.py claude|codex|antigravity [Event]     (hook payload JSON on stdin)
+
+`Event` is the event the registration is for. Antigravity before 1.5.4 sends no `hookEventName`, so the
+registration says it; a payload that names its event wins.
 
 The command line registered with each tool never changes; this file may. It finds the project the
 payload belongs to, and unless that project has the Lessons Loop installed it prints nothing and exits,
@@ -38,6 +41,8 @@ SUPPORTED_CONTRACTS = (1,)
 RUNTIMES = ("claude", "codex", "antigravity")
 DETECT_EVENTS = ("UserPromptSubmit", "PostToolUse", "PostToolUseFailure", "Stop", "PreInvocation")
 START_EVENTS = ("SessionStart", "SubagentStart")
+ALL_EVENTS = DETECT_EVENTS + START_EVENTS
+EVENT_KEY = {"claude": "hook_event_name", "codex": "hook_event_name", "antigravity": "hookEventName"}
 NOTICE_EVENTS = {"claude": ("SessionStart", "SubagentStart", "UserPromptSubmit"),
                  "codex": ("SessionStart", "UserPromptSubmit"),
                  "antigravity": ("SessionStart", "PreInvocation")}
@@ -145,7 +150,7 @@ def target(runtime, payload, env):
 
 
 def event_name(runtime, payload):
-    name = payload.get("hookEventName" if runtime == "antigravity" else "hook_event_name")
+    name = payload.get(EVENT_KEY.get(runtime, "hook_event_name"))
     return name if isinstance(name, str) else ""
 
 
@@ -251,30 +256,30 @@ def _json_file(path):
     return data if isinstance(data, dict) else None
 
 
-def _manifest(bases):
-    """The manifest of the first checkout that has a readable one (a worktree lacks the untracked file), or None."""
-    for base in bases:
-        try:
-            fd = os.open(os.path.join(base, MANIFEST), os.O_RDONLY | os.O_NONBLOCK)
-        except OSError:
-            continue
-        try:
-            info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_MANIFEST:
-                continue
-            data = json.loads(os.read(fd, MAX_MANIFEST + 1).decode("utf-8", "replace"))
-        except (OSError, ValueError, RecursionError):
-            continue
-        finally:
-            os.close(fd)
-        if isinstance(data, dict):
-            return data
-    return None
+def _manifest(base):
+    """The manifest of one checkout, or None when it has no readable one."""
+    try:
+        fd = os.open(os.path.join(base, MANIFEST), os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_MANIFEST:
+            return None
+        data = json.loads(os.read(fd, MAX_MANIFEST + 1).decode("utf-8", "replace"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    finally:
+        os.close(fd)
+    return data if isinstance(data, dict) else None
 
 
-def _relative(value):
+def _relative(value, root_ok=False):
+    """A project-relative path with no `.`, `..` or empty part; `root_ok` also allows the project root itself (`.`)."""
     if not isinstance(value, str) or not value or value.startswith("/") or "\\" in value or "\0" in value:
         return None
+    if value == "." and root_ok:
+        return value
     return value if not any(p in ("", ".", "..") for p in value.split("/")) else None
 
 
@@ -288,14 +293,32 @@ def contract(manifest):
     if (isinstance(number, bool) or number not in SUPPORTED_CONTRACTS or manifest.get("archive_format") not in ("legacy", "native")
             or not isinstance(layout, dict)):
         return "unknown", None
-    found = {key: _relative(layout.get(key)) for key in ("archive", "queue", "scripts")}
+    found = {key: _relative(layout.get(key), root_ok=key == "scripts") for key in ("archive", "queue", "scripts")}
     return ("ok", found) if all(found.values()) else ("unknown", None)
+
+
+def project_contract(bases):
+    """The contract of the first checkout whose manifest this engine reads or knows it cannot read.
+
+    A tracked pre-1.6 manifest in a linked worktree says "old" about the worktree's own files only: the primary
+    checkout, upgraded since, may hold the 1.6 manifest, so an old one hands over to the next checkout.
+    """
+    state, layout = "old", None
+    for base in bases:
+        manifest = _manifest(base)
+        if manifest is None:
+            continue
+        found = contract(manifest)
+        if found[0] != "old":
+            return found
+        state, layout = found
+    return state, layout
 
 
 # --- routes that already serve an event ---------------------------------------------------------------------
 
 def _hook_entries(data):
-    """(event, matcher, command, group index, handler index) for a Claude or Codex hooks document."""
+    """(event, matcher, command, group index, handler index, group, handler) for a Claude or Codex hooks document."""
     hooks = data.get("hooks") if isinstance(data.get("hooks"), dict) else {}
     for event, groups in hooks.items():
         if not isinstance(groups, list):
@@ -307,7 +330,7 @@ def _hook_entries(data):
             matcher = group.get("matcher") if isinstance(group.get("matcher"), str) else ""
             for h, hook in enumerate(inner):
                 if isinstance(hook, dict) and isinstance(hook.get("command"), str):
-                    yield event, matcher, hook["command"], g, h
+                    yield event, matcher, hook["command"], g, h, group, hook
 
 
 def _agy_entries(data):
@@ -355,31 +378,81 @@ def _snake(event):
     return re.sub(r"(?<!^)(?=[A-Z])", "_", event).lower()
 
 
-def _codex_trusted(config_toml, path, event, group, handler):
-    """Whether Codex has a trusted record for this entry: a `[hooks.state."<file>:<event>:<group>:<handler>"]`
-    table in its config.toml that holds a `trusted_hash` and does not switch the entry off.
+MATCHER_EVENTS = ("PreToolUse", "PermissionRequest", "PostToolUse", "SessionStart", "SessionEnd", "SubagentStart",
+                  "SubagentStop", "PreCompact", "PostCompact")
+CONTEXT_LIMIT_EVENTS = ("PreToolUse", "PostToolUse", "SessionStart", "UserPromptSubmit", "SubagentStart")
+DEFAULT_CONTEXT_LIMIT = 2500
 
-    Codex 0.172.0 writes the file's real path, the event in snake case and the two indices. The hash itself is not
-    compared (its recipe is Codex's), so an entry edited after it was trusted still counts until Codex says otherwise."""
+
+def _codex_hash(event, group, hook):
+    """The hash Codex 0.172 computes for a command handler's current declaration (`currentHash` in its
+    `hooks/list`): SHA-256 of the sorted-key JSON of the event and the handler as Codex normalizes them, or None
+    for a declaration this does not model (the entry is then not taken to be trusted).
+
+    Checked against Codex itself: a hooks.json entry's `currentHash` equals this for a SessionStart entry with a
+    matcher and a status message and for a UserPromptSubmit entry with a timeout."""
+    if sys.platform == "win32" or hook.get("type") != "command":
+        return None
+    timeout = hook.get("timeout", 600)
+    runs_async = hook.get("async", False)
+    status = hook.get("statusMessage")
+    limit = hook.get("additionalContextLimit")
+    if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout < 0 or not isinstance(runs_async, bool) \
+            or not (status is None or isinstance(status, str)):
+        return None
+    handler = {"type": "command", "command": hook["command"], "timeout": max(timeout, 1), "async": runs_async}
+    if status is not None:
+        handler["statusMessage"] = status
+    if event in CONTEXT_LIMIT_EVENTS and limit is not None:
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+            return None
+        if limit != DEFAULT_CONTEXT_LIMIT:
+            handler["additionalContextLimit"] = limit
+    identity = {"event_name": _snake(event), "hooks": [handler]}
+    matcher = group.get("matcher")
+    if event in MATCHER_EVENTS and matcher is not None:
+        if not isinstance(matcher, str):
+            return None
+        identity["matcher"] = matcher
+    text = json.dumps(identity, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _codex_trusted(config_toml, path, event, group, handler, current):
+    """Whether Codex runs this entry as it is declared now: its config.toml holds a
+    `[hooks.state."<file>:<event>:<group>:<handler>"]` record whose `trusted_hash` is the entry's current hash,
+    and the record does not switch the entry off.
+
+    Codex 0.172.0 writes the file's real path, the event in snake case and the two indices. An entry edited after
+    it was trusted has another hash and Codex skips it as modified, so it serves nothing; an entry whose current
+    hash is unknown (`current` is None) is not taken to be trusted either."""
+    if not current:
+        return False
     try:
         with open(config_toml, encoding="utf-8", errors="replace") as handle:
             text = handle.read(MAX_TOML)
     except OSError:
         return False
     suffix = f":{_snake(event)}:{group}:{handler}"
+    wanted = re.compile(r"trusted_hash\s*=\s*(?:\"([^\"]*)\"|'([^']*)')")
     for file in {path, os.path.realpath(path)}:
         key = file + suffix
         start = text.find(key)
         while start >= 0:
+            if text[start + len(key):start + len(key) + 1] not in ('"', "'"):
+                start = text.find(key, start + 1)
+                continue
             begin = text.rfind("\n", 0, start) + 1
             end = text.find("\n", start)
             end = len(text) if end < 0 else end
             if text[begin:end].lstrip().startswith("["):
                 nxt = re.search(r"\n\s*\[", text[end:])
                 block = text[end:end + nxt.start()] if nxt else text[end:]
-                if "trusted_hash" in block and not re.search(r"^\s*enabled\s*=\s*false\b", block, re.M):
-                    return True
-            elif "trusted_hash" in text[begin:end] and not re.search(r"enabled\s*=\s*false\b", text[begin:end]):
+            else:
+                block = text[begin:end]
+            found = wanted.search(block)
+            if found and (found.group(1) or found.group(2)) == current \
+                    and not re.search(r"(?:^|[\s,{])enabled\s*=\s*false\b", block, re.M):
                 return True
             start = text.find(key, start + 1)
     return False
@@ -406,7 +479,7 @@ def active_route(runtime, event, payload, root, bases, env, markers):
     if runtime == "claude":
         for name in ("settings.json", "settings.local.json"):
             data = _json_file(os.path.join(root, ".claude", name))
-            for ev, matcher, command, _, _ in (_hook_entries(data) if data else ()):
+            for ev, matcher, command, *_ in (_hook_entries(data) if data else ()):
                 if ev == event and runs(command, markers) and _covers(matcher, runtime, event, payload):
                     return True
         return False
@@ -416,9 +489,9 @@ def active_route(runtime, event, payload, root, bases, env, markers):
         for path, wanted in ((os.path.join(root, ".codex", "hooks.json"), markers),
                              (os.path.join(codex_home, "hooks.json"), shared)):
             data = _json_file(path) if wanted else None
-            for ev, matcher, command, g, h in (_hook_entries(data) if data else ()):
+            for ev, matcher, command, g, h, group, hook in (_hook_entries(data) if data else ()):
                 if ev == event and runs(command, wanted) and _covers(matcher, runtime, event, payload) \
-                        and _codex_trusted(toml, path, ev, g, h):
+                        and _codex_trusted(toml, path, ev, g, h, _codex_hash(ev, group, hook)):
                     return True
         return False
     for path, wanted in ((os.path.join(root, ".agents", "hooks.json"), markers),
@@ -550,30 +623,39 @@ def _run(script, args, raw, env):
     return proc.stdout if proc.returncode == 0 and proc.stdout.strip() else None
 
 
-def dispatch(runtime, raw, env=None, now=None, engine=None):
+def dispatch(runtime, raw, env=None, now=None, engine=None, bound=""):
     """The bytes to print for this hook payload, or None for no output. Never raises.
 
     `engine` names the engine directories outright (tests); by default they are the ones beside this file.
+    `bound` is the event name the registration itself carries, used when the payload names none.
     """
     env = os.environ if env is None else env
     try:
         return _dispatch(runtime, raw, env, time.time() if now is None else now,
-                         engine_dirs() if engine is None else list(engine))
+                         engine_dirs() if engine is None else list(engine), bound)
     except Exception:
         try:
             payload = json.loads(raw)
-            return quiet(runtime, event_name(runtime, payload))
+            return quiet(runtime, event_name(runtime, payload) or bound_event(bound))
         except Exception:
-            return quiet(runtime, "")
+            return quiet(runtime, bound_event(bound))
 
 
-def _dispatch(runtime, raw, env, now, engine):
+def bound_event(bound):
+    return bound if bound in ALL_EVENTS else ""
+
+
+def _dispatch(runtime, raw, env, now, engine, bound=""):
     if runtime not in RUNTIMES:
         return None
     payload = json.loads(raw)
     if not isinstance(payload, dict):
-        return quiet(runtime, "")
+        return quiet(runtime, bound_event(bound))
     event = event_name(runtime, payload)
+    if not event and bound_event(bound):
+        event = bound
+        payload[EVENT_KEY[runtime]] = event
+        raw = json.dumps(payload).encode("utf-8")
     kind = "detect" if event in DETECT_EVENTS else "start" if event in START_EVENTS else None
     if kind is None:
         return quiet(runtime, event)
@@ -582,7 +664,7 @@ def _dispatch(runtime, raw, env, now, engine):
     if found is None:
         return quiet(runtime, event)
     root, bases = found
-    state, layout = contract(_manifest(bases))
+    state, layout = project_contract(bases)
     module = _runtime_module(engine) if _engine_trusted(engine) else None
     config = _config(module, root, env) if module else None
     if state != "ok":
@@ -603,8 +685,8 @@ def _dispatch(runtime, raw, env, now, engine):
         return quiet(runtime, event)
     args = ["--runtime", "subagent" if event == "SubagentStart" else runtime]
     if kind == "start":
-        args += ["--root", root, *[a for d in engine for a in ("--lib", d)], "--scripts-rel", layout["scripts"],
-                 "--archive-rel", layout["archive"], "--queue-rel", layout["queue"]]
+        args += ["--root", root, *[a for d in engine for a in ("--lib", d)],
+                 "--layout=" + json.dumps(layout, sort_keys=True)]
     child = {k: v for k, v in env.items() if not k.startswith("PYTHON")}
     if runtime != "claude":
         child.pop("CLAUDE_PROJECT_DIR", None)
@@ -650,7 +732,7 @@ def main(argv):
         raw = sys.stdin.buffer.read(MAX_PAYLOAD)
     except (OSError, ValueError):
         raw = b""
-    out = dispatch(runtime, raw)
+    out = dispatch(runtime, raw, bound=argv[2] if len(argv) > 2 else "")
     if out:
         sys.stdout.buffer.write(out)
         sys.stdout.buffer.flush()

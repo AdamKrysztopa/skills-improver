@@ -257,7 +257,7 @@ model each provider would use, and changes nothing.
 python3 <skill-dir>/scripts/seed_lessons.py --dry-run --root <project>     # per-runtime table: now -> proposed
 python3 <skill-dir>/scripts/seed_lessons.py --upgrade --root <project> \
   --detector-provider openrouter|typesafe|openai|gemini|off \
-  [--detector-model ID] [--include-reply] [--runtimes claude,codex,antigravity]
+  [--detector-model ID] [--include-reply] [--runtimes claude,codex,antigravity] [--probe]
 python3 <skill-dir>/scripts/seed_lessons.py --list-models                  # OpenRouter's decision models and prices
 python3 .claude/hooks/lesson_detect.py --status [--probe]                   # run from the project root
 ```

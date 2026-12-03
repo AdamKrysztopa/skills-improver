@@ -73,7 +73,8 @@ class RealInstall(MigrationBase):
         codex.mkdir(parents=True, exist_ok=True)
         key = f"{os.path.realpath(hooks_file)}:{DETECT.re.sub('(?<!^)(?=[A-Z])', '_', event).lower()}:{group}:{handler}"
         with open(codex / "config.toml", "a", encoding="utf-8") as handle:
-            handle.write(f'[hooks.state."{key}"]\ntrusted_hash = "sha256:0"\n')
+            entry = json.loads(Path(hooks_file).read_text())["hooks"][event][group]
+            handle.write(f'[hooks.state."{key}"]\ntrusted_hash = "{D._codex_hash(event, entry, entry["hooks"][handler])}"\n')
 
 
 PROMPT = {"hook_event_name": "UserPromptSubmit", "session_id": "t3", "prompt": "no, that is wrong again, please check it"}
@@ -214,6 +215,35 @@ class RustyPptx(RealInstall):
         self.assertEqual(rc, 0, out)
         self.assertFalse((self.root / "tests/lessons_loop").exists(), "no second copy of the loop's tests")
         self.assertTrue((self.root / "scripts/lessons_loop_tests/test_lessons_loop.py").is_file())
+
+
+class TrackedManifest(RealInstall):
+    """A 1.5.1 project that committed `.claude/lessons-loop.json` (as the docs say to), with linked worktrees made
+    before the primary checkout was upgraded to 1.6."""
+
+    def setUp(self):
+        super().setUp()
+        self.make_old_project("--seed", "--jev-provider", "openrouter")
+        self.commit_tracked(LOCAL, ".claude/lessons-merge")
+        self.worktree = self.home.parent / "t3-tracked"
+        self.git("worktree", "add", "-q", "-b", "t3/tracked", str(self.worktree))
+
+    def test_the_worktrees_committed_1_5_1_manifest_does_not_hide_the_primarys_1_6_one(self):
+        self.assertTrue((self.worktree / ".claude/lessons-loop.json").is_file(), "the fixture commits the manifest")
+        self.assertNotIn("contract", json.loads((self.worktree / ".claude/lessons-loop.json").read_text()))
+        with self.tools("claude", "codex", "antigravity"):
+            rc, out = self.run_installer("--upgrade", "--runtimes", "all", "--user-hooks")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(json.loads((self.root / ".claude/lessons-loop.json").read_text())["contract"], 1)
+        self.assertNotIn("contract", json.loads((self.worktree / ".claude/lessons-loop.json").read_text()))
+        for runtime, payload in (("claude", PROMPT), ("codex", PROMPT),
+                                 ("antigravity", {"hookEventName": "PreInvocation", "conversationId": "t3",
+                                                  "lastUserInput": "no, wrong again, please check it"})):
+            out = self.dispatch(runtime, payload, self.worktree)
+            self.assertIsNotNone(out, runtime)
+            self.assertNotIn("from before 1.6", json.dumps(out), runtime)
+        out = self.dispatch("codex", {"hook_event_name": "SessionStart", "session_id": "t3"}, self.worktree)
+        self.assertNotIn("from before 1.6", json.dumps(out))
 
 
 class PhysEduProj(RealInstall):

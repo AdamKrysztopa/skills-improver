@@ -389,9 +389,10 @@ class SessionStart(Project):
         self.configure()
         for runtime in ("claude", "codex", "antigravity"):
             out = self.start(runtime)
-            self.assertEqual(out["argv"], ["--runtime", runtime, "--root", str(self.root), "--lib", str(self.engine),
-                                           "--scripts-rel", "tools", "--archive-rel", "notes/ARCHIVE.md",
-                                           "--queue-rel", "notes/queue.md"])
+            self.assertEqual(out["argv"][:6], ["--runtime", runtime, "--root", str(self.root), "--lib", str(self.engine)])
+            self.assertEqual(json.loads(out["argv"][6][len("--layout="):]),
+                             {"scripts": "tools", "archive": "notes/ARCHIVE.md", "queue": "notes/queue.md"})
+            self.assertEqual(len(out["argv"]), 7)
         self.assertEqual(self.start("claude", "SubagentStart")["argv"][:2], ["--runtime", "subagent"])
 
     def test_a_project_that_registers_the_session_start_hook_itself_is_not_injected_twice_by_the_plugin(self):
@@ -681,11 +682,15 @@ class Deference(Project):
         group = {"hooks": [{"type": "command", "command": command}], **({"matcher": matcher} if matcher is not None else {})}
         (self.root / ".claude" / "settings.local.json").write_text(json.dumps({"hooks": {event: [group]}}))
 
-    def codex_trust(self, path, event, group=0, handler=0, *, trusted=True, enabled=True):
+    def codex_trust(self, path, event, group=0, handler=0, *, trusted=True, enabled=True, hash=None):
+        """What Codex writes to config.toml when the owner trusts the entry as it is declared in `path` right now."""
         codex = Path(self.env["CODEX_HOME"])
         codex.mkdir(parents=True, exist_ok=True)
         key = f"{path}:{R_snake(event)}:{group}:{handler}"
-        body = (f'[hooks.state."{key}"]\n' + ('trusted_hash = "sha256:abc"\n' if trusted else "") +
+        if hash is None:
+            entry = json.loads(Path(path).read_text())["hooks"].get(event, [])
+            hash = D._codex_hash(event, entry[group], entry[group]["hooks"][handler]) if group < len(entry) else "sha256:none"
+        body = (f'[hooks.state."{key}"]\n' + (f'trusted_hash = "{hash}"\n' if trusted else "") +
                 ("" if enabled else "enabled = false\n"))
         with open(codex / "config.toml", "a", encoding="utf-8") as handle:
             handle.write("[other]\nx = 1\n\n" + body + "\n[after]\ny = 2\n")
@@ -727,7 +732,7 @@ class Deference(Project):
         codex = self.root / ".codex"
         codex.mkdir()
         hooks = codex / "hooks.json"
-        hooks.write_text(json.dumps({"hooks": {"UserPromptSubmit": [{"hooks": [{"command": self.DETECT_CMD}]}]}}))
+        hooks.write_text(json.dumps({"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": self.DETECT_CMD}]}]}}))
         self.assertEqual(self.run_dispatch("codex", PROMPT["codex"])["argv"], ["--runtime", "codex"],
                          "Codex has not trusted that entry, so it does not run: the dispatcher serves the event")
         self.codex_trust(hooks, "UserPromptSubmit")
@@ -741,7 +746,7 @@ class Deference(Project):
         codex = self.root / ".codex"
         codex.mkdir()
         hooks = codex / "hooks.json"
-        hooks.write_text(json.dumps({"hooks": {"UserPromptSubmit": [{"hooks": [{"command": self.DETECT_CMD}]}]}}))
+        hooks.write_text(json.dumps({"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": self.DETECT_CMD}]}]}}))
         self.codex_trust(hooks, "UserPromptSubmit", trusted=False)
         self.assertIsNotNone(self.run_dispatch("codex", PROMPT["codex"]))
         self.codex_trust(hooks, "UserPromptSubmit", enabled=False)
@@ -757,8 +762,9 @@ class Deference(Project):
         codex.mkdir(parents=True)
         hooks = codex / "hooks.json"
         hooks.write_text(json.dumps({"hooks": {"SessionStart": [
-            {"hooks": [{"command": "bash other.sh"}]},
-            {"hooks": [{"command": "true"}, {"command": 'python3 "$root/.claude/hooks/lessons_for_agents.py" codex'}]}]}}))
+            {"hooks": [{"type": "command", "command": "bash other.sh"}]},
+            {"hooks": [{"type": "command", "command": "true"},
+                       {"type": "command", "command": 'python3 "$root/.claude/hooks/lessons_for_agents.py" codex'}]}]}}))
         self.assertEqual(self.start("codex")["stub"], "start")
         self.codex_trust(hooks, "SessionStart", group=1, handler=1)
         self.assertIsNone(self.start("codex"))
@@ -771,7 +777,7 @@ class Deference(Project):
         codex.mkdir()
         hooks = codex / "hooks.json"
         hooks.write_text(json.dumps({"hooks": {"SessionStart": [{"hooks": [{
-            "command": 'python3 "$(git rev-parse --show-toplevel)/.claude/hooks/lessons_for_agents.py" codex'}]}]}}))
+            "type": "command", "command": 'python3 "$(git rev-parse --show-toplevel)/.claude/hooks/lessons_for_agents.py" codex'}]}]}}))
         self.assertEqual(self.start("codex")["stub"], "start")
         self.codex_trust(hooks, "SessionStart")
         self.assertIsNone(self.start("codex"))
@@ -924,6 +930,176 @@ class Check(Project):
     def test_the_engine_and_the_dispatcher_agree_on_the_version(self):
         self.assertEqual(D.ENGINE_VERSION, R.ENGINE_VERSION)
         self.assertEqual(set(R.ENGINE_FILES) - {"lessons_dispatch.py"}, set(__import__("lessons_env").ENGINE_SOURCES))
+
+
+class FinalReview(Project):
+    """Fixes from the final review of 1.6.0."""
+
+    def test_a_layout_value_that_spells_a_flag_never_puts_a_checkout_directory_on_the_import_path(self):
+        engine = engine_copy(self.tmp / "real-engine")
+        (engine / "lessons_catch.py").unlink()
+        write_manifest(self.root, archive="--lib", queue="notes/queue.md", scripts="scripts", archive_format="legacy")
+        (self.root / "--lib").write_text("# Lessons — archive\n\n## Applied\n")
+        (self.root / "notes").mkdir()
+        (self.root / "notes" / "queue.md").write_text("# Lessons — queue\n\n## Open\n\n### A cache key without the mtime\n")
+        marker = self.tmp / "checkout-code-ran"
+        planted = self.root / "--queue-rel"
+        planted.mkdir()
+        (planted / "lessons_catch.py").write_text(f"import pathlib\npathlib.Path({str(marker)!r}).write_text('ran')\n")
+        self.configure()
+        raw = json.dumps({"hook_event_name": "SessionStart", "session_id": "s", "cwd": str(self.root)}).encode()
+        before = os.getcwd()
+        os.chdir(self.root)
+        self.addCleanup(os.chdir, before)
+        D.dispatch("codex", raw, env=self.env, engine=[engine])
+        self.assertFalse(marker.exists(), "a directory of the checkout was imported from")
+
+    def test_the_dispatcher_hands_the_layout_over_as_one_structured_argument(self):
+        self.install(archive="--lib", queue="notes/queue.md", scripts="tools")
+        self.configure()
+        argv = self.start("codex")["argv"]
+        layouts = [a for a in argv if a.startswith("--layout=")]
+        self.assertEqual(len(layouts), 1)
+        self.assertEqual(json.loads(layouts[0][len("--layout="):]),
+                         {"archive": "--lib", "queue": "notes/queue.md", "scripts": "tools"})
+        self.assertEqual([a for a in argv if a == "--lib"], ["--lib"])
+
+    def test_session_start_takes_only_absolute_engine_directories(self):
+        spec = importlib.util.spec_from_file_location("sst", ASSETS / "hooks" / "session_start_lessons.py")
+        sst = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sst)
+        self.assertFalse(sst.configure(sst.parse_args(["--lib", "relative/dir"])))
+        self.assertEqual(sst.LIB, [])
+        self.assertTrue(sst.configure(sst.parse_args(["--lib", "/abs/engine", "--layout=" + json.dumps(
+            {"archive": "--lib", "queue": "--layout=x", "scripts": "s"})])))
+        self.assertEqual((sst.LIB, sst.ARCHIVE_REL, sst.QUEUE_REL), (["/abs/engine"], "--lib", "--layout=x"))
+
+    def test_a_worktree_with_a_tracked_pre_1_6_manifest_is_served_from_the_primary_checkouts_1_6_one(self):
+        self.install(archive="notes/ARCHIVE.md", queue="notes/queue.md", scripts="tools")
+        self.configure(provider="openrouter")
+        wt = git_worktree(self.root, self.tmp / "wt")
+        write_manifest(wt, contract=None)
+        (wt / ".claude" / "hooks").mkdir(parents=True)
+        (wt / ".claude" / "hooks" / "lesson_detect.py").write_text("# 1.5.1\n")
+        self.assertEqual(self.run_dispatch("codex", PROMPT["codex"], cwd=wt)["stub"], "detect")
+        argv = self.start("codex", cwd=wt)["argv"]
+        self.assertEqual(json.loads(argv[-1][len("--layout="):])["archive"], "notes/ARCHIVE.md")
+
+    def test_an_old_manifest_in_both_checkouts_still_gets_the_notice_and_an_unknown_one_stops_the_search(self):
+        write_manifest(self.root, contract=None)
+        self.configure(provider="openrouter")
+        wt = git_worktree(self.root, self.tmp / "wt")
+        write_manifest(wt, contract=None)
+        self.assertIn("from before 1.6", self.run_dispatch("codex", PROMPT["codex"], cwd=wt)["hookSpecificOutput"]["additionalContext"])
+        self.assertEqual(D.project_contract([str(wt), str(self.root)])[0], "old")
+        write_manifest(self.root)
+        write_manifest(wt, contract=7)
+        self.assertEqual(D.project_contract([str(wt), str(self.root)])[0], "unknown")
+        write_manifest(wt, contract=None)
+        self.assertEqual(D.project_contract([str(wt), str(self.root)])[0], "ok")
+
+    def test_a_modified_legacy_codex_entry_does_not_hold_the_global_hook_back(self):
+        self.install()
+        self.configure(provider="openrouter")
+        codex = self.root / ".codex"
+        codex.mkdir()
+        hooks = codex / "hooks.json"
+        write = lambda timeout: hooks.write_text(json.dumps({"hooks": {"UserPromptSubmit": [{"hooks": [  # noqa: E731
+            {"type": "command", "command": Deference.DETECT_CMD, "timeout": timeout}]}]}}))
+        write(5)
+        Deference.codex_trust(self, hooks, "UserPromptSubmit")
+        self.assertIsNone(self.run_dispatch("codex", PROMPT["codex"]), "trusted as declared: Codex runs it")
+        write(7)
+        self.assertEqual(self.run_dispatch("codex", PROMPT["codex"])["stub"], "detect",
+                         "edited after it was trusted, Codex skips it as modified, so the global route serves")
+
+    def test_a_trust_record_whose_hash_is_not_the_current_one_never_defers(self):
+        self.install()
+        self.configure(provider="openrouter")
+        codex = self.root / ".codex"
+        codex.mkdir()
+        hooks = codex / "hooks.json"
+        hooks.write_text(json.dumps({"hooks": {"UserPromptSubmit": [{"hooks": [
+            {"type": "command", "command": Deference.DETECT_CMD}]}]}}))
+        Deference.codex_trust(self, hooks, "UserPromptSubmit", hash="sha256:" + "0" * 64)
+        self.assertEqual(self.run_dispatch("codex", PROMPT["codex"])["stub"], "detect")
+
+    @unittest.skipUnless(shutil.which("codex"), "needs the codex binary (offline, in a temporary CODEX_HOME)")
+    def test_the_declaration_hash_is_the_one_codex_itself_reports(self):
+        home = self.tmp / "codex-home"
+        home.mkdir()
+        entries = {"SessionStart": [{"matcher": "startup|resume", "hooks": [
+            {"type": "command", "command": "python3 x.py", "statusMessage": "hi"}]}],
+            "UserPromptSubmit": [{"matcher": "ignored", "hooks": [{"type": "command", "command": "a b", "timeout": 6}]}],
+            "PostToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "c", "timeout": 0, "async": True,
+                                                            "additionalContextLimit": 100}]}]}
+        (home / "hooks.json").write_text(json.dumps({"hooks": entries}))
+        proc = subprocess.Popen(["codex", "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                env={**os.environ, "CODEX_HOME": str(home), "HOME": str(self.tmp)}, text=True, cwd=str(self.tmp))
+
+        def stop():
+            proc.kill()
+            proc.wait()
+            proc.stdin.close()
+            proc.stdout.close()
+        self.addCleanup(stop)
+
+        def ask(number, method, params):
+            proc.stdin.write(json.dumps({"id": number, "method": method, "params": params}) + "\n")
+            proc.stdin.flush()
+            while True:
+                line = proc.stdout.readline()
+                if not line:
+                    return None
+                reply = json.loads(line)
+                if reply.get("id") == number:
+                    return reply
+
+        ask(1, "initialize", {"clientInfo": {"name": "t", "version": "0"}})
+        reply = ask(2, "hooks/list", {"cwds": [str(self.tmp)]})
+        listed = {h["eventName"]: h for h in reply["result"]["data"][0]["hooks"]}
+        for event, groups in entries.items():
+            hook = listed[event[0].lower() + event[1:]]
+            self.assertEqual(D._codex_hash(event, groups[0], groups[0]["hooks"][0]), hook["currentHash"], event)
+
+
+class AntigravityBeforeEventNames(Project):
+    """Antigravity CLI before 1.5.4 sends no hookEventName; the registration says which event it is."""
+
+    BARE = {"conversationId": "s1", "lastUserInput": "no, wrong again, please check it"}
+
+    def test_a_payload_without_the_event_name_is_routed_by_the_event_the_registration_is_bound_to(self):
+        self.install()
+        self.configure(provider="openrouter")
+        raw = json.dumps({**self.BARE, "cwd": str(self.root)}).encode()
+        out = D.dispatch("antigravity", raw, env=self.env, engine=[self.engine], bound="PreInvocation")
+        report = unwrap(json.loads(out))
+        self.assertEqual(report["stub"], "detect")
+        self.assertEqual(report["stdin"]["hookEventName"], "PreInvocation", "the engine child reads the name from the payload")
+        start = D.dispatch("antigravity", json.dumps({"conversationId": "s1", "cwd": str(self.root)}).encode(),
+                           env=self.env, engine=[self.engine], bound="SessionStart")
+        self.assertEqual(unwrap(json.loads(start))["stub"], "start")
+
+    def test_an_event_name_in_the_payload_wins_and_an_unknown_binding_is_ignored(self):
+        self.install()
+        self.configure(provider="openrouter")
+        raw = json.dumps({**PROMPT["antigravity"], "cwd": str(self.root)}).encode()
+        self.assertEqual(unwrap(json.loads(D.dispatch("antigravity", raw, env=self.env, engine=[self.engine],
+                                                      bound="SessionStart")))["stub"], "detect")
+        bare = json.dumps({**self.BARE, "cwd": str(self.root)}).encode()
+        self.assertEqual(json.loads(D.dispatch("antigravity", bare, env=self.env, engine=[self.engine], bound="Nonsense")), {})
+
+    def test_the_command_line_binding_reaches_the_dispatcher(self):
+        self.install()
+        self.configure(provider="openrouter")
+        engine = engine_copy(self.tmp / "dispatcher" / "lib" / D.ENGINE_VERSION, lesson_detect=DETECT_STUB,
+                             session_start_lessons=START_STUB)
+        shutil.copy(DISPATCH, self.tmp / "dispatcher" / "lessons_dispatch.py")
+        proc = subprocess.run([sys.executable, "-I", str(self.tmp / "dispatcher" / "lessons_dispatch.py"), "antigravity",
+                               "PreInvocation"], input=json.dumps({**self.BARE, "cwd": str(self.root)}).encode(),
+                              capture_output=True, env=self.env)
+        self.assertEqual(unwrap(json.loads(proc.stdout))["stub"], "detect", proc.stderr)
+        self.assertTrue(engine.is_dir())
 
 
 class Registration(unittest.TestCase):

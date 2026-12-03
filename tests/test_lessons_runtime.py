@@ -7,6 +7,7 @@ published hook documentation; no recording of a live session of either exists he
 
 from __future__ import annotations
 
+import hermetic  # noqa: F401
 import importlib.util
 import json
 import os

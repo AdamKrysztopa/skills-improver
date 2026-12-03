@@ -89,13 +89,13 @@ JEV_NOT_SENT = {
 }
 LOCAL_SETTINGS = ".claude/settings.local.json"
 FORMAT_NAME = "lessons-loop.json"
-USER_CLAUDE_DIR = Path.home() / ".claude"
+USER_CLAUDE_DIR = None
 
 
 def claude_dir() -> Path:
     """Claude Code's profile: `CLAUDE_CONFIG_DIR` when it names an absolute path, else ~/.claude."""
     value = os.environ.get("CLAUDE_CONFIG_DIR") or ""
-    return Path(value) if os.path.isabs(value) else USER_CLAUDE_DIR
+    return Path(value) if os.path.isabs(value) else USER_CLAUDE_DIR or Path.home() / ".claude"
 
 HOOK_COMMENT = (
     "Injects the applied lessons archive into every session. A process improvement "

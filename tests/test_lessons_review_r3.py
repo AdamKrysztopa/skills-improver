@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hermetic  # noqa: F401
 import json
 from pathlib import Path
 import subprocess

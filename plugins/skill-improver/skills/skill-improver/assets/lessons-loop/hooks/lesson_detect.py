@@ -113,8 +113,7 @@ RUNTIME_NAMES = ("claude", "codex", "antigravity")
 EVAL_ENV = "SKILL_IMPROVER_JEV_EVAL"
 EVENTS = (("PostToolUse", "Bash|Edit|Write|MultiEdit"), ("PostToolUseFailure", None), ("UserPromptSubmit", None))
 PROJECT_SETTINGS = (".claude/settings.json", ".claude/settings.local.json")
-_DEFAULT_USER_SETTINGS = Path.home() / ".claude" / "settings.json"
-USER_SETTINGS = _DEFAULT_USER_SETTINGS
+USER_SETTINGS = None
 CAPTURE_COMMAND = "python3 scripts/lessons_graph.py capture --entry -"
 SKILL_PATH = ".claude/skills/lessons/SKILL.md"
 FAKE_ENV = "SKILL_IMPROVER_JEV_FAKE_SCORE"
@@ -566,7 +565,7 @@ def claude_config_dir(env: dict | None = None) -> Path:
 def settings_env(project_dir: Path, user_settings: Path | None = None) -> dict:
     """The `env` blocks Claude Code exports to hooks: user, project, then personal project settings."""
     merged: dict = {}
-    user = USER_SETTINGS if USER_SETTINGS != _DEFAULT_USER_SETTINGS else claude_config_dir() / "settings.json"
+    user = USER_SETTINGS or claude_config_dir() / "settings.json"
     for path in (user_settings or user, *(Path(project_dir) / rel for rel in PROJECT_SETTINGS)):
         try:
             block = json.loads(path.read_text(encoding="utf-8")).get("env", {})

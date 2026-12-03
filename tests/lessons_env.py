@@ -3,6 +3,7 @@ and the installer sees exactly the tools a test names as installed. Not a test m
 
 from __future__ import annotations
 
+import hermetic  # noqa: F401
 import os
 from pathlib import Path
 import tempfile

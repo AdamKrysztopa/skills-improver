@@ -6,6 +6,7 @@ repository supplies data, never code, so none of these tests lets a file of the 
 
 from __future__ import annotations
 
+import hermetic  # noqa: F401
 import importlib.util
 import json
 import os

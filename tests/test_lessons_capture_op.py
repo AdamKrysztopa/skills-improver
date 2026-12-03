@@ -1,5 +1,6 @@
 """Capture identity (`--op-id`, exact pending duplicates) and the drain closure check (`verify-drain`)."""
 
+import hermetic  # noqa: F401
 import json
 import os
 from pathlib import Path

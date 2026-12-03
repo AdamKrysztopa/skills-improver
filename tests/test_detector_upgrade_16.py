@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hermetic  # noqa: F401
 import importlib.util
 import subprocess
 import tempfile

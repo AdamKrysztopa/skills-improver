@@ -8,6 +8,7 @@ request and response shapes are from vendor documentation and are confirmed here
 
 from __future__ import annotations
 
+import hermetic  # noqa: F401
 import importlib.util
 import os
 from pathlib import Path

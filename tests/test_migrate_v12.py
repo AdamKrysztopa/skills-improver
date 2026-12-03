@@ -8,6 +8,7 @@ byte-for-byte snapshot of commit 6f19174), not by hand-writing what it would hav
 
 from __future__ import annotations
 
+import hermetic  # noqa: F401
 import argparse
 import contextlib
 import hashlib

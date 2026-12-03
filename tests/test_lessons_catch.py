@@ -1,5 +1,6 @@
 """Tests for the public check recorder and its checkout-local state."""
 
+import hermetic  # noqa: F401
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import hashlib

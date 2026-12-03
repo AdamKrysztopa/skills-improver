@@ -8,6 +8,7 @@ SubagentStart, a global Antigravity `project-lessons` set) wrapping the generate
 
 from __future__ import annotations
 
+import hermetic  # noqa: F401
 import importlib.util
 import json
 import os

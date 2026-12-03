@@ -1,5 +1,6 @@
 """Upgrade projects seeded by the v1.4.2 installer from commit 3182621."""
 
+import hermetic  # noqa: F401
 import json
 from pathlib import Path
 import stat

@@ -13,6 +13,7 @@ Each class reproduces a defect found upgrading a real project from v1.4.1:
 
 from __future__ import annotations
 
+import hermetic  # noqa: F401
 import argparse
 import contextlib
 import importlib.util

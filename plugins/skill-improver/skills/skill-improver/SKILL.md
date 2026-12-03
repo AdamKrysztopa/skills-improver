@@ -220,8 +220,18 @@ unrelated hook or setting alone, rolls itself back if its own checks fail, and i
 
 ```bash
 python3 <skill-dir>/scripts/seed_lessons.py --upgrade --root <project>                         # Jev untouched
-python3 <skill-dir>/scripts/seed_lessons.py --upgrade --jev-provider openrouter|typesafe|off --root <project>
+python3 <skill-dir>/scripts/seed_lessons.py --upgrade --detector-provider openrouter|typesafe|openai|gemini|off --root <project>
 ```
+
+`--dry-run` also prints a per-runtime table (Claude Code, Codex, Antigravity: available, registered, trust,
+visible key names, duplicate registrations with their removal step). With the plugin active the Claude Code
+hooks come from the plugin; `--claude-local-hooks` registers them in `.claude/settings.local.json` instead.
+Codex needs one trust step: tell the user to open `/hooks` and trust the lessons-loop hooks. `--no-user-hooks`
+leaves `~/.codex/hooks.json` and `~/.gemini/config/hooks.json` alone. Codex, Antigravity and the plugin run
+only the engine the installer copied to `~/.local/share/skill-improver/lib/<version>/` (or the plugin's own
+copy); the repository supplies data, so edits to its `.claude/hooks` apply to Claude Code's own registrations
+only. A consent migrated from a 1.5.1 `settings.local.json` covers Claude Code only; extend it with
+`--runtimes`.
 
 ### Step 1 — Confirm the form
 
@@ -235,12 +245,14 @@ Ask which one, unless the user already said:
 - **`--dry-run`** — print what would be created and where it would wire in,
   changing nothing.
 
-Also offer **Jev-assisted lesson detection** and say it is optional: Jev via
-OpenRouter, Jev via TypeSafe directly, or Off. Mark the provider whose API key is
-already available as (Recommended; `--dry-run --jev-provider <p>` reports whether a
-key is found), otherwise Off. An explicit choice is `--jev-provider
-openrouter|typesafe|off` — on an `--upgrade`, `off` is what removes the hooks.
-Omit the flag only when the user gave no answer, and never enable it without an
+Also offer **lesson detection** and say it is optional and costs money: a decision-model provider
+(OpenRouter, TypeSafe, OpenAI or Gemini) or Off. Run `--dry-run` first: with no choice it lists the API keys
+that are visible (names only) and the model each provider would use. Mark the provider whose key is already
+visible as (Recommended), otherwise Off. An explicit choice is `--detector-provider
+openrouter|typesafe|openai|gemini|off` (alias `--jev-provider`), with `--detector-model ID` for a
+non-default model (`--list-models` prints OpenRouter's), `--include-reply` to also send a short reply excerpt
+(off by default) and `--runtimes claude,codex,antigravity` to limit where it runs. `off` stops all sending in
+every runtime at once. Omit the flags only when the user gave no answer, and never enable detection without an
 explicit choice. How it works, where the key goes, what fails safely and how to
 measure whether Claude acts on its nudges: `references/lessons-loop.md`.
 

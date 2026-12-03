@@ -15,7 +15,10 @@ carrying evidence); "just set it up" means `--seed`; "show me what it would do"
 means `--dry-run`. Pass an explicit `--upgrade` through to the installer, including
 `--resolve-merge` when the user asks to apply reviewed staging files. Also offer the optional Jev-assisted lesson detection (Workflow 3, Step 1). Run `--dry-run` first: if it reports
 `EXISTING LOOP DETECTED` (a project seeded by an earlier version), this is an upgrade — offer
-the separate Jev choice if the user wants to change it (OpenRouter / TypeSafe / Off).
+the separate detector choice if the user wants to change it (OpenRouter / TypeSafe / OpenAI / Gemini / Off;
+`--detector-provider`, with `--detector-model`, `--include-reply` and `--runtimes` as needed). The dry run prints a
+per-runtime table for Claude Code, Codex and Antigravity; show it, and tell the user to trust the lessons-loop
+hooks once in Codex (`/hooks`) when it says so.
 The installer preserves the existing queue and archive. If it stages a merge conflict,
 show the file and the verification command from its output.
 

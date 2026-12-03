@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hermetic  # noqa: F401
 import errno
 import importlib.util
 import json
@@ -72,7 +73,7 @@ class Concurrency(unittest.TestCase):
 
     def test_parallel_events_are_all_kept(self):
         self.fire([bash_ok(i) for i in range(6)])
-        self.assertEqual(len(_plain_load(self.state / "s1.json", self.now)["window"]), 6)
+        self.assertEqual(len(_only_session(self.state, self.now)["window"]), 6)
 
     def test_parallel_failures_nudge_once_and_count_every_call(self):
         calls = []
@@ -83,15 +84,17 @@ class Concurrency(unittest.TestCase):
             return 0.95
 
         outs = self.fire([bash_fail(i) for i in range(4)], transport)
-        state = _plain_load(self.state / "s1.json", self.now)
+        doc = _load(self.state, self.now)
         self.assertEqual(sum(o is not None for o in outs), 1, "cooldown must hold across parallel hooks")
-        self.assertEqual(state["nudges"], 1)
-        self.assertEqual(state["calls"], len(calls))
+        self.assertEqual(len(_only_session(self.state, self.now)["nudge_ts"]), 1)
+        self.assertEqual(len(doc["call_ts"]), len(calls))
 
-    def test_without_fcntl_the_hook_still_runs(self):
+    def test_without_fcntl_the_hook_cannot_lock_so_it_neither_records_nor_spends(self):
+        calls = []
         with mock.patch.object(D, "fcntl", None):
-            self.fire([bash_ok(0)])
-        self.assertEqual(len(_plain_load(self.state / "s1.json", self.now)["window"]), 1)
+            outs = self.fire([bash_fail(0)], lambda *a: calls.append(1) or 0.9)
+        self.assertEqual((outs, calls), ([None], []))
+        self.assertFalse((self.state / D.STATE_FILE).exists())
 
     def test_in_flight_calls_are_not_errors(self):
         calls = []
@@ -102,67 +105,77 @@ class Concurrency(unittest.TestCase):
             return 0.1
 
         self.fire([bash_fail(i) for i in range(4)], transport)
-        state = _plain_load(self.state / "s1.json", self.now)
+        doc = _load(self.state, self.now)
         self.assertEqual(len(calls), 4)
-        self.assertEqual(state["paused_until"], 0)
-        self.assertEqual(state["pending"], [])
+        self.assertEqual(doc["paused_until"], 0)
+        self.assertEqual(doc["pending"], [])
 
-    def test_a_stale_reservation_becomes_one_error(self):
-        state = D.new_state()
-        state["pending"] = [self.now - D.STALE_S, self.now - 1]
+    def test_stale_reservations_become_errors_one_each_even_with_equal_timestamps(self):
+        doc, session = D.new_state(), D.new_session(self.now)
+        doc["pending"] = [{"id": "a", "t": self.now - D.STALE_S}, {"id": "b", "t": self.now - D.STALE_S},
+                          {"id": "c", "t": self.now - 1}]
         ev = {"k": "fail", "key": "Bash", "err": "x"}
-        D._reserve(ev, state, self.now)
-        self.assertEqual(state["errs"], 1)
-        self.assertEqual(len(state["pending"]), 2)
+        D._reserve(doc, session, ev, "openrouter", "fp", D.load_limits(self.state), self.now)
+        self.assertEqual(doc["errs"], 2)
+        self.assertEqual([p["t"] for p in doc["pending"][:1]], [self.now - 1])
+        self.assertEqual(len(doc["pending"]), 2)
 
-    def age(self, *paths):
-        old = self.now - D.STATE_TTL_S - 10
-        for f in paths:
-            os.utime(f, (old, old))
+    def test_settling_one_of_two_equal_time_reservations_leaves_the_other(self):
+        doc, session = D.new_state(), D.new_session(self.now)
+        limits = D.load_limits(self.state)
+        ev = {"k": "fail", "key": "Bash", "err": "x"}
+        first, _ = D._reserve(doc, session, ev, "openrouter", "fp", limits, self.now)
+        second, _ = D._reserve(doc, {**D.new_session(self.now)}, {**ev, "err": "y"}, "openrouter", "fp", limits, self.now)
+        D._settle(doc, session, first, ev, provider="openrouter", key_fp="fp",
+                  runtime="claude", name="p", score=0.1, exc=None, now=self.now, limits=limits)
+        self.assertEqual([p["id"] for p in doc["pending"]], [second])
 
-    def test_a_held_lock_survives_the_sweep_and_still_excludes(self):
-        target = self.state / "a.json"
+    def test_a_settlement_for_a_reaped_reservation_is_ignored(self):
+        doc, session = D.new_state(), D.new_session(self.now)
+        limits = D.load_limits(self.state)
+        ev = {"k": "fail", "key": "Bash", "err": "x"}
+        reservation, _ = D._reserve(doc, session, ev, "openrouter", "fp", limits, self.now)
+        D._reap(doc, self.now + D.STALE_S)
+        self.assertEqual((doc["pending"], doc["errs"]), ([], 1))
+        made = D._settle(doc, session, reservation, ev, provider="openrouter", key_fp="fp", runtime="claude",
+                         name="p", score=None, exc=D.JevError("transient"), now=self.now + 30, limits=limits)
+        self.assertEqual((made, doc["errs"], doc["last"]), ([], 1, None), "one killed hook is one error, not two")
+        late = D._settle(doc, session, reservation, ev, provider="openrouter", key_fp="fp", runtime="claude",
+                         name="p", score=0.99, exc=None, now=self.now + 31, limits=limits)
+        self.assertEqual((late, session["nudge_ts"]), ([], []))
+
+    def test_a_held_lock_excludes_and_times_out_without_spending(self):
+        target = self.state / D.STATE_FILE
         with D.locked(target) as first:
             self.assertTrue(first)
-            lock = target.with_suffix(".lock")
-            inode = lock.stat().st_ino
-            self.age(lock)
-            D._sweep(self.state, self.now)
-            self.assertEqual(lock.stat().st_ino, inode)
             with D.locked(target, timeout=0.05) as second:
                 self.assertFalse(second)
 
-    def test_an_unheld_stale_lock_is_reaped(self):
+    def test_a_lock_file_that_others_can_write_is_refused(self):
         self.state.mkdir(parents=True)
-        lock = self.state / "b.lock"
+        lock = self.state / "jev-state.lock"
         lock.write_text("")
-        self.age(lock)
-        D._sweep(self.state, self.now)
-        self.assertFalse(lock.exists())
+        lock.chmod(0o666)
+        with D.locked(self.state / D.STATE_FILE) as ok:
+            self.assertFalse(ok)
+        lock.chmod(0o600)
+        with D.locked(self.state / D.STATE_FILE) as ok:
+            self.assertTrue(ok)
 
-    def test_a_waiter_on_a_reaped_inode_locks_the_current_file(self):
-        target = self.state / "c.json"
-        lock = target.with_suffix(".lock")
-        real, reaped = D.fcntl.flock, []
-
-        def reap_first(fd, op):
-            if not reaped and op & D.fcntl.LOCK_EX:
-                reaped.append(True)
-                D._reap_lock(lock)
-            return real(fd, op)
-
-        with mock.patch.object(D.fcntl, "flock", reap_first):
-            with D.locked(target) as first:
-                self.assertTrue(first)
-                self.assertTrue(lock.exists())
-                with D.locked(target, timeout=0.05) as second:
-                    self.assertFalse(second)
-        self.assertEqual(reaped, [True])
-
-    def test_a_filesystem_without_flock_runs_unlocked(self):
+    def test_a_filesystem_without_flock_fails_closed(self):
+        calls = []
         with mock.patch.object(D.fcntl, "flock", side_effect=OSError(errno.ENOLCK, "no locks")):
-            self.fire([bash_ok(0)])
-        self.assertEqual(len(_plain_load(self.state / "s1.json", self.now)["window"]), 1)
+            outs = self.fire([bash_fail(0)], lambda *a: calls.append(1) or 0.9)
+        self.assertEqual((outs, calls), ([None], []))
+
+    def test_stray_temp_files_are_swept_after_an_hour(self):
+        self.state.mkdir(parents=True)
+        stray = self.state / "jev-state.json.1.2.tmp"
+        stray.write_text("{}")
+        old = self.now - 7200
+        os.utime(stray, (old, old))
+        D._sweep(self.state, self.now)
+        self.assertFalse(stray.exists())
 
     def test_parallel_auth_failures_warn_once(self):
         def transport(*args):
@@ -173,8 +186,14 @@ class Concurrency(unittest.TestCase):
         self.assertEqual(sum(o is not None for o in outs), 1)
 
 
-def _plain_load(path: Path, now: float) -> dict:
-    return {**D.new_state(), **json.loads(path.read_text())}
+def _load(state: Path, now: float) -> dict:
+    return D.load_state(state / D.STATE_FILE, now=now)
+
+
+def _only_session(state: Path, now: float) -> dict:
+    sessions = _load(state, now)["sessions"]
+    assert len(sessions) == 1, sessions
+    return next(iter(sessions.values()))
 
 
 if __name__ == "__main__":

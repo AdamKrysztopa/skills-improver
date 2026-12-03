@@ -2,11 +2,13 @@
 
     SKILL_IMPROVER_LIVE_JEV_TEST=1 OPENROUTER_API_KEY=... python3 -m unittest discover -s tests -p 'test_live*.py'
 
-Set TYPESAFE_API_KEY as well to cover the direct provider. Costs a fraction of a cent.
+Set TYPESAFE_API_KEY, OPENAI_API_KEY or GEMINI_API_KEY as well to cover the other providers; OpenAI and Gemini
+request and response shapes are from vendor documentation and are confirmed here. Costs a fraction of a cent.
 """
 
 from __future__ import annotations
 
+import hermetic  # noqa: F401
 import importlib.util
 import os
 from pathlib import Path
@@ -36,11 +38,11 @@ ROUTINE_TYPO = [
 @unittest.skipUnless(LIVE, "set SKILL_IMPROVER_LIVE_JEV_TEST=1 to call the real provider")
 class LiveJevTests(unittest.TestCase):
     def score(self, provider, window):
-        key = os.environ.get(D.PROVIDERS[provider][2])
+        plan = D.resolve_plan(provider)
+        key = next((os.environ[name] for name in plan.env_vars if os.environ.get(name)), None)
         if not key:
-            self.skipTest("no %s" % D.PROVIDERS[provider][2])
-        body = D.build_body(D.PROVIDERS[provider][1], window, "fail")
-        return D.call_jev(provider, key, body, timeout=10)
+            self.skipTest("no %s" % " or ".join(plan.env_vars))
+        return D.call_jev(provider, key, D.plan_body(plan, window, "fail"), timeout=10, plan=plan)
 
     def check(self, provider):
         worthy = self.score(provider, REPEATED_FAILURE)
@@ -53,6 +55,12 @@ class LiveJevTests(unittest.TestCase):
 
     def test_typesafe_direct(self):
         self.check("typesafe")
+
+    def test_openai(self):
+        self.check("openai")
+
+    def test_gemini(self):
+        self.check("gemini")
 
 
 if __name__ == "__main__":

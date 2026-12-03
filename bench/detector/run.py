@@ -34,7 +34,6 @@ SPLITS = ("dev", "test")
 DETECTORS = ("heuristic", "jev", "claude_haiku", "openrouter_llm")
 KEY_ENV = {"jev": DET.D.PROVIDERS["openrouter"][2], "claude_haiku": "ANTHROPIC_API_KEY",
            "openrouter_llm": "OPENROUTER_API_KEY"}
-SHIPPED_THRESHOLD = DET.D.WORTHY_MIN
 KAPPA_MIN = 0.6
 
 
@@ -43,9 +42,11 @@ def read_jsonl(path: Path) -> list[dict]:
         return [json.loads(line) for line in handle if line.strip()]
 
 
-def build_detector(name: str, openrouter_model: str | None):
+def build_detector(name: str, openrouter_model: str | None, provider: str = "openrouter", model: str | None = None):
     if name == "openrouter_llm":
         return functools.partial(DET.openrouter_llm, model=openrouter_model)
+    if name == "jev":
+        return functools.partial(DET.jev, provider=provider, model=model)
     return getattr(DET, name)
 
 
@@ -156,6 +157,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--detectors", default="heuristic",
                         help="comma-separated subset of: " + ",".join(DETECTORS))
     parser.add_argument("--openrouter-model", help="required with openrouter_llm; no default is chosen")
+    parser.add_argument("--provider", default="openrouter", choices=sorted(DET.D.PROVIDERS),
+                        help="decision-model provider for the jev detector (calibration tool only; no gate)")
+    parser.add_argument("--model", help="decision model for the jev detector; default is the provider's own")
     parser.add_argument("--second-labels", type=Path, help="labels_<labeler>.jsonl from label.py --relabel-sample")
     parser.add_argument("--out", type=Path, default=HERE / "results" / time.strftime("%Y-%m-%d", time.gmtime()))
     args = parser.parse_args(argv)
@@ -166,7 +170,9 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("unknown detector(s): %s" % (", ".join(unknown) or "none given"))
     if "openrouter_llm" in names and not args.openrouter_model:
         parser.error("--openrouter-model is required when openrouter_llm is selected")
-    missing = sorted({KEY_ENV[n] for n in names if n in KEY_ENV and not os.environ.get(KEY_ENV[n])})
+    plan = DET.D.resolve_plan(args.provider, {"model": args.model} if args.model else None)
+    wanted = {n: (plan.env_vars if n == "jev" else (KEY_ENV[n],)) for n in names if n in KEY_ENV}
+    missing = sorted({" or ".join(v) for v in wanted.values() if not any(os.environ.get(x) for x in v)})
     if missing:
         parser.error("missing environment variable(s): " + ", ".join(missing))
 
@@ -177,7 +183,7 @@ def main(argv: list[str] | None = None) -> int:
 
     summary = {
         "date_utc": date_utc(), "corpus": str(args.corpus), "n_labelled": len(records),
-        "models": {"jev": DET.D.PROVIDERS["openrouter"][1], "claude_haiku": DET.HAIKU_MODEL,
+        "models": {"jev": plan.model, "claude_haiku": DET.HAIKU_MODEL,
                    "openrouter_llm": args.openrouter_model},
         "detectors": {},
     }
@@ -188,7 +194,7 @@ def main(argv: list[str] | None = None) -> int:
             k["n"], k["kappa"], "" if k["meets_threshold"] else "  (< %.1f: revisit the labels before publishing)" % KAPPA_MIN))
 
     for name in names:
-        rows = score_records(build_detector(name, args.openrouter_model), records)
+        rows = score_records(build_detector(name, args.openrouter_model, args.provider, args.model), records)
         with open(args.out / (name + ".jsonl"), "w", encoding="utf-8") as handle:
             for row in rows:
                 handle.write(json.dumps(row) + "\n")
@@ -198,9 +204,9 @@ def main(argv: list[str] | None = None) -> int:
             print_table(name, split, entry[split])
         if name == "jev":
             chosen = best_threshold(by_split["dev"])
-            entry["threshold"] = {"shipped": SHIPPED_THRESHOLD, "dev_best": chosen}
-            entry["test_at_shipped"] = summarise(by_split["test"], SHIPPED_THRESHOLD)
-            print_table(name, "test", entry["test_at_shipped"], "@%.2f shipped" % SHIPPED_THRESHOLD)
+            entry["threshold"] = {"shipped": plan.threshold, "calibrated": plan.calibrated, "dev_best": chosen}
+            entry["test_at_shipped"] = summarise(by_split["test"], plan.threshold)
+            print_table(name, "test", entry["test_at_shipped"], "@%.2f shipped" % plan.threshold)
             if chosen is not None:
                 entry["test_at_dev_best"] = summarise(by_split["test"], chosen)
                 print_table(name, "test", entry["test_at_dev_best"], "@%.2f dev-best" % chosen)

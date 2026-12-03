@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from contextlib import ExitStack
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -20,7 +22,7 @@ from lessons_archive import (
 # --- installer-templated paths (relative to the project root) ---------------
 ARCHIVE_REL = "docs/LESSONS-ARCHIVE.md"
 QUEUE_REL = "docs/lessons.md"
-WORKFLOW_VERSION = "1.5.1"
+WORKFLOW_VERSION = "1.6.0"
 # ---------------------------------------------------------------------------
 
 
@@ -253,6 +255,57 @@ def native_check(ledger, *, structure_only):
     return 1 if failed else 0
 
 
+def frozen_ids(text):
+    """The queue ids a drain was planned from: a `pending` snapshot, a JSON list, or ids split by whitespace or commas."""
+    try:
+        data = archive._json(text)
+    except ValueError:
+        data = re.split(r"[\s,]+", text.strip())
+    if isinstance(data, dict):
+        data = data.get("incidents")
+    if not isinstance(data, list):
+        raise archive.ArchiveError("expected a pending snapshot or a list of queue ids")
+    ids = []
+    for item in data:
+        value = item.get("queue_id") if isinstance(item, dict) else item
+        if not isinstance(value, str) or not archive.KEY_RE.fullmatch(value):
+            if value == "" and not isinstance(item, dict):
+                continue
+            raise archive.ArchiveError(f"not a queue id: {value!r}")
+        ids.append(value)
+    if not ids:
+        raise archive.ArchiveError("no queue ids to verify")
+    return list(dict.fromkeys(ids))
+
+
+def verify_drain(ledger, queue_text, ids):
+    """(exit code, report lines): every frozen id is in the archive, none is still in the physical queue.
+
+    Entries that arrived after the snapshot are counted as later pending, never as a failure.
+    """
+    drain_of = {}
+    for drain in ledger.drains:
+        for incident in drain["incidents"]:
+            drain_of.setdefault(incident["queue_id"], drain["drain_seq"])
+    _, entries = archive.parse_native_queue(queue_text)
+    queued = {e.incident["queue_id"] for e in entries if "queue_id" in e.incident}
+    frozen = set(ids)
+    archived = [i for i in ids if i in drain_of]
+    missing = [i for i in ids if i not in drain_of]
+    leftover = [i for i in ids if i in queued]
+    later = sum(1 for e in entries if e.incident.get("queue_id") not in frozen and e.incident.get("queue_id") not in drain_of)
+    by_drain = Counter(drain_of[i] for i in archived)
+    lines = [f"verify-drain: {len(ids)} frozen id(s)"]
+    lines.append("archived: " + (f"{len(archived)} (" + ", ".join(f"drain {n} x{c}" for n, c in sorted(by_drain.items())) + ")"
+                                 if archived else "0"))
+    lines.append("not in the archive: " + (", ".join(missing) if missing else "none"))
+    lines.append("still in the queue: " + (", ".join(leftover) if leftover else "none"))
+    lines.append(f"later pending entries kept: {later}")
+    failed = bool(missing or leftover)
+    lines.append("verify-drain: FAILED, the drain is not closed" if failed else "verify-drain: OK, the drain is closed")
+    return (1 if failed else 0), lines
+
+
 def _cell(value):
     return str(value).replace("|", "&#124;").replace("\r", " ").replace("\n", " ") if value else "—"
 
@@ -324,9 +377,13 @@ def _row(*values):
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("check", "render", "capture", "pending", "publish", "report", "export", "correct"), default="check", nargs="?")
+    parser.add_argument("command", choices=("check", "render", "capture", "pending", "publish", "report", "export", "correct", "verify-drain"), default="check", nargs="?")
     parser.add_argument("--entry", help="capture JSON file, or - for stdin")
     parser.add_argument("--drain", help="drain candidate JSON file")
+    parser.add_argument("--op-id", help="capture: a replay of the same operation returns the same receipt")
+    parser.add_argument("--nudge-id", help="capture: the id of the nudge this lesson answers")
+    parser.add_argument("--snapshot", type=Path, help="verify-drain: the `pending` output the drain was planned from")
+    parser.add_argument("--ids", type=Path, help="verify-drain: a file of queue ids")
     parser.add_argument("--record", type=Path, help="append a typed correction in native mode")
     parser.add_argument("--rule", help="render one native decision by display ID or stable key prefix")
     parser.add_argument("--list", action="store_true", help="list parsed decisions")
@@ -345,6 +402,11 @@ def main(argv: list[str]) -> int:
         parser.error("--list cannot be combined with --structure-only or --base")
     if (args.entry is not None) != (args.command == "capture"):
         parser.error("capture requires --entry FILE")
+    if (args.op_id is not None or args.nudge_id is not None) and args.command != "capture":
+        parser.error("--op-id and --nudge-id require capture")
+    if (args.snapshot is not None or args.ids is not None) != (args.command == "verify-drain") \
+            or (args.snapshot is not None and args.ids is not None):
+        parser.error("verify-drain requires exactly one of --snapshot FILE or --ids FILE")
     if (args.drain is not None) != (args.command == "publish"):
         parser.error("publish requires --drain FILE")
     if args.command != "report" and (args.since is not None or args.format is not None):
@@ -358,7 +420,7 @@ def main(argv: list[str]) -> int:
     locks = ExitStack()
     try:
         root = project_root()
-        if args.command in ("capture", "pending", "publish", "correct"):
+        if args.command in ("capture", "pending", "publish", "correct", "verify-drain"):
             locks.enter_context(archive.project_lock(root, exclusive=False, wait=False))
         path, mode = archive.select_archive(root, root / ARCHIVE_REL, validate_format=args.command in ("report", "export"))
         if args.command == "correct":
@@ -386,6 +448,16 @@ def main(argv: list[str]) -> int:
                 ledger = (archive.read_native(path) if mode == "native" else archive.migrate_table(path.read_bytes()))
                 export(ledger, root, args.output, include_catches=args.include_catches)
             return 0
+        if args.command == "verify-drain":
+            if mode != "native":
+                raise archive.ArchiveError("verify-drain requires a native archive")
+            ids = frozen_ids((args.snapshot or args.ids).read_text(encoding="utf-8"))
+            ledger, text, problem = archive.native_snapshot(path, queue_path())
+            if problem:
+                raise problem
+            code, lines = verify_drain(ledger, text, ids)
+            print("\n".join(lines))
+            return code
         if args.command in ("capture", "pending", "publish"):
             if mode != "native":
                 raise archive.ArchiveError("this command requires a native archive; see the installed legacy workflow")
@@ -394,7 +466,8 @@ def main(argv: list[str]) -> int:
                 raise archive.ArchiveError("the queue and the archive must be separate files")
             if args.command == "capture":
                 source = sys.stdin.read() if args.entry == "-" else Path(args.entry).read_text(encoding="utf-8")
-                print(archive.capture(queue, archive._json(source)))
+                print(archive.capture(queue, archive._json(source), op_id=args.op_id, archive_path=path, root=root,
+                                      nudge_id=args.nudge_id))
             elif args.command == "pending":
                 sys.stdout.buffer.write(archive.encode_record(archive.pending(queue, path)))
             else:

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import hermetic  # noqa: F401
 import http.client
 import http.server
 import importlib.util
@@ -79,17 +80,22 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(a, b)
 
     def test_eligible_applies_dedupe_cooldown_and_cap(self):
-        fresh = {"fired": [], "nudges": 0, "cooldown_until": 0}
-        self.assertTrue(D.eligible("s", dict(fresh), now=0))
-        self.assertFalse(D.eligible("s", {**fresh, "fired": ["s"], "nudges": 1}, now=0))
-        self.assertFalse(D.eligible("t", {**fresh, "nudges": 1, "cooldown_until": 100}, now=50))
-        self.assertTrue(D.eligible("t", {**fresh, "nudges": 1, "cooldown_until": 100}, now=150))
-        self.assertFalse(D.eligible("t", {**fresh, "nudges": D.MAX_NUDGES}, now=0))
+        fresh = {"fired": {}, "nudge_ts": [], "cooldown_until": 0}
+        self.assertTrue(D.eligible("s", dict(fresh), now=1000))
+        self.assertFalse(D.eligible("s", {**fresh, "fired": {"s": 900}, "nudge_ts": [900]}, now=1000))
+        self.assertFalse(D.eligible("t", {**fresh, "nudge_ts": [900], "cooldown_until": 1100}, now=1050))
+        self.assertTrue(D.eligible("t", {**fresh, "nudge_ts": [900], "cooldown_until": 1100}, now=1150))
+        self.assertFalse(D.eligible("t", {**fresh, "nudge_ts": [900] * D.MAX_NUDGES}, now=1000))
+
+    def test_eligible_forgets_a_fired_signature_and_old_nudges_after_a_day(self):
+        session = {"fired": {"s": 1000}, "nudge_ts": [1000] * D.MAX_NUDGES, "cooldown_until": 0}
+        self.assertFalse(D.eligible("s", session, now=1000 + D.FIRED_TTL_S - 1))
+        self.assertTrue(D.eligible("s", session, now=1000 + D.FIRED_TTL_S))
 
     def test_mark_fired_records_signature_and_cooldown(self):
-        st = {"fired": [], "nudges": 0, "cooldown_until": 0}
+        st = D.new_session()
         D.mark_fired(st, "s", now=1000)
-        self.assertEqual((st["fired"], st["nudges"], st["cooldown_until"]), (["s"], 1, 1000 + D.COOLDOWN_S))
+        self.assertEqual((st["fired"], st["nudge_ts"], st["cooldown_until"]), ({"s": 1000}, [1000], 1000 + D.COOLDOWN_S))
 
     def test_body_sends_only_compact_window(self):
         window = [{"k": "fail", "key": "Bash:pytest", "err": "x" * 200}] * D.WINDOW
@@ -107,6 +113,11 @@ class CoreTests(unittest.TestCase):
 
 
 KEY = "sk-or-v1-" + "ab12" * 16
+
+
+def private(path, text):
+    path.write_text(text)
+    path.chmod(0o600)
 
 
 def fail_payload(cmd="pytest tests/test_a.py", err="Exit code 1\nAssertionError: 3 != 4", sid="s1"):
@@ -144,10 +155,25 @@ class IoTests(unittest.TestCase):
         return out["hookSpecificOutput"]["additionalContext"] if out else ""
 
     # --- credentials -----------------------------------------------------------
-    def test_no_key_means_no_call_and_no_output(self):
+    def test_no_key_means_no_call_and_one_notice_per_session(self):
         t = FakeTransport(0.9)
-        self.assertIsNone(self.run_hook("PostToolUseFailure", fail_payload(), t, env={}))
+        out = self.run_hook("PostToolUseFailure", fail_payload(), t, env={})
+        self.assertIn("no OPENROUTER_API_KEY is visible", self.seen(out))
+        self.assertIsNone(self.run_hook("PostToolUseFailure", fail_payload(err="Exit code 1\nother"), t, env={}))
         self.assertEqual(t.bodies, [])
+        elsewhere = self.run_hook("PostToolUseFailure", fail_payload(sid="s2"), t, env={})
+        self.assertIn("no OPENROUTER_API_KEY is visible", self.seen(elsewhere))
+
+    def test_a_visible_key_after_none_resumes_and_tells_only_the_sessions_told(self):
+        t = FakeTransport(0.1)
+        self.run_hook("PostToolUseFailure", fail_payload(sid="told"), t, env={})
+        self.run_hook("PostToolUseFailure", fail_payload(sid="never"), t, env={"OPENROUTER_API_KEY": KEY})
+        later = self.run_hook("UserPromptSubmit", {"session_id": "told", "prompt": "carry on with the migration"}, t)
+        self.assertIn("resumed", self.seen(later))
+        again = self.run_hook("UserPromptSubmit", {"session_id": "told", "prompt": "and one more request"}, t)
+        self.assertNotIn("resumed", self.seen(again))
+        self.assertNotIn("resumed", self.seen(self.run_hook(
+            "UserPromptSubmit", {"session_id": "never", "prompt": "an unrelated request"}, t)))
 
     def test_key_from_project_dotenv_and_env_wins(self):
         (self.proj / ".env").write_text("# c\nOTHER=1\r\nexport OPENROUTER_API_KEY='from-dotenv'\r\n")
@@ -202,11 +228,15 @@ class IoTests(unittest.TestCase):
             out = self.run_hook("PostToolUseFailure", fail_payload(err="Exit code 1\nerror kind %s" % ("abcdef"[i] * 3)), t,
                                 now=self.now + i * 10_000)
             nudges += bool(out)
-        self.assertEqual(nudges, D.MAX_NUDGES)
+        self.assertEqual(nudges, D.MAX_NUDGES + 1)
+        self.state_dir = Path(self._tmp.name) / "state-calls"
         t2 = FakeTransport(0.1)
-        for i in range(D.MAX_CALLS + 5):
-            self.run_hook("PostToolUseFailure", fail_payload(sid="s2", err="Exit code 1\n%s" % ("x" * i)), t2)
+        outs = [self.run_hook("PostToolUseFailure", fail_payload(sid="s2", err="Exit code 1\n%s" % ("x" * i)), t2)
+                for i in range(D.MAX_CALLS + 5)]
         self.assertEqual(len(t2.bodies), D.MAX_CALLS)
+        notices = [self.seen(o) for o in outs if o]
+        self.assertEqual(len(notices), 1)
+        self.assertIn("all %d calls of the last 24h used" % D.MAX_CALLS, notices[0])
 
     def test_calls_that_cannot_nudge_do_not_spend_the_budget(self):
         t = FakeTransport(0.9)
@@ -242,6 +272,7 @@ class IoTests(unittest.TestCase):
             self.run_hook("PostToolUseFailure", fail_payload(cmd=cmd, err=err, sid="sx"), t, now=self.now + i)
         self.run_hook("UserPromptSubmit", {"session_id": "sx", "prompt": "my token: demo-secret-42 and PASSWORD=\"secret with spaces\""}, t)
         stored = "".join(f.read_text() for f in self.state_dir.glob("*.json"))
+        self.assertTrue(stored)
         for secret in secrets:
             self.assertNotIn(secret, stored)
             self.assertNotIn(secret, json.dumps(t.bodies))
@@ -284,8 +315,9 @@ class IoTests(unittest.TestCase):
             with self.assertRaises(Killed):
                 self.run_hook("PostToolUseFailure", fail_payload(err="Exit code 1\nk%d" % i), killed)
         t = FakeTransport(0.9)
-        self.assertIsNone(self.run_hook("PostToolUseFailure", fail_payload(err="Exit code 1\nafter"), t,
-                                         now=self.now + D.STALE_S))
+        out = self.run_hook("PostToolUseFailure", fail_payload(err="Exit code 1\nafter"), t,
+                            now=self.now + D.STALE_S)
+        self.assertIn("paused", self.seen(out))
         self.assertEqual(t.bodies, [])
 
     def test_save_failure_leaves_no_temp_file_behind(self):
@@ -311,14 +343,15 @@ class IoTests(unittest.TestCase):
                 next_session = self.run_hook("PostToolUseFailure", fail_payload(sid="s9", err="Exit code 1\nthird"), t)
                 self.assertIn("paused", self.seen(next_session))
 
-    def test_transient_and_malformed_failures_are_silent_and_pause_after_three(self):
+    def test_transient_and_malformed_failures_pause_after_three_and_say_so_once(self):
         for kind in ("transient", "malformed"):
             with self.subTest(kind=kind):
                 self.state_dir = Path(self._tmp.name) / ("st-" + kind)
                 t = FakeTransport(error=kind)
-                for i in range(6):
-                    out = self.run_hook("PostToolUseFailure", fail_payload(err="Exit code 1\ne%d" % i), t)
-                    self.assertIsNone(out)
+                outs = [self.run_hook("PostToolUseFailure", fail_payload(err="Exit code 1\ne%d" % i), t)
+                        for i in range(6)]
+                self.assertEqual([bool(o) for o in outs], [False, False, True, False, False, False])
+                self.assertIn("paused", self.seen(outs[2]))
                 self.assertEqual(len(t.bodies), 3)
                 resumed = self.run_hook("PostToolUseFailure", fail_payload(err="Exit code 1\nlater"), t,
                                         now=self.now + D.PAUSE_S + 1)
@@ -326,18 +359,190 @@ class IoTests(unittest.TestCase):
                 self.assertEqual(len(t.bodies), 4)
 
     # --- state -----------------------------------------------------------------
-    def test_corrupt_stale_and_mismatched_state_start_fresh(self):
-        path = self.state_dir / "s1.json"
+    def test_a_missing_or_older_state_document_is_empty_but_an_unreadable_one_is_never_a_fresh_quota(self):
+        path = self.state_dir / D.STATE_FILE
         self.state_dir.mkdir(parents=True)
-        path.write_text("{not json")
-        self.assertEqual(D.load_state(path, now=self.now)["window"], [])
-        path.write_text(json.dumps({"v": 99, "window": [{"k": "ok"}]}))
-        self.assertEqual(D.load_state(path, now=self.now)["window"], [])
-        D.save_state(path, {**D.new_state(), "window": [{"k": "ok", "key": "x"}]})
-        self.assertEqual(len(D.load_state(path, now=self.now)["window"]), 1)
-        stale = self.now + D.STATE_TTL_S + 5
-        os.utime(path, (self.now, self.now))
-        self.assertEqual(D.load_state(path, now=stale)["window"], [])
+        self.assertEqual(D.load_state(path, now=self.now), D.new_state())
+        private(path, json.dumps({"v": 2, "window": [{"k": "ok"}], "calls": 3}))
+        self.assertEqual(D.load_state(path, now=self.now), D.new_state())
+        for text in ("{not json", "[]", "\xff"):
+            private(path, text)
+            with self.assertRaises(D.StateError):
+                D.load_state(path, now=self.now)
+        private(path, json.dumps(D.new_state()))
+        path.chmod(0o644)
+        with self.assertRaises(D.StateError):
+            D.load_state(path, now=self.now)
+        path.unlink()
+        path.symlink_to(self.state_dir / "elsewhere")
+        (self.state_dir / "elsewhere").write_text("{}")
+        with self.assertRaises(D.StateError):
+            D.load_state(path, now=self.now)
+
+    def test_an_exhausted_budget_stays_exhausted_when_its_file_becomes_unreadable(self):
+        self.state_dir.mkdir(parents=True)
+        path = self.state_dir / D.STATE_FILE
+        D.save_state(path, {**D.new_state(), "call_ts": [self.now - 60] * D.MAX_CALLS})
+        t = FakeTransport(0.9)
+        path.chmod(0o644)
+        for i in range(3):
+            self.assertIsNone(self.run_hook("PostToolUseFailure", fail_payload(err="Exit code 1\nu%d" % i), t))
+        self.assertEqual(t.bodies, [])
+        path.chmod(0o600)
+        path.write_text("{truncated")
+        self.assertIsNone(self.run_hook("PostToolUseFailure", fail_payload(err="Exit code 1\nafter"), t))
+        self.assertEqual(t.bodies, [])
+
+    def test_damaged_accounting_in_a_current_document_fails_closed(self):
+        path = self.state_dir / D.STATE_FILE
+        self.state_dir.mkdir(parents=True)
+        block = {"id": "b", "gen": 1, "kind": "auth", "since": 1.0, "provider": "p", "key_fp": "k", "retry_at": 2.0}
+        damaged = (
+            {"call_ts": "x"}, {"call_ts": [1.0, None]}, {"call_ts": [1e309]}, {"call_ts": [1.0, True]},
+            {"pending": [{"id": 1}]}, {"pending": "x"}, {"errs": "3"}, {"paused_until": 1e309},
+            {"blocked": {"p:k": {"kind": "auth"}}}, {"blocked": [block]}, {"blocked": {"p:k": {**block, "retry_at": 1e309}}},
+            {"sessions": []},
+        )
+        for fields in damaged:
+            with self.subTest(fields=str(fields)[:60]):
+                private(path, json.dumps({**D.new_state(), **fields}))
+                with self.assertRaises(D.StateError):
+                    D.load_state(path, now=self.now)
+
+    def test_a_document_without_a_supported_version_is_never_taken_as_empty(self):
+        path = self.state_dir / D.STATE_FILE
+        self.state_dir.mkdir(parents=True)
+        for text in ("{}", '{"v": "3"}', '{"v": 4, "call_ts": []}', '{"v": true}', '{"v": 3.5}'):
+            with self.subTest(text=text):
+                private(path, text)
+                with self.assertRaises(D.StateError):
+                    D.load_state(path, now=self.now)
+        for version in (1, 2):
+            private(path, json.dumps({"v": version, "calls": 30}))
+            self.assertEqual(D.read_state(path, now=self.now), (D.new_state(), "legacy"))
+
+    def test_a_partial_current_document_never_replenishes_the_quota(self):
+        path = self.state_dir / D.STATE_FILE
+        self.state_dir.mkdir(parents=True)
+        full = D.new_state()
+        for missing in ("call_ts", "pending", "errs", "paused_until", "blocked", "sessions"):
+            with self.subTest(missing=missing):
+                private(path, json.dumps({k: v for k, v in full.items() if k != missing}))
+                with self.assertRaises(D.StateError):
+                    D.load_state(path, now=self.now)
+                t = FakeTransport(0.9)
+                self.assertIsNone(self.run_hook("PostToolUseFailure", fail_payload(), t))
+                self.assertEqual(t.bodies, [])
+        for text in ('{"v": 3}', '{"v": 3.0}'):
+            with self.subTest(text=text):
+                private(path, text)
+                with self.assertRaises(D.StateError):
+                    D.load_state(path, now=self.now)
+
+    def test_compaction_never_drops_a_session_with_a_live_nudge_charge_or_a_notice(self):
+        self.state_dir.mkdir(parents=True)
+        path = self.state_dir / D.STATE_FILE
+        doc = D.new_state()
+        capped = D.new_session(self.now - 50_000)
+        capped["nudge_ts"] = [self.now - 100] * D.MAX_NUDGES
+        capped["cooldown_until"] = self.now + 500
+        capped["fired"] = {"sig": self.now - 100}
+        noticed = D.new_session(self.now - 60_000)
+        noticed["outbox"] = [{"id": "n1", "kind": "no_key:openrouter", "ep": "e", "text": "keep me", "t": self.now,
+                              "user": True}]
+        noticed["told"] = {"no_key:openrouter": {"ep": "e", "t": self.now}}
+        doc["sessions"] = {"claude:capped": capped, "claude:noticed": noticed}
+        for i in range(60):
+            idle = D.new_session(self.now - 10_000 - i)
+            idle["fired"] = {f"s{n}": self.now for n in range(40)}
+            idle["seen"] = {f"tool:{n}": self.now for n in range(60)}
+            doc["sessions"][f"claude:idle{i}"] = idle
+        with mock.patch.object(D, "MAX_STATE_BYTES", 6000):
+            D.save_state(path, doc)
+        kept = D.load_state(path, now=self.now)["sessions"]
+        self.assertIn("claude:capped", kept)
+        self.assertIn("claude:noticed", kept)
+        self.assertEqual(len(kept["claude:capped"]["nudge_ts"]), D.MAX_NUDGES)
+        self.assertEqual(kept["claude:noticed"]["outbox"][0]["text"], "keep me")
+        self.assertLess(len(kept), 40, "compaction did drop idle sessions")
+        self.assertFalse(D.eligible("fresh", kept["claude:capped"], now=self.now))
+
+    def test_a_state_that_cannot_be_made_readable_is_not_written_over_the_good_file(self):
+        self.state_dir.mkdir(parents=True)
+        path = self.state_dir / D.STATE_FILE
+        D.save_state(path, D.new_state())
+        before = path.read_bytes()
+        doc = D.new_state()
+        session = D.new_session(self.now)
+        session["outbox"] = [{"id": "x", "kind": "k", "ep": "", "text": "x" * 2000, "t": self.now}] * 800
+        doc["sessions"]["claude:big"] = session
+        with mock.patch.object(D, "LOAD_LIMIT_BYTES", 100_000), mock.patch.object(D, "MAX_STATE_BYTES", 50_000):
+            with self.assertRaises(OSError):
+                D.save_state(path, doc)
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_mistyped_advisory_fields_heal_without_wedging_the_hook(self):
+        path = self.state_dir / D.STATE_FILE
+        self.state_dir.mkdir(parents=True)
+        private(path, json.dumps({**D.new_state(), "last": {}, "skips": {"a": "x"},
+                                  "sessions": {"a": 5, "b": {"window": 7, "outbox": [{"text": "x", "t": "bad"}],
+                                                             "told": {"no_key": {}}, "seen": {"k": 1e309}}}}))
+        healed = D.load_state(path, now=self.now)
+        self.assertEqual((healed["last"], healed["skips"]), (None, {}))
+        b = healed["sessions"]["b"]
+        self.assertEqual((b["window"], b["outbox"], b["told"], b["seen"]), ([], [], {}, {}))
+        self.assertIsNone(self.run_hook("PostToolUseFailure", fail_payload(), FakeTransport(0.1)))
+
+    def test_a_block_in_force_is_never_evicted_by_count_and_expired_ones_make_room(self):
+        def block(i, retry):
+            return {"id": str(i), "gen": 1, "kind": "auth", "since": float(i), "provider": "p", "key_fp": str(i),
+                    "retry_at": retry}
+
+        active = {f"p:{i}": block(i, self.now + 3600) for i in range(12)}
+        expired = {f"p:x{i}": block(100 + i, self.now - 60) for i in range(4)}
+        ancient = {"p:old": block(999, self.now - 30 * 86400)}
+        kept = D.prune_blocks({**active, **expired, **ancient}, self.now)
+        self.assertEqual(set(active) - set(kept), set(), "every block still in force survives")
+        self.assertFalse(set(expired) & set(kept))
+        self.assertNotIn("p:old", kept)
+        path = self.state_dir / D.STATE_FILE
+        self.state_dir.mkdir(parents=True)
+        D.save_state(path, {**D.new_state(), "blocked": active})
+        self.assertEqual(len(D.load_state(path, now=self.now)["blocked"]), 12)
+
+    def test_accumulated_state_stays_readable_and_keeps_charges(self):
+        self.state_dir.mkdir(parents=True)
+        path = self.state_dir / D.STATE_FILE
+        doc = {**D.new_state(), "call_ts": [self.now - 60] * D.MAX_CALLS}
+        for i in range(100):
+            session = D.new_session(self.now - i)
+            session["seen"] = {f"claude:s{i}:tool:toolu_{n:032d}": self.now for n in range(128)}
+            session["window"] = [{"k": "fail", "key": "Bash:x", "err": "e" * 200, "t": self.now}] * D.WINDOW
+            doc["sessions"][f"claude:{i:016d}"] = session
+        self.assertGreater(len(json.dumps(doc)), D.LOAD_LIMIT_BYTES)
+        D.save_state(path, doc)
+        self.assertLessEqual(path.stat().st_size, D.MAX_STATE_BYTES)
+        loaded = D.load_state(path, now=self.now)
+        self.assertEqual(len(loaded["call_ts"]), D.MAX_CALLS)
+        t = FakeTransport(0.9)
+        out = self.run_hook("PostToolUseFailure", fail_payload(), t)
+        self.assertIn("all %d calls of the last 24h used" % D.MAX_CALLS, self.seen(out))
+        self.assertEqual(t.bodies, [], "the cap still holds after trimming")
+
+    def test_event_identities_older_than_ten_minutes_are_forgotten(self):
+        t = FakeTransport(0.1)
+        for i in range(5):
+            self.run_hook("PostToolUseFailure", {**fail_payload(err="Exit code 1\ne%d" % i), "tool_use_id": f"u{i}"},
+                          t, now=self.now + i * 900)
+        session = next(iter(D.load_state(self.state_dir / D.STATE_FILE, now=self.now + 4 * 900)["sessions"].values()))
+        self.assertEqual(len(session["seen"]), 1)
+
+    def test_sessions_unseen_for_a_week_are_pruned(self):
+        path = self.state_dir / D.STATE_FILE
+        self.state_dir.mkdir(parents=True)
+        old, new = D.new_session(self.now - D.SESSION_TTL_S - 1), D.new_session(self.now - 60)
+        D.save_state(path, {**D.new_state(), "sessions": {"claude:old": old, "claude:new": new}})
+        self.assertEqual(list(D.load_state(path, now=self.now)["sessions"]), ["claude:new"])
 
     def test_state_file_is_private_and_holds_no_key(self):
         t = FakeTransport(0.1)
@@ -396,7 +601,7 @@ class IoTests(unittest.TestCase):
 
 
 class _Handler(http.server.BaseHTTPRequestHandler):
-    status, payload, delay, seen, location, gets = 200, {}, 0.0, [], None, []
+    status, payload, delay, seen, location, gets, drip = 200, {}, 0.0, [], None, [], 0.0
 
     def do_GET(self):
         type(self).gets.append(self.path)
@@ -413,6 +618,15 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Location", type(self).location)
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
+        if type(self).drip:
+            try:
+                for byte in raw:
+                    self.wfile.write(bytes([byte]))
+                    self.wfile.flush()
+                    time.sleep(type(self).drip)
+            except OSError:
+                pass
+            return
         self.wfile.write(raw)
 
     def log_message(self, *args):
@@ -424,7 +638,7 @@ class WireTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.server = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+        cls.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
         threading.Thread(target=cls.server.serve_forever, daemon=True).start()
         cls.url = "http://127.0.0.1:%d/api/v1/systemone" % cls.server.server_port
 
@@ -487,6 +701,33 @@ class WireTests(unittest.TestCase):
                 with self.assertRaises(D.JevError) as cm:
                     self.call(opener=opener)
                 self.assertEqual(cm.exception.kind, kind)
+
+    def test_a_real_response_that_keeps_making_progress_still_stops_at_the_overall_deadline(self):
+        _Handler.drip = 0.15
+        self.addCleanup(setattr, _Handler, "drip", 0.0)
+        started = time.monotonic()
+        with self.assertRaises(D.JevError) as cm:
+            self.call(timeout=0.4)
+        self.assertEqual(cm.exception.kind, "transient")
+        self.assertLess(time.monotonic() - started, 1.0)
+
+    def test_a_response_that_trickles_past_the_deadline_is_transient_not_a_long_hold(self):
+        class Trickle:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self, size=-1):
+                time.sleep(0.05)
+                return b"x"
+
+        started = time.monotonic()
+        with self.assertRaises(D.JevError) as cm:
+            self.call(opener=lambda request, timeout: Trickle(), timeout=0.2)
+        self.assertEqual(cm.exception.kind, "transient")
+        self.assertLess(time.monotonic() - started, 1.5)
 
     def test_timeout_and_unreachable_are_transient(self):
         _Handler.delay = 0.5

@@ -1,5 +1,6 @@
 """Contract tests for the shipped report and the local export."""
 
+import hermetic  # noqa: F401
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json

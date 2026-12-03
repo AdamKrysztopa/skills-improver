@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hermetic  # noqa: F401
 import contextlib
 import importlib.util
 import io
@@ -9,6 +10,8 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+
+from lessons_env import isolate
 
 SKILL = Path(__file__).resolve().parent.parent / "plugins" / "skill-improver" / "skills" / "skill-improver"
 _spec = importlib.util.spec_from_file_location("seed_lessons", SKILL / "scripts" / "seed_lessons.py")
@@ -24,6 +27,7 @@ class PathContainment(unittest.TestCase):
         self.root = base / "project"
         self.root.mkdir()
         self.outside = base / "outside"
+        isolate(self, S)
 
     def seed(self, *args):
         out = io.StringIO()

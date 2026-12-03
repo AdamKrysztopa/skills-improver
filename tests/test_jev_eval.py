@@ -6,10 +6,12 @@ on changes nothing the session or the state files can observe.
 
 from __future__ import annotations
 
+import hermetic  # noqa: F401
 import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
@@ -66,8 +68,9 @@ class Session:
 
     def step(self, event, payload):
         self.now += 700
-        return D.run(event, payload, "openrouter", env=self.env, project_dir=self.proj,
-                     state_dir=self.state, now=self.now, transport=self.transport)
+        out = D.run(event, payload, "openrouter", env=self.env, project_dir=self.proj,
+                    state_dir=self.state, now=self.now, transport=self.transport)
+        return out and json.loads(re.sub(r"n-[0-9a-f]{12}", "n-ID", json.dumps(out)))
 
     def script(self):
         return [
@@ -156,7 +159,8 @@ class EvalLogTests(unittest.TestCase):
         checker = assets / "scripts/lessons_graph.py"
         hook = assets / "hooks/lesson_detect.py"
         env = {**os.environ, "CLAUDE_PROJECT_DIR": str(project), "LESSONS_ARCHIVE": str(archive),
-               "LESSONS_QUEUE": str(queue), D.EVAL_ENV: "eval.jsonl", "TMPDIR": str(self.tmp)}
+               "LESSONS_QUEUE": str(queue), D.EVAL_ENV: "eval.jsonl", "TMPDIR": str(self.tmp),
+               "XDG_STATE_HOME": str(self.tmp / "xdg")}
         cmd = [sys.executable, str(checker), "capture", "--entry", "-"]
         title = "Cache key " + "x" * 85
         ok = subprocess.run(cmd, input=json.dumps({"title": title, "body": "private candidate body"}),

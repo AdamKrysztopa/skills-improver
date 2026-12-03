@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import hermetic  # noqa: F401
 import contextlib
 import importlib.util
 import io
@@ -13,9 +14,13 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
+
+from lessons_env import isolate
 
 SKILL = Path(__file__).resolve().parent.parent / "plugins" / "skill-improver" / "skills" / "skill-improver"
 _spec = importlib.util.spec_from_file_location("seed_lessons", SKILL / "scripts" / "seed_lessons.py")
@@ -29,6 +34,9 @@ HOOK_REL = ".claude/hooks/lesson_detect.py"
 LOCAL = ".claude/settings.local.json"
 
 
+REAL_PROBE = S.jev_probe
+
+
 class SeedJevTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -37,9 +45,7 @@ class SeedJevTests(unittest.TestCase):
         net = mock.patch.object(DETECT._OPENER, "open", side_effect=AssertionError("network used"))
         net.start()
         self.addCleanup(net.stop)
-        home = mock.patch.object(S, "USER_CLAUDE_DIR", self.root.parent / "no-such-home")
-        home.start()
-        self.addCleanup(home.stop)
+        self.paths = isolate(self, S)
         self.probe = mock.Mock()
         p = mock.patch.object(S, "jev_probe", self.probe)
         p.start()
@@ -71,6 +77,54 @@ class SeedJevTests(unittest.TestCase):
         self.assertIn("passed", out)
         self.probe.assert_not_called()
 
+    def test_enabling_the_detector_installs_its_runtime_module_and_verifies_the_pair(self):
+        checked = []
+        real = S.verify_detector
+
+        def recording(lay):
+            checked.append(lay.detector)
+            return real(lay)
+
+        with mock.patch.object(S, "verify_detector", recording):
+            rc, out = self.seed("--seed", "--jev-provider", "openrouter", env={"OPENROUTER_API_KEY": KEY})
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(checked, [HOOK_REL])
+        self.assertTrue((self.root / ".claude/hooks/lessons_runtime.py").is_file())
+        self.assertTrue((self.root / ".claude/hooks/lesson_providers.py").is_file())
+        proc = subprocess.run([sys.executable, "-I", str(self.root / HOOK_REL), "--check"], capture_output=True,
+                              text=True, timeout=30)
+        self.assertEqual((proc.returncode, proc.stdout.strip()), (0, "ok"), proc.stderr)
+
+    def test_the_installers_connectivity_check_respects_the_projects_exhausted_budget(self):
+        xdg = self.root.parent / "xdg-budget"
+        state_dir = DETECT.R.state_dir(self.root, {"XDG_STATE_HOME": str(xdg)})
+        state_dir.mkdir(parents=True, mode=0o700)
+        spent = {**DETECT.new_state(), "call_ts": [time.time() - 60] * DETECT.MAX_CALLS}
+        DETECT.save_state(state_dir / DETECT.STATE_FILE, spent)
+        with mock.patch.object(S, "jev_probe", REAL_PROBE):
+            rc, out = self.seed("--seed", "--probe", "--jev-provider", "openrouter",
+                                env={"OPENROUTER_API_KEY": KEY, "XDG_STATE_HOME": str(xdg)})
+        self.assertEqual(rc, 0, out)
+        self.assertIn("used its rolling 24h allowance", out)
+        after = DETECT.load_state(state_dir / DETECT.STATE_FILE, now=time.time())
+        self.assertEqual(len(after["call_ts"]), DETECT.MAX_CALLS, "the check was not counted as an extra call")
+
+    def test_the_installers_connectivity_check_is_a_counted_call_when_the_budget_allows(self):
+        xdg = self.root.parent / "xdg-counted"
+        sent = []
+
+        def transport(provider, key, body):
+            sent.append(key)
+            return 0.1
+
+        with mock.patch.object(S, "jev_probe", lambda provider, key, root: REAL_PROBE(provider, key, root)), \
+                mock.patch.object(DETECT, "call_jev", transport):
+            rc, out = self.seed("--seed", "--probe", "--jev-provider", "openrouter",
+                                env={"OPENROUTER_API_KEY": KEY, "XDG_STATE_HOME": str(xdg)})
+        self.assertEqual((rc, sent), (0, [KEY]), out)
+        state_dir = DETECT.R.state_dir(self.root, {"XDG_STATE_HOME": str(xdg)})
+        self.assertEqual(len(DETECT.load_state(state_dir / DETECT.STATE_FILE, now=time.time())["call_ts"]), 1)
+
     def test_dry_run_with_a_provider_writes_nothing_and_calls_nothing(self):
         rc, out = self.seed("--dry-run", "--jev-provider", "openrouter", env={"OPENROUTER_API_KEY": KEY})
         self.assertEqual(rc, 0)
@@ -82,7 +136,7 @@ class SeedJevTests(unittest.TestCase):
 
     # --- enabling ----------------------------------------------------------------
     def test_seed_with_openrouter_installs_script_and_registers_three_hooks_personally(self):
-        rc, out = self.seed("--seed", "--jev-provider", "openrouter", env={"OPENROUTER_API_KEY": KEY})
+        rc, out = self.seed("--seed", "--probe", "--jev-provider", "openrouter", env={"OPENROUTER_API_KEY": KEY})
         self.assertEqual(rc, 0, out)
         self.assertTrue((self.root / HOOK_REL).exists())
         self.assertEqual(self.registered_events(), ["PostToolUse", "PostToolUseFailure", "UserPromptSubmit"])
@@ -90,21 +144,21 @@ class SeedJevTests(unittest.TestCase):
         cmd = self.read_local()["hooks"]["UserPromptSubmit"][0]["hooks"][0]
         self.assertEqual(cmd["command"], 'python3 "$CLAUDE_PROJECT_DIR/%s" openrouter || true' % HOOK_REL)
         self.assertEqual(self.read_local()["hooks"]["PostToolUse"][0]["matcher"], "Bash|Edit|Write|MultiEdit")
-        self.probe.assert_called_once_with("openrouter", KEY)
+        self.probe.assert_called_once_with("openrouter", KEY, self.root.resolve())
         for f in ("Provider", "Credential", "Connectivity", "Base lessons loop"):
             self.assertIn(f, out)
         self.assertIn("Connectivity : OK", out)
         self.assertIn("--status --probe", out)
 
     def test_seed_from_session_and_typesafe(self):
-        rc, out = self.seed("--seed-from-session", "--jev-provider", "typesafe", env={"TYPESAFE_API_KEY": KEY})
+        rc, out = self.seed("--seed-from-session", "--probe", "--jev-provider", "typesafe", env={"TYPESAFE_API_KEY": KEY})
         self.assertEqual(rc, 0, out)
         self.assertIn('capture --entry FILE.json', out)
         self.assertEqual(json.loads((self.root / ".claude/lessons-loop.json").read_text())["archive_format"], "native")
         self.assertEqual((self.root / "docs/LESSONS-ARCHIVE.jsonl").read_bytes(), b"")
         cmd = self.read_local()["hooks"]["PostToolUseFailure"][0]["hooks"][0]["command"]
         self.assertTrue(cmd.endswith("lesson_detect.py\" typesafe || true"))
-        self.probe.assert_called_once_with("typesafe", KEY)
+        self.probe.assert_called_once_with("typesafe", KEY, self.root.resolve())
 
     def git(self, *args):
         env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "XDG_CONFIG_HOME": str(self.root.parent / "no-xdg")}
@@ -159,9 +213,9 @@ class SeedJevTests(unittest.TestCase):
     def test_key_in_project_dotenv_is_found_and_unignored_dotenv_is_flagged(self):
         subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
         (self.root / ".env").write_text("OPENROUTER_API_KEY=%s\n" % KEY)
-        rc, out = self.seed("--seed", "--jev-provider", "openrouter")
+        rc, out = self.seed("--seed", "--probe", "--jev-provider", "openrouter")
         self.assertEqual(rc, 0, out)
-        self.probe.assert_called_once_with("openrouter", KEY)
+        self.probe.assert_called_once_with("openrouter", KEY, self.root.resolve())
         self.assertIn(".env", out)
         self.assertIn("not git-ignored", out)
         self.assertNotIn(KEY, out)
@@ -169,10 +223,10 @@ class SeedJevTests(unittest.TestCase):
     def test_key_in_claude_settings_env_block_counts_as_found(self):
         (self.root / ".claude").mkdir()
         (self.root / LOCAL).write_text(json.dumps({"env": {"OPENROUTER_API_KEY": KEY}}))
-        rc, out = self.seed("--seed", "--jev-provider", "openrouter")
+        rc, out = self.seed("--seed", "--probe", "--jev-provider", "openrouter")
         self.assertEqual(rc, 0, out)
         self.assertIn("found (Claude Code settings)", out)
-        self.probe.assert_called_once_with("openrouter", KEY)
+        self.probe.assert_called_once_with("openrouter", KEY, self.root.resolve())
         self.assertNotIn(KEY, out)
         self.assertEqual(self.read_local()["env"], {"OPENROUTER_API_KEY": KEY})
 
@@ -199,7 +253,7 @@ class SeedJevTests(unittest.TestCase):
                 shutil.rmtree(self.root)
                 self.root.mkdir()
                 self.probe.side_effect = DETECT.JevError(kind)
-                rc, out = self.seed("--seed", "--jev-provider", "openrouter", env={"OPENROUTER_API_KEY": KEY})
+                rc, out = self.seed("--seed", "--probe", "--jev-provider", "openrouter", env={"OPENROUTER_API_KEY": KEY})
                 self.assertEqual(rc, 0, out)
                 self.assertIn(phrase, out)
 

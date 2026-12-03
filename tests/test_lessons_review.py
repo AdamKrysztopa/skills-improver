@@ -1,5 +1,6 @@
 """Regressions for the v1.5 archive, installer and workflow review."""
 
+import hermetic  # noqa: F401
 from pathlib import Path
 import importlib
 import json

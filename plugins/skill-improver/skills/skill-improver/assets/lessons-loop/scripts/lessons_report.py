@@ -182,6 +182,63 @@ def _catch_lines(ledger, live, root):
     return lines
 
 
+RUNTIME_ORDER = ("claude", "codex", "antigravity")
+
+
+def _counts(counter):
+    return ", ".join(f"{name} {count}" for name, count in sorted(counter.items()))
+
+
+def _detection_lines(root, start):
+    from lessons_archive import funnel_state
+
+    found = funnel_state(root)
+    if found is None:
+        return ["Detection was never enabled for this checkout · nothing recorded"]
+    runtime, state = found
+    since = None if start is None else start.timestamp()
+    everything = runtime.funnel_read(state, since=since)
+    records = [r for r in everything if r["mode"] == "work"]
+    ignored = len(everything) - len(records)
+    note = f" · {ignored} verification record(s) left out" if ignored else ""
+    if not records:
+        return [f"No detection records in this period{note}"]
+    days = sorted({runtime.funnel_day(r["t"]) for r in records})
+    lines = [f"Period {days[0]} to {days[-1]} UTC · {_number(len(records), 'record')} · {_number(len(days), 'day')} "
+             f"with activity{note}"]
+    models = Counter((r.get("provider", "?"), r.get("model", "?"), r.get("threshold"), r.get("calibrated"))
+                     for r in records if r["stage"] in ("called", "nudged"))
+    for (provider, model, threshold, calibrated), count in sorted(models.items(), key=lambda i: (-i[1], str(i[0]))):
+        score = "" if threshold is None else f" · threshold {threshold}"
+        quality = "calibrated" if calibrated else "uncalibrated"
+        lines.append(f"Scored with {provider} {model}{score} · {quality} · {_number(count, 'record')}")
+    nudge_runtime = {r["nudge"]: r.get("runtime", "?") for r in records if r["stage"] == "nudged" and "nudge" in r}
+    names = [n for n in RUNTIME_ORDER if any(r.get("runtime") == n for r in records)]
+    names += sorted({r.get("runtime", "?") for r in records if r["stage"] != "captured"} - set(names))
+    for name in names:
+        mine = [r for r in records if r.get("runtime", "?") == name and r["stage"] != "captured"]
+        delivered = sum(r["stage"] == "delivered" for r in mine)
+        skipped = Counter(r.get("reason", "?") for r in mine if r["stage"] == "skipped")
+        called = Counter(r.get("outcome", "?") for r in mine if r["stage"] == "called")
+        nudged = sum(r["stage"] == "nudged" for r in mine)
+        notices = Counter(r.get("kind", "?") for r in mine if r["stage"] == "notice")
+        parts = [f"{delivered} delivered", f"{sum(skipped.values())} skipped" + (f" ({_counts(skipped)})" if skipped else ""),
+                 f"{sum(called.values())} called" + (f" ({_counts(called)})" if called else ""),
+                 f"{nudged} nudged of {sum(called.values())} called"]
+        if notices:
+            parts.append(f"notices {_counts(notices)}")
+        lines.append(f"{name} · " + " · ".join(parts))
+    captured = [r for r in records if r["stage"] == "captured"]
+    linked = Counter(nudge_runtime.get(r["nudge"], "unknown") for r in captured if r.get("nudge"))
+    unattributed = sum(not r.get("nudge") for r in captured)
+    answered = len({r["nudge"] for r in captured if r.get("nudge") in nudge_runtime})
+    detail = f" ({_counts(linked)})" if linked else ""
+    lines.append(f"Captured {len(captured)} · linked to a nudge {sum(linked.values())}{detail} · "
+                 f"unattributed {unattributed}")
+    lines.append(f"{answered} of {len(nudge_runtime)} nudges answered by a linked capture")
+    return lines
+
+
 def _label(drain):
     if drain["provenance"] == "native":
         return f"Native drain {drain['drain_seq']} · {drain['drained_at'][:10]}"
@@ -230,7 +287,8 @@ def report(ledger, queue, root, *, since=None, format="text"):
     if start is not None:
         header += f" · activity starts {start.isoformat()}"
     sections = (("Captured and drained", captures), ("Homes and moves", homes),
-                ("Recurrence", recurrence), ("Check catches", _catch_lines(ledger, live, root)))
+                ("Recurrence", recurrence), ("Check catches", _catch_lines(ledger, live, root)),
+                ("Detection", _detection_lines(root, start)))
     parts = [title, "", header]
     for name, lines in sections:
         parts.extend(("", prefix + name))

@@ -8,6 +8,7 @@ byte-for-byte snapshot of commit 634a5c6).
 
 from __future__ import annotations
 
+import hermetic  # noqa: F401
 from pathlib import Path
 import subprocess
 import unittest

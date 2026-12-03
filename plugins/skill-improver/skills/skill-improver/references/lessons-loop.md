@@ -1,28 +1,22 @@
 # Seeding the lessons-learned loop
 
-How to install a self-improving lessons loop into a host project, and — more importantly — what
-each piece is for, so you can adapt names to the project's conventions without hollowing it out.
+Adapt the file names to the host project's conventions, but preserve the role of each component.
+Copying the names alone can leave a loop that falls out of use within a month.
 
-**An implementation that keeps the file names and drops the reasoning will produce something that
-looks like this and decays within a month.** Every choice below exists because the obvious
-alternative fails in a specific, named way.
+## Why capture and routing matter
 
-## The premise
+Most projects record lessons in a style guide, retrospective document or CONTRIBUTING file.
+Those records help only if someone reads them before repeating the mistake. Make capture a
+required part of the workflow, then route each rule to the tool or document already in use
+when the mistake can be caught.
 
-Most projects capture lessons in a style guide, a retro doc, or a CONTRIBUTING file. All three
-fail the same way: they only work if someone reads them at the moment the mistake is about to be
-made. **A process improvement you have to remember to apply is one that decays.**
-
-The fix is two-part: route each lesson to the artefact that is *already executing* at the moment
-of the mistake, and make the capture itself something the workflow refuses to skip.
-
-## The three failure modes any implementation must defeat
+## Three failure modes
 
 | Failure | What it looks like | What defeats it |
 |---|---|---|
-| **Capture-too-late** | lessons written at the end of a session; by then the bug is fixed, the diff looks clean, and the only trace is a correction nobody can reconstruct into a rule | the `lessons` skill fires *at the moment the mistake is caught*, and writes only |
-| **Wrong-artefact** | a lesson whose honest moment was "while someone was typing an edit" lands as a sentence in a style guide — closed and not fixed; it recurs and looks handled | the routing ladder, and the `recurs` edge that makes the mis-route visible |
-| **Oscillation** | a rule added, later removed as noisy, later re-learned and re-added; every step defensible alone, and invisible in a flat list because the queue is emptied between each step | the archive graph, the `reverses` edge, and a checker that exits non-zero on a reversal-of-a-reversal |
+| **Late capture** | By the end of the session, the fix and a clean diff leave too little evidence to reconstruct the rule. | The `lessons` skill records the lesson as soon as someone catches the mistake, then stops. |
+| **Wrong artefact** | A style guide records a rule that should run during an edit. The issue looks closed until the mistake recurs. | The routing ladder guides the choice of home. A `recurs` edge records when that choice failed. |
+| **Oscillation** | A team adds a rule, removes it as noisy, then adds it again. Each decision makes sense on its own. Emptying the queue hides the sequence. | The archive graph links the decisions with `reverses` edges. The checker exits non-zero on a reversal of a reversal. |
 
 ## What gets installed
 
@@ -34,16 +28,24 @@ of the mistake, and make the capture itself something the workflow refuses to sk
 | the archive | `docs/LESSONS-ARCHIVE.jsonl` | one complete drain per line in native mode |
 | the Markdown ledger | `docs/LESSONS-ARCHIVE.md` | legacy archive and native format reference for fresh installs |
 | the hook | `.claude/hooks/session_start_lessons.py` | injects applied rules + queue depth into every session |
-| command-line entry point | `scripts/lessons_graph.py` | capture, publish, check, render, report and export |
+| command-line entry point | `scripts/lessons_graph.py` | capture, publish, verify-drain, check, render, report and export |
 | catch recorder | `scripts/lessons_catch.py` | record eligible check outcomes after personal opt-in |
 | capture skill | `.claude/skills/lessons/` | writes one entry and stops |
 | drain skill | `.claude/skills/implement-ll/` | groups, routes, applies, verifies, archives |
 
-The hook restates only the rules that still need the model's judgment. A rule whose home is a safeguard that exists and is known to run — a Claude Code hook registered in `.claude/settings*.json`, an executable git hook, an installed pre-commit config — is enforced without anyone remembering it, so it is listed by id with a pointer to its archive row instead of being repeated. Rules homed in prose, in several files, in a path that only resembles a gate (`src/webhooks/retry.py`, `docs/hooks.rst`), in a test that may never run, a CI workflow that may filter out the change, a Makefile or task runner someone must invoke, or in a safeguard that is missing or unregistered, are still injected in full.
+When a safeguard is known to run, the SessionStart hook lists the rule by ID and points to its
+archive row. This applies to Claude Code hooks registered in `.claude/settings*.json`,
+executable git hooks and installed pre-commit configurations.
 
-The installer detects the host's conventions (`doc/` vs `docs/`, `bin/` vs `scripts/`, an existing
-`tests/`) and retargets every path inside the scripts, the skills and the prose. Names adapt; the
-roles must stay distinct.
+The hook gives the full rule when the model may still need to act on it. This includes rules
+in prose, rules spread across several files and paths that merely resemble safeguards
+(`src/webhooks/retry.py`, `docs/hooks.rst`). It also includes tests that may never run, CI
+workflows that may filter out a change, Makefiles or task runners that require someone to
+invoke them, and safeguards that are missing or unregistered.
+
+The installer detects the project's conventions (`doc/` or `docs/`, `bin/` or `scripts/`, an
+existing `tests/`) and updates paths throughout the scripts, skills and prose. Each component
+keeps its distinct role.
 
 ## Running it
 
@@ -54,60 +56,59 @@ python3 "$SEED" --dry-run              # print the plan and the wiring candidate
 python3 "$SEED" --seed                 # install a native archive and an empty queue
 python3 "$SEED" --seed-from-session    # install and hand off to the capture skill
 python3 "$SEED" --upgrade              # refresh the machinery, preserve the ledger
-python3 "$SEED" --upgrade --jev-provider openrouter   # optional: Jev-assisted detection
+python3 "$SEED" --upgrade --detector-provider openrouter   # optional: Jev-assisted detection (alias --jev-provider)
 ```
 
-Useful overrides: `--root PATH`, `--docs-dir`, `--scripts-dir`, `--tests-dir`.
+Use `--root PATH`, `--docs-dir`, `--scripts-dir` and `--tests-dir` to override the default paths.
 
-**Exit 2 means an installation is already there and nothing was written.** Report that to the user
-and offer `--upgrade`. It backs up replaced code and preserves the existing queue and archive.
+Exit 2 means the installer found an existing installation and wrote nothing. Tell the user and
+offer `--upgrade`. An upgrade backs up replaced code and preserves the queue and archive.
 Compatible upgrades activate the native reader after checking the migrated baseline.
 
 ### Upgrading a project seeded by an older version
 
-A project seeded by v1.2 and then upgraded at the plugin level still has the v1.2 machinery and no
-Jev. `--dry-run` reports `EXISTING LOOP DETECTED`, compares the installed files to the
-shipped assets, and shows what Jev is doing. Then run `--upgrade [--jev-provider ...]`.
+Updating the plugin alone leaves a project seeded by v1.2 with its v1.2 tools and no Jev.
+Run `--dry-run` to see `EXISTING LOOP DETECTED`, a comparison of installed and shipped files,
+and Jev's current status. Then run `--upgrade [--jev-provider ...]`.
 
-- **Preserved:** `lessons.md` and `LESSONS-ARCHIVE.md` (never opened for writing), the existing
-  SessionStart registration (even a hand-edited command), every other hook, permission and setting.
-- **Archive format:** `.claude/lessons-loop.json` records the active format. The upgrader
-  preserves the Markdown ledger, stages or reuses a matching JSONL baseline, and verifies it
-  against the current Markdown before switching to native mode. Customized bundles and
-  unsupported legacy layouts stay in legacy mode with a reason in the upgrade output.
-- **Layout is read back from the installed hook**, not re-guessed from the directories the project
-  has grown since; an install whose hook points somewhere the installer cannot reproduce stops with
-  `--docs-dir` guidance and writes nothing.
-- **A loop without the generated hook keeps its own ledger.** The installer locates it by its
-  archive: the one `lessons-archive.md` (any case) at the root or under `docs/`, `doc/` or
-  `documentation/`. A queue alone does not count, so a stale `docs/lessons.md` cannot pull a new
-  archive beside it. No archive (and no queue in the default docs directory), or more than one,
-  stops with exit 1 and `--docs-dir` guidance: a second, empty ledger is never created. The
-  ledger's file names are kept as the filesystem spells them.
-- **A project SessionStart hook that injects the ledger is kept, not doubled.** The installer runs
-  each registered SessionStart script that mentions the ledger during an actual upgrade, and it counts only if what it
-  injects names the archive's path or cites a rule the archive holds — a comment, a queue counter
-  or an archive validator does not. The generated hook is then neither installed nor registered.
-- **Refreshed:** exact older files and verified merges. A later upgrade adds `.bak.1` when needed,
-  so a hand-edited hook stays recoverable. A formatting change without a recorded base
-  requires review just like any other change.
-- **The suite tests only what the plugin installed.** The checker, the hook or a skill kept as the
-  project's own is listed in the suite's `PROJECT_OWNED`, and its checks are skipped and say so, so an
-  edited hook no longer holds the suite at an older version. With both the checker and the hook the
-  project's own, the suite is not installed. Importing the suite runs nothing; a project's pytest
-  collects it as `test_lessons_loop`.
-- **All or nothing:** merge staging leaves the live installation in place. If compatibility
-  checks fail, the installer rolls back its changes and prints the cause. Rollback preserves
-  native archives that gained a publication. Checker findings in the project archive are
-  displayed and kept for the next drain.
-- **Jev is a separate, explicit answer.** No flag leaves it exactly as found (`enabled (provider)`,
-  `installed but not registered`, or `not enabled`); only `--jev-provider` changes it, and it never
-  switches provider on its own. "Never chosen" and "chosen Off" leave identical artefacts and are
-  treated identically — nothing acts on the difference.
+- **Existing files and settings.** The installer never opens `lessons.md` or `LESSONS-ARCHIVE.md`
+  for writing. It preserves the SessionStart registration, including a hand-edited command, and
+  all other hooks, permissions and settings.
+- **Archive format.** `.claude/lessons-loop.json` records the active format. The installer
+  preserves the Markdown ledger, stages or reuses a matching JSONL baseline and verifies it
+  against the current Markdown before switching to native mode. Customized bundles and unsupported
+  legacy layouts stay in legacy mode. The upgrade output explains why.
+- **Layout.** The installer reads paths from the installed hook even if the project's directories
+  have changed. If it cannot reproduce a path, it prints `--docs-dir` guidance and writes nothing.
+- **Ledger discovery.** Without a generated hook, the installer looks for a single `lessons-archive.md`
+  (case-insensitive) at the root or under `docs/`, `doc/` or `documentation/`. It preserves the
+  ledger's file names as spelled on disk. A stale queue such as `docs/lessons.md` cannot cause the
+  installer to create an archive beside it. If there is no archive and no queue in the default docs
+  directory, or if several archives match, the installer exits 1 with `--docs-dir` guidance. It
+  never creates a second, empty ledger.
+- **SessionStart.** During an actual upgrade, the installer runs each registered SessionStart script
+  that mentions the ledger. A script qualifies if its output names the archive path or cites an
+  archived rule. A comment, queue count or archive validation alone does not qualify. If a
+  qualifying hook already injects the ledger, the installer skips the generated hook and its registration.
+- **File updates.** The installer refreshes exact matches to older files and applies verified merges.
+  Later upgrades add `.bak.1` when needed so hand-edited hooks remain recoverable. Without a recorded
+  base, even a formatting change requires review.
+- **Tests.** The suite lists project-owned checkers, hooks and skills in `PROJECT_OWNED` and reports
+  their checks as skipped. An edited hook therefore no longer prevents a suite update. If the project
+  owns both the checker and hook, the installer skips the suite. Importing it runs nothing.
+  The project's pytest collects it as `test_lessons_loop`.
+- **Rollback.** Staging a merge leaves the live installation in place. If compatibility checks fail,
+  the installer rolls back its changes and prints the cause. Rollback preserves native archives
+  that gained a publication. The installer displays project archive findings and keeps them for
+  the next drain.
+- **Jev.** Without a provider flag, Jev keeps its current state (`enabled (provider)`,
+  `installed but not registered` or `not enabled`). Changing the provider requires an explicit
+  choice with `--jev-provider`. The installer treats "never chosen" and "chosen Off" identically
+  and produces the same artefacts for both.
 
-The installer ends by *running* the checker against a deliberately broken fixture, triggering the
-hook and printing what it injects, and running the loop's test suite. Read that output — a hook is
-code, and a green test suite is not a working binary. Pass it along to the user.
+To verify the installation, the installer runs the checker against a deliberately broken fixture,
+triggers the hook, prints what it injects and runs the loop's test suite. Read the hook output as
+well as the test results and pass them to the user.
 
 ## Resolving an upgrade merge conflict
 
@@ -120,92 +121,242 @@ reviewed file beside them as `resolved`, then run `--upgrade --resolve-merge`.
 The installer checks the proposed native workflow and the registered SessionStart
 command in a disposable checkout before activating JSONL.
 
-## `--seed-from-session` — the high-value form
+## Capture lessons from the current session with `--seed-from-session`
 
-The loop arrives already carrying evidence, which is what makes the first drain worth running
-rather than theoretical. After the installer finishes, re-read the current session's transcript
-and write one queue entry per mistake **that was actually caught in it**.
+After installation, reread the current session's transcript. Give the first drain evidence
+to work from by recording one queue entry for each qualifying mistake caught in the session.
 
-What counts:
+The following cases qualify.
 
-- a documented check that turned out to be prose rather than code;
-- a claim made from intuition that a measurement falsified;
-- a recommendation that contradicted text already settled in the repo;
-- a defect found by running the software rather than by its tests;
-- a bug that survived more than one fix attempt;
-- something that only worked after a non-obvious discovery.
+- a documented check that exists only in prose
+- a measurement that disproves an assumption
+- a recommendation that contradicts an established decision in the repository
+- a defect caught by running the software that the tests missed
+- a bug that survives more than one fix attempt
+- a solution that depends on a non-obvious discovery
 
-What does not: a typo, a one-off misreading with no general shape, a decision that was correctly
-argued and went the other way. **A queue padded with those is a queue nobody drains.**
+Skip typos, isolated misreadings without a broader pattern, and decisions where sound reasoning
+led to a different outcome. These entries make the queue harder to drain.
 
-Each entry needs `What happened` (the specific fact, with `path:line` or a quotation, *and how it
-was caught* — frequently the real finding), `Generalises to` (one sentence, as a rule someone
-could follow — this field is the filter), and `Candidate home` (a suggestion, explicitly not a
-decision).
+In `What happened`, give the specific fact, a `path:line` or quotation, and how you caught the
+mistake. The method of discovery often reveals the problem. In `Generalises to`, state a rule
+someone could follow in one sentence. If you cannot, skip the entry. Use `Candidate home` to
+suggest where the rule might belong.
 
 Use the installed `lessons` skill to capture each entry through
 `python3 scripts/lessons_graph.py capture --entry FILE.json` in native mode.
 
-**Do not implement any of them.** Routing happens at the drain, where entries can be grouped;
-implementing one in isolation is the reliable way to land it in the wrong artefact.
+Leave implementation to the drain. Grouping related entries before choosing a home reduces
+the risk of putting a rule in the wrong artefact.
 
 ## Jev-assisted lesson detection (optional)
 
-The loop only works if someone notices a mistake is worth capturing. This optional hook watches a
-compact window of recent events and asks Jev (TypeSafe's decision model, which returns
-probabilities, not text) one question: does this look like a lesson? **Jev detects; Claude writes.**
-A high score injects a short nudge to run the `lessons` skill; the entry, queue, drain, routing,
-archive and checker are unchanged. It changes *when* capture is suggested, nothing else.
+The optional detector asks a decision model whether a short window of recent events suggests
+a lesson. Jev and related models return a probability. A high score produces a short nudge with
+the `lessons` skill name, its path and the exact capture command. The agent writes the entry
+and uses the usual queue, drain, routing, archive and checker. Capture confirmed lessons even
+without a nudge. Detection can be off, exhaust its budget or miss the event.
 
-- **Enable / disable:** `--jev-provider openrouter | typesafe | off` (with `--seed`,
-  `--seed-from-session` or `--upgrade`). Off removes the hooks; nothing is sent anywhere.
-- **Consent lives in `.claude/settings.local.json`** (personal): three hook registrations for
-  `.claude/hooks/lesson_detect.py`. The installer adds the file to this clone's `.git/info/exclude`,
-  writes no backup of it (it may hold a key), and refuses to register into a copy git tracks. The
-  script is committed and inert, so no commit can turn external calls on for a teammate, and
-  `--upgrade` never enables it by itself.
-- **Credential, never in config:** `OPENROUTER_API_KEY` or `TYPESAFE_API_KEY`, from the process
-  environment (shell profile, or an `env` block in a Claude Code settings file) or a project `.env`
-  (git-ignore it; the installer warns if it isn't). The installer reports whether the key was found
-  and makes one connectivity call; a missing or bad key never fails the install.
-- **What it sends:** bounded, redacted event snippets, never the transcript or file contents: at
-  most the last 8 events, truncated, secret-shaped values redacted, paths relative. Redaction is
-  best-effort regex, not DLP. This is an external inference call. Per-session state
-  lives in the OS temp dir, not the repo.
-- **Failure:** the hook always exits 0. No key, timeouts, 429s, malformed replies: silent no-op
-  (three transient failures in a row pause calls for 30 minutes). A key that is present but out of
-  credit or rejected pauses detection for the session and warns once per session with the
-  fix and how to turn it off. Off never warns.
-- **Volume control:** one nudge per distinct problem, 10 minutes apart, 3 per session, 30 Jev calls
-  per session. `WORTHY_MIN` and the other constants sit at the top of the hook; they were set on a
-  synthetic replay, so recalibrate against your own sessions.
+### Providers
+
+The four providers use three API formats. Each receives one yes/no question. The detector
+uses the probability of a yes answer as its score and ignores confidence values.
+
+| Provider | Endpoint | Default model | Key variable |
+|---|---|---|---|
+| `openrouter` | `/api/v1/systemone` (existing installs) or `/api/alpha/decisions` (other models, data collection denied) | `jev-1.13` | `OPENROUTER_API_KEY` |
+| `typesafe` | `https://api.typesafe.ai/v1/systemone` | `jev-1.13.0` | `TYPESAFE_API_KEY` |
+| `openai` | `https://api.openai.com/v1/decisions` | `gpt-6-luna` | `OPENAI_API_KEY` |
+| `gemini` | `https://generativelanguage.googleapis.com/v1beta/decisions` | `gemini-decision-1` | `GEMINI_API_KEY`, then `GOOGLE_API_KEY` |
+
+Only `jev-1.13` has a calibrated threshold (0.6). Every other model starts at 0.6 and is labelled
+uncalibrated in the status line, the funnel and the report. The OpenAI and Gemini contracts come from
+the vendors' documentation and are checked live only by `--status --probe`. An OpenRouter loop keeps
+its `systemone` endpoint and `jev-1.13` until a model is chosen (`--list-models` shows OpenRouter's
+decision models and their prices).
+
+The detector looks for a credential in the process environment, then the worktree's `.env`,
+then the main checkout's `.env`. Keep the file git-ignored. The installer warns if it is not.
+An `env` block in Claude Code settings supplies a key only for Claude Code. Discovery reports
+key presence and keeps credential values out of the config and output.
+
+Setup checks only the runtimes you enable. A key available only in Claude Code settings cannot
+supply a Codex-only setup. Setup stays offline unless you request a connectivity check with
+`--probe` (one counted call) or `lesson_detect.py --status --probe`. For a project Codex hook,
+trust applies to its current declaration. If you edit a trusted declaration, the global hook
+serves the event again.
+
+### Runtimes
+
+| Runtime | How the hooks arrive | What is scored |
+|---|---|---|
+| Claude Code | the plugin's `hooks/hooks.json`; without the plugin, or with `--claude-local-hooks`, registrations in `.claude/settings.local.json` | prompts and tool failures |
+| Codex | one stable dispatcher in `~/.codex/hooks.json`; Codex asks the owner to trust it once (`/hooks`) | prompts only: Codex passes raw command output without an exit status, so a failure cannot be told from a success |
+| Antigravity | one named key `skill-improver` in `~/.gemini/config/hooks.json` | prompts and tool failures |
+
+Global hooks run only installer-owned code. The dispatcher starts the shipped engine
+(`~/.local/share/skill-improver/lib/<version>/` or the plugin's own copy) with `python3 -I -B`.
+The repository supplies the queue, archive, and manifest with the data contract and layout.
+A drain that rewrites project hooks or scripts, or a clone with different files, cannot change
+the code the dispatcher runs. Edits to `.claude/hooks` affect only the project's own Claude
+Code registrations.
+
+The dispatcher requires the owner's consent record to run the engine for a repository. A pre-1.6
+loop or a manifest the engine does not recognize gets one upgrade notice per session. Use
+`--status` to see which engine runs.
+
+### Consent
+
+The consent record is outside the repository at `$XDG_STATE_HOME/lessons-loop/<repository key>/config.json`
+(mode 0600). It specifies the provider, model, `include_reply`, call and nudge limits, and enabled runtimes.
+
+Choose `--detector-provider openrouter | typesafe | openai | gemini | off` (alias `--jev-provider`)
+with `--seed`, `--seed-from-session` or `--upgrade` to change consent. Choosing `off` stops all
+sending immediately across runtimes. Running `--upgrade` alone never enables detection. "Never
+chosen" and "chosen off" leave identical artefacts. Without a choice, the installer lists visible
+key names and each provider's model and leaves the settings untouched.
+
+Use `--no-user-hooks` to preserve Codex and Antigravity hook registrations.
+`--uninstall-user-hooks` removes only what the installer wrote there.
+
+### What is sent, and what is not
+
+Each provider request contains at most the last 8 events. It includes excerpts of prompts,
+command names and the start of error messages. The detector truncates each event, makes paths
+relative and redacts values that match secret patterns. Pattern matching provides only
+best-effort redaction. It cannot guarantee data-loss prevention. Requests exclude transcripts
+and file contents.
+
+The detector includes the assistant's last reply only when `include_reply` is true
+(`--include-reply`, off by default). It limits the excerpt to 240 characters and replaces code
+with `[code]`. A reply alone never triggers a call. The detector sends credentials only to the
+provider's endpoint, refuses redirects and removes credentials from error text.
+
+### Budget and notices
+
+The call budget covers a rolling 24 hours across sessions.
+
+- All worktrees, sessions and runtimes of a repository share 30 paid calls per project.
+- A session can receive 3 nudges, at least 10 minutes apart. Each nudge must concern a distinct
+  problem. The detector suppresses repeats of the same problem for 24 hours.
+- Three consecutive transient failures pause calls for 30 minutes. An authentication or credit
+  failure blocks that provider and key until the key changes, six hours pass or `--status --probe` succeeds.
+
+When detection stops, the session receives one notice per episode in the runtime's own channel.
+It gives the scope, reason and local time of the next slot (for example, "Lesson detection paused for
+rusty-pptx: all 30 calls of the last 24h used. Next slot 3 Dec 09:14 CET."). It also gives the
+capture command so the agent can continue manually. A budget notice repeats at most once every
+six hours per session.
+
+For a stop without a stated end time (authentication, credit or a missing key), only sessions
+that received the notice get a "detection resumed" line, and only after a successful provider
+call. A failing hook still exits 0 and emits no output that would disrupt the session.
+Antigravity always receives valid JSON.
+
+### Status
+
+Run `python3 .claude/hooks/lesson_detect.py --status [provider] [--probe] [--json]` to see the
+provider, model, threshold, calibration status and visible key names. Each runtime has a row
+showing availability, registration, trust, last event and visible keys. The output also gives
+rolling counts, the next slot, any current episode and reasons for skipped events.
+
+Status runs offline by default. `--probe` makes one counted diagnostic call. For Codex, the
+detector reads trust from `codex app-server` using `hooks/list`. If the query is unavailable,
+status shows `trust unverified`. Before making changes, `seed_lessons.py --dry-run` shows the
+same per-runtime information. It lists duplicate registrations, such as a project detector hook,
+a `lessons_for_agents.py` group or a global `project-lessons` key, with the exact removal step
+for each.
+
+### The detection funnel
+
+The detector records activity for each event in
+`$XDG_STATE_HOME/lessons-loop/<repository key>/funnel/YYYY-MM-DD.jsonl`. Files use UTC days and
+mode 0600, with 90 days of retention. Each line is under 512 bytes. Records identify the runtime,
+provider, model, threshold and calibration status. They use a fixed vocabulary and exclude
+prompts, commands, error text, keys and lessons.
+
+The stages are `delivered`, `skipped` with a reason, `called` with an outcome, `nudged` with a
+nudge ID, `notice` with a kind, and `captured` with the new queue ID. The
+`lessons_graph.py capture` command writes a `captured` record only for a new entry in a checkout
+where detection has been enabled at least once. Logging cannot make a capture fail. Replays and
+duplicates add no record. Use `--nudge-id` to link the capture to its nudge. Otherwise it counts
+as unattributed. `LESSONS_LOOP_VERIFY=1` marks records as verification and the report excludes them.
+
+The final **Detection** section of `python3 scripts/lessons_graph.py report` gives the period and
+one row per runtime. It counts events delivered, skips by reason, calls by outcome, nudges as a
+share of calls, and notices. It also lists models and their calibration status, linked and
+unattributed captures, and the number of nudges answered.
+
+### A no-cost canary
+
+Set `SKILL_IMPROVER_JEV_FAKE_SCORE=0.97` in the process environment to test the path from an
+event through a nudge to a capture receipt in a real session. The detector uses the fixed score
+without an API key, network call or charge. Consent and budget limits still apply, and the
+detector marks the records as verification. It ignores values outside 0 to 1.
 
 ### Measuring whether Claude acts on a nudge
 
-Off by default. Set `SKILL_IMPROVER_JEV_EVAL` to a file (absolute, outside the repo, or relative to
-the project and git-ignored) before starting Claude Code and the hook appends one JSON line per Jev
-call, nudge and queue write: counts, scores and the `###` title of a written entry — never a
-prompt, command, error text or key. It changes nothing the session or the state files can observe.
+Evaluation logging is off by default. Before starting Claude Code, set `SKILL_IMPROVER_JEV_EVAL`
+to an absolute file path outside the repository or a git-ignored path relative to the project.
+The hook appends one JSON line per Jev call, nudge and queue write. It records counts, scores
+and the `###` title of a written entry. It excludes prompts, commands, error text and keys.
+Logging has no effect on the session or state files.
 
 ```bash
 python3 <skill-dir>/scripts/jev_eval.py "$SKILL_IMPROVER_JEV_EVAL" --queue docs/lessons.md
 ```
 
-reports calls, positives, nudges, nudges **followed** (an entry written to the queue after the
-nudge, same session) vs **ignored**, entries Claude wrote on its own, and whether the followed
-entries are still queued or drained. A skill invocation that ends in "routine, no entry" counts as
-ignored. Native receipts match pending entries by queue ID and native decisions record those
-IDs and their dispositions. Older evaluation records match titles. Imported Markdown decisions
-lack the queue-to-decision link.
+The report counts calls, positive responses, nudges and entries Claude wrote on its own. It
+counts a nudge as **followed** if the agent wrote a queue entry later in the same session and
+shows whether that entry is pending or drained. Other nudges count as **ignored**, including a
+skill invocation that ends in "routine, no entry". Native receipts match pending entries by queue
+ID. Native decisions record those IDs and their dispositions. Older evaluation records match by
+title. Imported Markdown decisions lack the queue-to-decision link.
 
-`tests/dogfood_nudge.py` measures the same thing with real `claude -p` sessions and a fixed nudge,
-without Jev. Measured at v1.3.1 (sonnet, 3-9 runs per cell; indicative, not statistical): with the
-user saying the mistake is a repeat, no nudge → `lessons` used 2/6; v1.3.0's imperative wording →
-9/10; the factual wording → 9/9; a routine typo → 0/3 under both; a plain fix request with no
-mistake in sight → 0/6 under all three. The nudge lifts capture on a real lesson without making
-Claude capture non-lessons. The wording was changed because Claude Code's hook documentation says
-text framed as a system command can trip prompt-injection defences; the data did not show the old
-wording failing. Not measured: the PostToolUseFailure path end to end.
+`tests/dogfood_nudge.py` measures the same behaviour in real `claude -p` sessions with a fixed
+nudge and no Jev. At v1.3.1 (sonnet, 3-9 runs per condition), when the user identified a repeat
+mistake, Claude used `lessons` in 2/6 runs without a nudge, 9/10 with v1.3.0's imperative
+wording and 9/9 with factual wording. A routine typo prompted capture in 0/3 runs with either
+wording. A plain fix request with no apparent mistake prompted capture in 0/6 under all three
+conditions.
+
+These small samples suggest that a nudge increases capture for a real lesson without prompting
+capture for routine fixes. The earlier wording worked in these runs. The change to factual wording
+follows Claude Code's hook documentation, which says that text phrased as a system command can
+trigger prompt-injection defences. The measurements did not cover PostToolUseFailure end to end.
+
+## Capturing from a subagent or a worktree
+
+Subagents and sessions in worktrees that a lead will integrate leave the lead's queue untouched.
+They end their report with a `## Lessons` section. Each item includes evidence, a one-sentence
+rule, a candidate home and a fresh op-id. If there are no lessons, write `Lessons: none`.
+The lead checks each item, merges duplicates and captures each distinct lesson once in the
+integration checkout.
+
+```sh
+python3 scripts/lessons_graph.py capture --entry FILE.json --op-id <the op-id> [--nudge-id <id>]
+```
+
+With `--op-id`, the queue ID consists of `q-` followed by a hash of the op-id. Repeating the
+capture returns the same receipt from the queue, or from the archive after a drain. Reusing the
+op-id with different text is an error. Without an op-id, an exact title and body match returns
+the pending entry's receipt. Archived entries are excluded from this match, so a recurrence
+after a drain gets a new entry.
+
+The nudge gives the capture command and skill path. For a subagent or worktree session, it asks
+for the lesson in the handoff. SessionStart gives the same instructions in Codex and Antigravity.
+The lead keeps the receipts.
+
+## Closing a drain
+
+Run `python3 scripts/lessons_graph.py verify-drain --snapshot FILE` (or `--ids FILE`) with the
+input queue IDs from the candidate, a `pending` snapshot or a list of IDs. The check names the
+drain that archived each entry and verifies that the entry has left the physical queue. Entries
+captured after the snapshot must remain pending. The check counts them separately.
+
+Exit 0 means the drain is closed. Exit 1 identifies an ID missing from the archive or still in
+the queue. Exit 2 indicates an unreadable file or archive. `implement-ll` requires exit 0 before
+reporting or committing the drain. `publish` still prints exactly five lines.
 
 ## Recording check outcomes
 
@@ -249,6 +400,7 @@ shows the retained observation range and says the native boundary is unavailable
 
 | Unit | How it is counted |
 |---|---|
+| Detection | Content-free funnel lines (see the detection funnel above) in the same window, per runtime, with their denominators; verification records left out. |
 | Capture | One distinct queue ID with a recorded `captured_at` in the selected window, across the open queue and archive. Adopted entries with unknown times are shown separately across the ledger and queue. |
 | Drain | Counts entries consumed by the selected drains, including entries captured before the window, and shows decisions separately. Historical entries in migrated Markdown have unknown capture and drain-entry totals. |
 | Homes and moves | Counts each decision or live version once per declared home kind. A move from prose to a hook, test, or CI check counts once per source–target pair. Mixed destinations that retain prose remain visible. |
@@ -273,72 +425,62 @@ on submission.
 
 ## Wiring it into the host project
 
-This is the step that is easiest to skip and most expensive to skip.
+Both skills need a checkpoint that already runs. Otherwise capture and draining depend on
+someone remembering to invoke them. The installer identifies instruction files, documentation
+indexes, definitions of done and checklists that may provide a checkpoint or a place to link the docs.
 
-**The two skills must be called from checkpoints that already fire, never left as things to
-remember — that is the failure the whole design exists to prevent.** The installer prints the
-candidates it found: instructions files, docs indexes, and any existing definition-of-done or
-checklist wording.
-
-1. Find the project's **"definition of done"** and add the requirement that the queue is current
-   before work closes. A task is not finished while a lesson from it is uncaptured.
-2. Find its **"decision is settled"** moment (a phase close, a release, a PR merge) and add the
-   drain there.
-3. **Amend an existing checkpoint; do not invent a second ceremony beside one that already
-   exists.** In a project with no checkpoints at all, create exactly one: a line in CLAUDE.md's
-   contribution section.
-4. **Register the two documents wherever the project indexes its docs**, so they are discoverable
-   by someone who never read this.
+1. Add capture to the project's definition of done. Before closing a task, record any lessons
+   it produced so the queue is current.
+2. Add the drain where the project settles decisions, such as a phase close, release or PR merge.
+3. Amend an existing checkpoint. If the project has none, add exactly one line to the
+   contribution section of CLAUDE.md.
+4. Add the queue and archive to the project's documentation indexes so readers can find both.
 
 ## The edge vocabulary is closed
 
-Six edges, spelled exactly: `refines`, `supersedes`, `moves`, `recurs`, `reverses`, `caused-by`.
+The six edge names are `refines`, `supersedes`, `moves`, `recurs`, `reverses` and `caused-by`.
 
-Distinguishing `moves` / `recurs` / `reverses` is the crux — collapsing them into "we changed our
-mind" is what makes oscillation undetectable. The archive template documents each one and why it
-earns its own name; do not edit that table down.
+Keep `moves`, `recurs` and `reverses` distinct so the checker can detect oscillation.
+Preserve the full table in the archive template. It defines each edge and explains what it records.
 
-Two rules that appear to contradict each other are almost always **one conditional rule whose
-condition nobody wrote down.** Find the condition and record one `refines`/`supersedes` row naming
-it. Never resolve a contradiction by picking a winner.
+An apparent contradiction almost always points to an unstated condition. Determine when each
+rule applies and record the condition in one `refines`/`supersedes` row. Picking one rule
+would discard the circumstances in which the other applies.
 
 ## The routing ladder
 
-Ordered by the cost of being forgotten. **Reach for the top and only fall through when the moment
-genuinely cannot be detected.**
+The order reflects how much each option depends on someone remembering the rule. Start at the
+top and move down only when the current option cannot detect the relevant event.
 
 hook → test/CI check → an existing skill → CLAUDE.md → a reference document → decline.
 
-- A test/CI check must be **added to the canonical CI task in the same commit** — a check not in
-  the gate never runs. Prefer a ratchet with its waiver constant pinned empty, so a waiver is a
-  visible act in a diff.
-- **Amend a skill rather than create one.** A new skill nobody invokes is worse than another
-  sentence in one that is already invoked.
-- **CLAUDE.md is the most expensive destination, not the default.** Every line competes for
-  attention with every other line.
-- **Decline is a real outcome** and the recorded reason is the whole value — it stops the same
-  proposal arriving next cycle.
+- Add a test or CI check to the canonical CI task **in the same commit** so the gate runs it.
+  Prefer a ratchet with its waiver constant pinned empty. Adding a waiver then shows up in the diff.
+- Amend the skill that already runs during the relevant workflow. A new skill helps only if
+  someone invokes it.
+- Reserve CLAUDE.md for rules that belong nowhere else. It costs the most reader attention
+  because each instruction competes with the rest of the file.
+- Keep decline available. Record the reason so the same proposal need not return next cycle.
 
-If a drain finishes and the only things that changed are markdown files, the weak version got
-built.
+If a drain changes only Markdown files, the rules still depend on someone reading them.
 
 ## Adaptation
 
-- **Non-Python projects** — the checker can be any language; only the three findings matter. The
-  bundled one has no dependencies and reads one file, so there is rarely a reason to rewrite it.
-- **No hook mechanism** — inject via whatever file is loaded unconditionally at session start, and
-  say plainly in the report that this is a weaker substitute that will decay.
-- **Monorepos** — teams can share an archive across queues. Use `publish` and
-  `correct --record` for all archive changes so they share the archive lock.
-  A stale candidate must be refreshed against the current prefix.
-- **An existing retro process** — wire into it rather than replacing it. The queue is the artefact
-  that matters; the ceremony around it can be whatever already exists.
+- **Non-Python projects.** A checker written in any language can report the three findings.
+  The bundled checker has no dependencies and reads one file, so a rewrite is rarely necessary.
+- **No hook mechanism.** Put the rules in a file that always loads at session start. Explain in
+  the report that this fallback is weaker and loses effectiveness over time.
+- **Monorepos.** Teams can share one archive across queues. Use `publish` and `correct --record`
+  for every archive change so all writers use the same lock. Refresh stale candidates against
+  the current archive prefix.
+- **Existing retrospectives.** Integrate the queue into the project's current retrospective
+  process.
 
 ## Acceptance — do not report success without these
 
-- [ ] A fresh session, with nothing said by the user, begins with the archive's rules in context.
-- [ ] A seeded oscillation and a 2× recurrence both make the checker exit non-zero and print the
-      full chain. **Shown, not asserted.**
+- [ ] A fresh session starts with the archive's rules in context before the user says anything.
+- [ ] Demonstrate that a seeded oscillation and a 2× recurrence each make the checker exit
+      non-zero and print the full chain.
 - [ ] The SessionStart hook does not report the archive's own format example as data.
 - [ ] Publication removes only the drained entries. A capture that arrives during the drain stays pending.
 - [ ] Both skills' descriptions trigger on the symptoms that call for them.

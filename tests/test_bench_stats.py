@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import hermetic  # noqa: F401
 import importlib.util
 from pathlib import Path
 import unittest

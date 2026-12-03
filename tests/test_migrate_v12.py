@@ -8,6 +8,7 @@ byte-for-byte snapshot of commit 6f19174), not by hand-writing what it would hav
 
 from __future__ import annotations
 
+import hermetic  # noqa: F401
 import argparse
 import contextlib
 import hashlib
@@ -23,6 +24,8 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
+
+from lessons_env import isolate
 
 HERE = Path(__file__).resolve().parent
 SKILL = HERE.parent / "plugins" / "skill-improver" / "skills" / "skill-improver"
@@ -79,6 +82,7 @@ class MigrationBase(unittest.TestCase):
         net = mock.patch.object(DETECT._OPENER, "open", side_effect=AssertionError("network used"))
         net.start()
         self.addCleanup(net.stop)
+        isolate(self, S, home=self.home)
         home = mock.patch.object(S, "USER_CLAUDE_DIR", self.home / ".claude")
         home.start()
         self.addCleanup(home.stop)
@@ -259,22 +263,22 @@ class UpgradeFromV12(MigrationBase):
         self.assertEqual(checker.returncode, 0, checker.stdout)
 
     def test_upgrade_with_openrouter_enables_jev_only_because_it_was_asked(self):
-        rc, out = self.run_installer("--upgrade", "--jev-provider", "openrouter", env={"OPENROUTER_API_KEY": KEY})
+        rc, out = self.run_installer("--upgrade", "--probe", "--jev-provider", "openrouter", env={"OPENROUTER_API_KEY": KEY})
         self.assertEqual(rc, 0, out)
         self.assert_ledger_intact()
         self.assertTrue((self.root / DETECTOR).exists())
         self.assertEqual(sorted(self.read_local()["hooks"]), ["PostToolUse", "PostToolUseFailure", "UserPromptSubmit"])
         self.assertTrue(all(c.endswith("openrouter || true") for c in self.local_commands()))
-        self.probe.assert_called_once_with("openrouter", KEY)
+        self.probe.assert_called_once_with("openrouter", KEY, self.root.resolve())
         self.assertIn("Connectivity : OK", out)
         self.assertNotIn(KEY, out)
 
     def test_upgrade_with_typesafe_enables_that_provider_and_not_the_other(self):
-        rc, out = self.run_installer("--upgrade", "--jev-provider", "typesafe",
+        rc, out = self.run_installer("--upgrade", "--probe", "--jev-provider", "typesafe",
                                      env={"TYPESAFE_API_KEY": TS_KEY, "OPENROUTER_API_KEY": KEY})
         self.assertEqual(rc, 0, out)
         self.assertTrue(all(c.endswith("typesafe || true") for c in self.local_commands()))
-        self.probe.assert_called_once_with("typesafe", TS_KEY)
+        self.probe.assert_called_once_with("typesafe", TS_KEY, self.root.resolve())
 
     def test_a_later_plain_upgrade_keeps_the_chosen_provider(self):
         self.run_installer("--upgrade", "--jev-provider", "typesafe", env={"TYPESAFE_API_KEY": TS_KEY})
@@ -296,7 +300,7 @@ class UpgradeFromV12(MigrationBase):
 
     def test_provider_failures_never_fail_the_migration(self):
         self.probe.side_effect = DETECT.JevError("credit")
-        rc, out = self.run_installer("--upgrade", "--jev-provider", "openrouter", env={"OPENROUTER_API_KEY": KEY})
+        rc, out = self.run_installer("--upgrade", "--probe", "--jev-provider", "openrouter", env={"OPENROUTER_API_KEY": KEY})
         self.assertEqual(rc, 0, out)
         self.assertIn("no credit", out)
         self.assert_ledger_intact()

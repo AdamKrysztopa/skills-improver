@@ -1,5 +1,6 @@
 """Exercise the native queue and publisher through the shipped commands."""
 
+import hermetic  # noqa: F401
 import hashlib
 from concurrent.futures import ThreadPoolExecutor
 import json
